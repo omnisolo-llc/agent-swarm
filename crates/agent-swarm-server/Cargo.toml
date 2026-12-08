@@ -1,0 +1,48 @@
+[package]
+name = "agent-swarm-server"
+description = "agent-swarmd HTTP/SSE control plane and the agent-swarm-guest in-sandbox shim."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "agent-swarmd"
+path = "src/bin/agent-swarmd.rs"
+
+[[bin]]
+name = "agent-swarm-guest"
+path = "src/bin/agent-swarm-guest.rs"
+
+[dependencies]
+agent-swarm-core.workspace = true
+agent-swarm-harnesses.workspace = true
+agent-swarm-orchestrator.workspace = true
+agent-swarm-proto.workspace = true
+agent-swarm-quota.workspace = true
+agent-swarm-sandbox.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures.workspace = true
+libc.workspace = true
+prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

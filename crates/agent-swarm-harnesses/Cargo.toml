@@ -1,0 +1,31 @@
+[package]
+name = "agent-swarm-harnesses"
+description = "Full CLI agent harness drivers (ACP v1, Codex, Claude Code, OpenCode, custom) with disconnect-resilient session supervision."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+agent-swarm-core.workspace = true
+agent-swarm-sandbox.workspace = true
+async-trait.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

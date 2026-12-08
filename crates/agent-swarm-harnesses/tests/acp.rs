@@ -1,0 +1,247 @@
+//! ACP v1 driver integration tests against the deterministic mock agent.
+
+use agent_swarm_core::{HarnessKind, SessionId, SwarmError, SwarmEventKind};
+use agent_swarm_harnesses::{
+    AcpV1Config, AcpV1Driver, AgentHarnessDriver, PermissionHook, PermissionRequest, SessionContext,
+};
+use serde_json::json;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+const MOCK: &str = env!("CARGO_BIN_EXE_agent-swarm-mock-agent");
+
+fn config(extra: &[&str]) -> AcpV1Config {
+    let mut args = vec!["--protocol", "acp"];
+    args.extend_from_slice(extra);
+    AcpV1Config::new(MOCK, args).with_cancel_grace(Duration::from_millis(500))
+}
+
+fn ctx(dir: &Path) -> SessionContext {
+    SessionContext::new(SessionId::random(), dir).with_env("PATH", "/usr/bin:/bin")
+}
+
+fn drain(rx: &mut tokio::sync::broadcast::Receiver<SwarmEventKind>) -> Vec<SwarmEventKind> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+#[tokio::test]
+async fn multi_turn_context_streaming_and_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = AcpV1Driver::new(config(&[]));
+    assert_eq!(driver.kind(), HarnessKind::AcpV1);
+    let mut s = driver.start_session(ctx(dir.path())).await.unwrap();
+    let mut rx = s.events();
+    let handle = s.native_handle().expect("ACP session id");
+    assert!(handle.starts_with("acp-session-"));
+
+    let first = s.prompt("remember kiwi").await.unwrap();
+    assert_eq!(first.text, "stored");
+    assert_eq!(first.stop_reason, "end_turn");
+    let second = s.prompt("recall").await.unwrap();
+    assert_eq!(second.text, "memory=kiwi");
+    assert_eq!(second.usage.input_tokens, 20);
+    assert_eq!(second.usage.output_tokens, "memory=kiwi".len() as u64);
+    assert_eq!(s.prompt("history").await.unwrap().text, "prompts=remember kiwi|recall");
+
+    let events = drain(&mut rx);
+    let chunks: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            SwarmEventKind::AgentMessageChunk { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chunks.concat(), "storedmemory=kiwiprompts=remember kiwi|recall");
+    assert!(
+        events.iter().any(|e| matches!(e, SwarmEventKind::AgentThoughtChunk { text } if text == "considering: recall"))
+    );
+    assert!(events.iter().any(|e| matches!(e, SwarmEventKind::UsageUpdate { .. })));
+    assert!(s.is_alive());
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn permission_requests_are_granted_allow_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = AcpV1Driver::new(config(&[])).start_session(ctx(dir.path())).await.unwrap();
+    let mut rx = s.events();
+    assert_eq!(s.prompt("write notes.txt").await.unwrap().text, "permission=allow_once");
+    let events = drain(&mut rx);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        SwarmEventKind::PermissionDecision { tool, decision } if tool == "write notes.txt" && decision == "allow_once"
+    )));
+    let tool_events: Vec<(&str, &str)> = events
+        .iter()
+        .filter_map(|e| match e {
+            SwarmEventKind::ToolCall { title, status, .. } => Some((title.as_str(), status.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_events, [("write notes.txt", "pending"), ("write notes.txt", "completed")]);
+    s.close().await.unwrap();
+}
+
+#[derive(Debug)]
+struct DenyAll;
+
+impl PermissionHook for DenyAll {
+    fn decide(&self, _request: &PermissionRequest) -> Option<String> {
+        None
+    }
+}
+
+#[derive(Debug)]
+struct PickReject;
+
+impl PermissionHook for PickReject {
+    fn decide(&self, request: &PermissionRequest) -> Option<String> {
+        assert_eq!(request.options.len(), 3);
+        request.options.iter().find(|o| o.kind == "reject_once").map(|o| o.option_id.clone())
+    }
+}
+
+#[tokio::test]
+async fn custom_permission_hooks_are_honoured() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = AcpV1Driver::new(config(&[]));
+
+    let mut c = ctx(dir.path());
+    c.permission_hook = Arc::new(DenyAll);
+    let mut s = driver.start_session(c).await.unwrap();
+    let mut rx = s.events();
+    assert_eq!(s.prompt("write x").await.unwrap().text, "permission=cancelled");
+    assert!(
+        drain(&mut rx)
+            .iter()
+            .any(|e| matches!(e, SwarmEventKind::PermissionDecision { decision, .. } if decision == "cancelled"))
+    );
+    s.close().await.unwrap();
+
+    let mut c = ctx(dir.path());
+    c.permission_hook = Arc::new(PickReject);
+    let mut s = driver.start_session(c).await.unwrap();
+    assert_eq!(s.prompt("write x").await.unwrap().text, "permission=reject_once");
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn unknown_agent_requests_get_method_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = AcpV1Driver::new(config(&[])).start_session(ctx(dir.path())).await.unwrap();
+    assert_eq!(s.prompt("probe-unknown").await.unwrap().text, "unknown=-32601");
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cooperative_cancel_keeps_process_and_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = AcpV1Driver::new(config(&[])).start_session(ctx(dir.path())).await.unwrap();
+    assert_eq!(s.prompt("remember fig").await.unwrap().text, "stored");
+    let pid = s.prompt("pid").await.unwrap().text;
+    let token = s.cancel_token();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        token.cancel();
+    });
+    let started = std::time::Instant::now();
+    assert!(matches!(s.prompt("sleep").await.unwrap_err(), SwarmError::Cancelled));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(s.is_alive(), "cooperative cancel must not kill the agent");
+    assert!(!s.cancel_token().is_cancelled(), "token is replaced after a cancelled turn");
+    assert_eq!(s.prompt("recall").await.unwrap().text, "memory=fig");
+    assert_eq!(s.prompt("pid").await.unwrap().text, pid);
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn uncooperative_agent_is_terminated_after_grace() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&[]).with_cancel_grace(Duration::from_millis(200));
+    let mut s = AcpV1Driver::new(cfg).start_session(ctx(dir.path())).await.unwrap();
+    let token = s.cancel_token();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        token.cancel();
+    });
+    let started = std::time::Instant::now();
+    assert!(matches!(s.prompt("sleep-hard").await.unwrap_err(), SwarmError::Cancelled));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!s.is_alive());
+    assert!(matches!(s.prompt("recall").await.unwrap_err(), SwarmError::Harness(_)));
+}
+
+#[tokio::test]
+async fn turn_timeout_terminates_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&[]).with_turn_timeout(Duration::from_millis(200)).with_cancel_grace(Duration::from_millis(100));
+    let mut s = AcpV1Driver::new(cfg).start_session(ctx(dir.path())).await.unwrap();
+    assert!(matches!(s.prompt("sleep-hard").await.unwrap_err(), SwarmError::Timeout(200)));
+    assert!(!s.is_alive());
+}
+
+#[tokio::test]
+async fn resume_via_session_load_restores_context_in_new_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = AcpV1Driver::new(config(&[]));
+    let mut s = driver.start_session(ctx(dir.path())).await.unwrap();
+    assert_eq!(s.prompt("remember mango").await.unwrap().text, "stored");
+    let old_pid = s.prompt("pid").await.unwrap().text;
+    let handle = s.native_handle().unwrap();
+    s.close().await.unwrap();
+
+    let mut resumed = driver.resume_session(ctx(dir.path()), &handle).await.unwrap();
+    assert_eq!(resumed.native_handle().as_deref(), Some(handle.as_str()));
+    let mut rx = resumed.events();
+    // History replayed during session/load must not leak into the next turn.
+    assert_eq!(resumed.prompt("recall").await.unwrap().text, "memory=mango");
+    assert!(
+        !drain(&mut rx)
+            .iter()
+            .any(|e| matches!(e, SwarmEventKind::AgentMessageChunk { text } if text.starts_with("replayed")))
+    );
+    assert_ne!(resumed.prompt("pid").await.unwrap().text, old_pid);
+
+    // Capsule import with a native handle goes through session/load as well.
+    let capsule = resumed.export_capsule().await.unwrap();
+    resumed.close().await.unwrap();
+    let imported = driver.import_capsule(ctx(dir.path()), &capsule).await.unwrap();
+    assert!(imported.preamble.is_none());
+    let mut session = imported.session;
+    assert_eq!(session.prompt("recall").await.unwrap().text, "memory=mango");
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn resume_errors_are_typed() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = AcpV1Driver::new(config(&[]));
+    let err = driver.resume_session(ctx(dir.path()), "acp-session-missing").await.err().unwrap();
+    assert!(matches!(err, SwarmError::Harness(ref m) if m.contains("session not found")), "{err:?}");
+    assert!(matches!(driver.resume_session(ctx(dir.path()), " ").await.err().unwrap(), SwarmError::InvalidRequest(_)));
+
+    let no_load = AcpV1Driver::new(config(&["--no-load-session"]));
+    let err = no_load.resume_session(ctx(dir.path()), "anything").await.err().unwrap();
+    assert!(matches!(err, SwarmError::Unsupported(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn mcp_servers_are_forwarded_to_session_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = ctx(dir.path());
+    c.mcp_servers = vec![
+        json!({ "name": "files", "command": "mcp-files", "args": [], "env": [] }),
+        json!({ "type": "http", "name": "search", "url": "https://mcp.example/s", "headers": [] }),
+    ];
+    let mut s = AcpV1Driver::new(config(&[])).start_session(c).await.unwrap();
+    assert_eq!(s.prompt("mcp").await.unwrap().text, "mcp=files,search");
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_program_fails_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = AcpV1Driver::new(AcpV1Config::new("/nonexistent/agent-binary", ["acp"]));
+    assert!(driver.start_session(ctx(dir.path())).await.is_err());
+}

@@ -1,0 +1,142 @@
+//! Orchestrator configuration.
+
+use agent_swarm_core::{HarnessKind, SandboxTier};
+use agent_swarm_sandbox::{Cidr, TierPolicy};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+
+/// Embedded Sentinel egress proxy settings for [`SwarmOrchestrator`](crate::SwarmOrchestrator).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrchestratorSentinelConfig {
+    /// Bind an embedded `SentinelProxy`, route sandboxes through `ProxyOnly`,
+    /// and substitute surrogate tokens for scoped auth-pool secrets.
+    pub enabled: bool,
+    /// Listen address (`127.0.0.1:0` picks an ephemeral loopback port).
+    pub listen: SocketAddr,
+    /// Optional proxy URL advertised to spawned sandboxes (e.g.
+    /// `http://agent-swarmd:3128` when `listen` is `0.0.0.0:3128` inside a
+    /// container network); defaults to `http://<bound-addr>`.
+    #[serde(default)]
+    pub advertise_url: Option<String>,
+    /// Optional egress host allowlist.
+    pub allowed_hosts: Option<Vec<String>>,
+    /// Hosts restricted to read-only HTTP methods (`GET`, `HEAD`, `OPTIONS`).
+    #[serde(default)]
+    pub read_only_hosts: Vec<String>,
+    /// Domains blocked by the proxy; `None` uses [`SentinelConfig::default`](agent_swarm_sandbox::SentinelConfig::default) blocked domains.
+    pub blocked_domains: Option<Vec<String>>,
+    /// Private CIDRs exempt from private-IP blocking (tests only).
+    pub allow_private_for_tests: Vec<Cidr>,
+    /// Mapping of auth-slot env variable name (e.g. `OPENAI_API_KEY`) to
+    /// allowed upstream host domain suffixes for surrogate token swapping.
+    pub surrogate_hosts: BTreeMap<String, Vec<String>>,
+}
+
+impl Default for OrchestratorSentinelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            advertise_url: None,
+            allowed_hosts: None,
+            read_only_hosts: Vec::new(),
+            blocked_domains: None,
+            allow_private_for_tests: Vec::new(),
+            surrogate_hosts: BTreeMap::new(),
+        }
+    }
+}
+
+/// Warm pool sizing for one `(harness, tier)` pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarmPoolSpec {
+    /// Harness served by the slots.
+    pub harness: HarnessKind,
+    /// Tier of the slots.
+    pub tier: SandboxTier,
+    /// Slots kept warm (pre-created sandboxes) at all times.
+    pub min_warm: usize,
+    /// Hard ceiling of non-dedicated slots.
+    pub max_slots: usize,
+}
+
+/// Orchestrator tunables.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrchestratorConfig {
+    /// Warm pool specs.
+    pub warm_pools: Vec<WarmPoolSpec>,
+    /// Ceiling of non-dedicated slots for harnesses without a spec.
+    pub default_max_slots: usize,
+    /// Maximum queued (not yet running) tasks before `QUEUE_FULL`.
+    pub queue_capacity: usize,
+    /// Maximum concurrently running tasks.
+    pub max_concurrent: usize,
+    /// Fail-closed tier policy.
+    pub tier_policy: TierPolicy,
+    /// Replay ring per session supervisor.
+    pub replay_capacity: usize,
+    /// Events retained per task for SSE replay.
+    pub task_event_capacity: usize,
+    /// Finished tasks retained for status queries.
+    pub finished_task_retention: usize,
+    /// Capsules retained for `ImportCapsuleToFresh` recovery.
+    pub capsule_retention: usize,
+    /// Default task timeout.
+    pub default_task_timeout_ms: u64,
+    /// Default budget reservation per task (micro-USD) when the task sets none.
+    pub default_reservation_micro_usd: u64,
+    /// Idle sessions older than this are exported + closed by maintenance.
+    pub session_idle_ttl_ms: u64,
+    /// How long a task waits for a free slot before `NO_CAPACITY`.
+    pub slot_wait_timeout_ms: u64,
+    /// Prefix length used for KV-cache affinity hashing.
+    pub kv_prefix_bytes: usize,
+    /// Embedded Sentinel egress proxy and surrogate-token injection settings.
+    #[serde(default)]
+    pub sentinel: OrchestratorSentinelConfig,
+    /// Maximum number of concurrent isolated sessions hosted inside a single
+    /// shared warm sandbox (`IsolationMode::SharedSandbox`).
+    #[serde(default = "default_max_sessions_per_shared_sandbox")]
+    pub max_sessions_per_shared_sandbox: usize,
+}
+
+fn default_max_sessions_per_shared_sandbox() -> usize {
+    16
+}
+
+impl Default for OrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            warm_pools: Vec::new(),
+            default_max_slots: 4,
+            queue_capacity: 256,
+            max_concurrent: 16,
+            tier_policy: TierPolicy::default(),
+            replay_capacity: agent_swarm_harnesses::DEFAULT_REPLAY_CAPACITY,
+            task_event_capacity: 4096,
+            finished_task_retention: 1024,
+            capsule_retention: 1024,
+            default_task_timeout_ms: 30 * 60 * 1000,
+            default_reservation_micro_usd: 10_000,
+            session_idle_ttl_ms: 30 * 60 * 1000,
+            slot_wait_timeout_ms: 30_000,
+            kv_prefix_bytes: 2048,
+            sentinel: OrchestratorSentinelConfig::default(),
+            max_sessions_per_shared_sandbox: default_max_sessions_per_shared_sandbox(),
+        }
+    }
+}
+
+impl OrchestratorConfig {
+    /// Warm spec for a harness, if any.
+    pub fn spec_for(&self, harness: &HarnessKind) -> Option<&WarmPoolSpec> {
+        self.warm_pools.iter().find(|s| &s.harness == harness)
+    }
+
+    /// Maximum non-dedicated slots for a harness.
+    pub fn max_slots_for(&self, harness: &HarnessKind) -> usize {
+        self.spec_for(harness).map_or(self.default_max_slots, |s| s.max_slots.max(s.min_warm).max(1))
+    }
+}

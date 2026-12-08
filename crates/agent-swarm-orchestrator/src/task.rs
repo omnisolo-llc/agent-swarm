@@ -1,0 +1,311 @@
+//! Task records, handles and snapshots.
+
+use agent_swarm_core::{
+    EventSequencer, LossReport, SessionId, SwarmError, SwarmEvent, SwarmEventKind, TaskId, TaskResult, TaskStatus,
+};
+use agent_swarm_harnesses::redact::{scrub_error, scrub_event_kind};
+use agent_swarm_sandbox::LeakRedactor;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use tokio::sync::{broadcast, watch};
+use tokio_util::sync::CancellationToken;
+
+/// Lifecycle state of a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    /// Waiting in the queue.
+    Queued,
+    /// Executing.
+    Running,
+    /// Finished successfully.
+    Completed,
+    /// Finished with an error.
+    Failed,
+    /// Cancelled.
+    Cancelled,
+}
+
+impl TaskState {
+    /// `true` for terminal states.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, TaskState::Completed | TaskState::Failed | TaskState::Cancelled)
+    }
+}
+
+/// Serializable task error (stable code + message + HTTP status).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskError {
+    /// Stable machine code (see `SwarmError::code`).
+    pub code: String,
+    /// Human-readable message.
+    pub message: String,
+    /// Suggested HTTP status.
+    #[serde(skip)]
+    pub http_status: u16,
+}
+
+impl std::fmt::Display for TaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for TaskError {}
+
+impl From<&SwarmError> for TaskError {
+    fn from(e: &SwarmError) -> Self {
+        Self { code: e.code().into(), message: e.to_string(), http_status: e.http_status() }
+    }
+}
+
+impl From<SwarmError> for TaskError {
+    fn from(e: SwarmError) -> Self {
+        Self::from(&e)
+    }
+}
+
+/// Point-in-time view of a task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSnapshot {
+    /// Task id.
+    pub task_id: TaskId,
+    /// State.
+    pub state: TaskState,
+    /// Result when finished.
+    pub result: Option<TaskResult>,
+    /// Error when failed / cancelled.
+    pub error: Option<TaskError>,
+    /// Session, once assigned.
+    pub session_id: Option<SessionId>,
+}
+
+struct Inner {
+    state: TaskState,
+    events: VecDeque<SwarmEvent>,
+    result: Option<TaskResult>,
+    error: Option<TaskError>,
+    session_id: Option<SessionId>,
+}
+
+/// Shared per-task state (events, status, cancellation).
+pub(crate) struct TaskRecord {
+    pub id: TaskId,
+    pub cancel: CancellationToken,
+    seq: EventSequencer,
+    inner: Mutex<Inner>,
+    tx: broadcast::Sender<SwarmEvent>,
+    done_tx: watch::Sender<bool>,
+    capacity: usize,
+    redactor: LeakRedactor,
+}
+
+impl TaskRecord {
+    pub fn new(id: TaskId, capacity: usize, redactor: LeakRedactor) -> Self {
+        let (tx, _) = broadcast::channel(1024);
+        let (done_tx, _) = watch::channel(false);
+        Self {
+            id,
+            cancel: CancellationToken::new(),
+            seq: EventSequencer::new(),
+            inner: Mutex::new(Inner {
+                state: TaskState::Queued,
+                events: VecDeque::new(),
+                result: None,
+                error: None,
+                session_id: None,
+            }),
+            tx,
+            done_tx,
+            capacity: capacity.max(16),
+            redactor,
+        }
+    }
+
+    pub fn emit(&self, kind: SwarmEventKind) -> u64 {
+        let kind = scrub_event_kind(&self.redactor, kind);
+        let mut inner = self.inner.lock();
+        let ev = self.seq.stamp(&self.id, inner.session_id.as_ref(), kind);
+        let seq = ev.seq;
+        if inner.events.len() == self.capacity {
+            inner.events.pop_front();
+        }
+        if self.tx.receiver_count() > 0 {
+            inner.events.push_back(ev.clone());
+            let _ = self.tx.send(ev);
+        } else {
+            inner.events.push_back(ev);
+        }
+        seq
+    }
+
+    pub fn subscribe(&self, after_seq: u64) -> (Vec<SwarmEvent>, broadcast::Receiver<SwarmEvent>) {
+        let inner = self.inner.lock();
+        let replay = inner.events.iter().filter(|e| e.seq > after_seq).cloned().collect();
+        (replay, self.tx.subscribe())
+    }
+
+    pub fn set_running(&self) {
+        let mut inner = self.inner.lock();
+        if inner.state == TaskState::Queued {
+            inner.state = TaskState::Running;
+        }
+    }
+
+    pub fn set_session(&self, session: &SessionId) {
+        self.inner.lock().session_id = Some(session.clone());
+    }
+
+    pub fn state(&self) -> TaskState {
+        self.inner.lock().state
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.seq.last()
+    }
+
+    /// Record the terminal outcome exactly once and emit `Finished`.
+    pub fn finish(&self, outcome: Result<TaskResult, SwarmError>) {
+        let (status, error_msg) = {
+            let mut inner = self.inner.lock();
+            if inner.state.is_terminal() {
+                return;
+            }
+            match outcome {
+                Ok(mut result) => {
+                    result.output = self.redactor.redact_owned(result.output);
+                    result.error = result.error.map(|m| self.redactor.redact_owned(m));
+                    result.loss_report = result.loss_report.map(|lr| LossReport {
+                        notes: lr.notes.into_iter().map(|n| self.redactor.redact_owned(n)).collect(),
+                        ..lr
+                    });
+                    result.last_event_seq = self.seq.last() + 1;
+                    let status = result.status;
+                    inner.state = match status {
+                        TaskStatus::Completed => TaskState::Completed,
+                        TaskStatus::Failed => TaskState::Failed,
+                        TaskStatus::Cancelled => TaskState::Cancelled,
+                    };
+                    inner.error = result.error.clone().map(|m| TaskError {
+                        code: "HARNESS_ERROR".into(),
+                        message: m,
+                        http_status: 502,
+                    });
+                    let err = result.error.clone();
+                    inner.result = Some(result);
+                    (status, err)
+                }
+                Err(e) => {
+                    let e = scrub_error(&self.redactor, e);
+                    let cancelled = matches!(e, SwarmError::Cancelled);
+                    inner.state = if cancelled { TaskState::Cancelled } else { TaskState::Failed };
+                    let te = TaskError::from(&e);
+                    let msg = self.redactor.redact_owned(te.to_string());
+                    inner.error = Some(te);
+                    (if cancelled { TaskStatus::Cancelled } else { TaskStatus::Failed }, Some(msg))
+                }
+            }
+        };
+        self.emit(SwarmEventKind::Finished { status, error: error_msg });
+        let _ = self.done_tx.send(true);
+    }
+
+    pub fn snapshot(&self) -> TaskSnapshot {
+        let inner = self.inner.lock();
+        TaskSnapshot {
+            task_id: self.id.clone(),
+            state: inner.state,
+            result: inner.result.clone(),
+            error: inner.error.clone(),
+            session_id: inner.session_id.clone(),
+        }
+    }
+
+    pub fn done_rx(&self) -> watch::Receiver<bool> {
+        self.done_tx.subscribe()
+    }
+}
+
+/// Handle to a submitted task.
+#[derive(Clone)]
+pub struct TaskHandle {
+    /// Task id.
+    pub task_id: TaskId,
+    pub(crate) record: std::sync::Arc<TaskRecord>,
+}
+
+impl std::fmt::Debug for TaskHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskHandle").field("task_id", &self.task_id).finish()
+    }
+}
+
+impl TaskHandle {
+    /// Wait for the terminal outcome.
+    pub async fn wait(&self) -> Result<TaskResult, TaskError> {
+        let mut rx = self.record.done_rx();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+        let snap = self.record.snapshot();
+        match (snap.state, snap.result, snap.error) {
+            (TaskState::Completed, Some(r), _) => Ok(r),
+            (_, _, Some(e)) => Err(e),
+            (state, _, None) => Err(TaskError {
+                code: "INTERNAL".into(),
+                message: format!("task ended in state {state:?} without result"),
+                http_status: 500,
+            }),
+        }
+    }
+
+    /// Current snapshot.
+    pub fn snapshot(&self) -> TaskSnapshot {
+        self.record.snapshot()
+    }
+
+    /// Replay events after `after_seq` and follow live ones.
+    pub fn subscribe(&self, after_seq: u64) -> (Vec<SwarmEvent>, broadcast::Receiver<SwarmEvent>) {
+        self.record.subscribe(after_seq)
+    }
+
+    /// Request cancellation.
+    pub fn cancel(&self) {
+        self.record.cancel.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emit_skips_broadcast_without_subscribers_and_delivers_gaplessly_once_subscribed() {
+        let rec = TaskRecord::new(TaskId::new("t-emit"), 16, LeakRedactor::default());
+        assert_eq!(rec.tx.receiver_count(), 0);
+        assert_eq!(rec.emit(SwarmEventKind::Log { level: "info".into(), message: "before-1".into() }), 1);
+        assert_eq!(rec.emit(SwarmEventKind::Log { level: "info".into(), message: "before-2".into() }), 2);
+
+        // Subscribe replays buffered events emitted while receiver_count == 0 and receives subsequent live ones.
+        let (replay, mut rx) = rec.subscribe(0);
+        assert_eq!(replay.len(), 2);
+        assert_eq!(replay[0].seq, 1);
+        assert_eq!(replay[1].seq, 2);
+        assert_eq!(rec.tx.receiver_count(), 1);
+
+        assert_eq!(rec.emit(SwarmEventKind::Log { level: "info".into(), message: "live-3".into() }), 3);
+        let live = rx.try_recv().unwrap();
+        assert_eq!(live.seq, 3);
+        assert_eq!(live.kind, SwarmEventKind::Log { level: "info".into(), message: "live-3".into() });
+
+        // Dropping receiver returns receiver_count to 0 while still buffering future events.
+        drop(rx);
+        assert_eq!(rec.tx.receiver_count(), 0);
+        assert_eq!(rec.emit(SwarmEventKind::Log { level: "info".into(), message: "after-4".into() }), 4);
+        let (replay2, _rx2) = rec.subscribe(2);
+        assert_eq!(replay2.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![3, 4]);
+    }
+}

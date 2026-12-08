@@ -1,0 +1,73 @@
+//! # agent-swarm-core
+//!
+//! Vendor-neutral, dependency-light core types shared by every `agent-swarm`
+//! crate and mirrored by the canonical Protobuf contract at
+//! `proto/agent_swarm/v1/swarm.proto`.
+//!
+//! * [`TaskRequest`] / [`TaskResult`] — a unit of agent work and its outcome.
+//! * [`SessionPolicy`] — caller-controlled choice between reusing a live
+//!   session, starting a fresh session (optionally in a reset warm sandbox),
+//!   or demanding a dedicated fresh sandbox.
+//! * [`SessionCapsule`] + [`LossReport`] — portable cross-worker /
+//!   cross-harness session handoff.
+//! * [`SwarmEvent`] — monotonically sequenced streaming frames.
+//! * [`FenceToken`] — monotonic fencing for session ownership.
+//! * [`SwarmError`] — typed, fail-closed errors with stable wire codes.
+
+pub mod capsule;
+pub mod checkpoint;
+pub mod error;
+pub mod event;
+pub mod harness;
+pub mod hygiene;
+pub mod ids;
+pub mod lifecycle;
+pub mod policy;
+pub mod process;
+pub mod redact;
+pub mod sandbox;
+pub mod task;
+pub mod time;
+pub mod worktree;
+
+pub use capsule::{CapsuleTurn, ImportMode, LossReport, SessionCapsule, TurnRole};
+pub use checkpoint::{
+    CheckpointError, CheckpointState, DEFAULT_MAX_LINEAGE_DEPTH, ForkOptions, ForkPlan, MAX_SESSION_ID_LEN,
+    SessionCheckpoint, SessionCheckpointStore, plan_fork_checkpoint, trace_ancestry, validate_session_id,
+};
+pub use error::{Result, SwarmError};
+pub use event::{EventSequencer, SwarmEvent, SwarmEventKind};
+pub use harness::{HarnessCapabilities, HarnessKind};
+pub use hygiene::{
+    DEFAULT_HARNESS_PREFIXES, DEFAULT_NON_SESSION_STEMS, is_non_session_config_id,
+    is_non_session_config_id_with_extras, is_non_session_config_stem, is_non_session_config_stem_with_extra,
+};
+pub use ids::{FenceCounter, FenceToken, SessionId, SlotId, TaskId};
+pub use lifecycle::{
+    AutoMemoryScribeConfig, AutoMemoryScribeState, CompactionSavingsLog, DEFAULT_STALL_THRESHOLD_MINUTES,
+    ExtractedMemoryCandidate, HandoffState, InteractionState, LifecycleError, LifecycleFamily, LifecycleState,
+    ManagedAttemptState, ManagedBindingState, ManagedSessionState, ManagedTaskState, ManagedTurnState,
+    MemoryFactCategory, ModifiedFileEntry, ModifiedFileStatus, ModifiedFilesHandoffPacket, ProcessState,
+    ROLLOVER_FILL_THRESHOLD, ROLLOVER_MIN_TURNS, RecoveryPreFlightInput, RolloverHandoffPacket, SafetyGuardViolation,
+    SessionFailureKind, StructuredRolloverSummary, TRANSIENT_OVERLOAD_RETRY_DELAY_SECONDS, ToolCallState,
+    VersionedState, WARM_CACHE_FILL_THRESHOLD, WARM_CACHE_MAX_IDLE_SECONDS, WarmCompactionCheck,
+    ZeroLossFailoverAction, build_rollover_handoff_packet, build_structured_rollover_packet, check_recovery_safety,
+    extract_durable_memory_facts, is_session_stalled, plan_zero_loss_failover, record_compaction_savings,
+    run_auto_memory_scribe_turn, should_offer_session_rollover, should_warm_cache_compact,
+};
+pub use policy::{OnMissing, SessionPolicy};
+pub use process::{IdentityWrapper, ProcessSpec, ProcessWrapper};
+pub use redact::{
+    GUEST_ENV_END, POSIX_ENV_EXEC, RedactedMap, collect_env_secrets, encode_guest_env_stdin, is_baseline_env_key,
+    is_safe_argv_env, is_valid_posix_env_key, mask_secret_remnant,
+};
+pub use sandbox::{
+    IsolationMode, NetworkMode, ReadOnlyMount, ResourceLimits, SandboxHandle, SandboxSpec, SandboxTier,
+    WorkspaceIsolation,
+};
+pub use task::{PayerMode, TaskRequest, TaskResult, TaskStatus, Usage};
+pub use time::now_ms;
+pub use worktree::{
+    ProvisionedWorktree, SparseCheckoutMode, WorktreeConfig, WorktreeLocationMode, is_sensitive_worktree_include,
+    resolve_worktree_path, sanitize_worktree_component, validate_worktree_include_path,
+};

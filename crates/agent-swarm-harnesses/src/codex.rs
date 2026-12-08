@@ -1,0 +1,671 @@
+//! Codex CLI driver (`codex exec --json`).
+//!
+//! Each turn launches one `codex exec` process that reads the prompt from
+//! stdin and prints JSONL events. The first turn starts a new thread; the
+//! `thread.started` event yields the thread id, which becomes the native
+//! handle. Later turns run `codex exec resume <thread_id>` so conversation
+//! context persists across processes, and the same handle resumes a session
+//! on another worker.
+//!
+//! Credentials are strictly operator-supplied through the session
+//! environment (for example `OPENAI_API_KEY` or a `CODEX_HOME` holding an
+//! existing login); the driver never bundles or downloads the CLI.
+
+use crate::acp::{McpTransport, classify_agent_failure, parse_mcp_servers, truncate};
+use crate::driver::{AgentHarnessDriver, LiveSession, SessionContext, TurnOutcome};
+use crate::process::ManagedChild;
+use crate::redact::{allocate_mcp_env_var, scrub_error, scrub_event_kind};
+use agent_swarm_core::{
+    HarnessCapabilities, HarnessKind, ProcessSpec, RedactedMap, Result, SessionId, SwarmError, SwarmEventKind, Usage,
+};
+use agent_swarm_sandbox::LeakRedactor;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+const LOG_LINE_LIMIT: usize = 512;
+const EVENT_CAPACITY: usize = 1024;
+
+fn default_turn_timeout_ms() -> u64 {
+    30 * 60 * 1000
+}
+
+fn default_cancel_grace_ms() -> u64 {
+    2_000
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Configuration of the Codex CLI harness.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexConfig {
+    /// Program to execute (default `codex`).
+    pub program: String,
+    /// Arguments placed before the `exec` subcommand.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Extra `exec` options placed after the generated flags (e.g.
+    /// `["--sandbox", "workspace-write"]`).
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    /// Extra environment merged under the session environment (redacted from
+    /// `Debug` and omitted from serialization).
+    #[serde(default, skip_serializing)]
+    pub env: BTreeMap<String, String>,
+    /// Pass `--skip-git-repo-check` (workspaces are not always git repos).
+    #[serde(default = "default_true")]
+    pub skip_git_repo_check: bool,
+    /// Per-turn timeout.
+    #[serde(default = "default_turn_timeout_ms")]
+    pub turn_timeout_ms: u64,
+    /// Grace period between `SIGTERM` and `SIGKILL` on cancellation.
+    #[serde(default = "default_cancel_grace_ms")]
+    pub cancel_grace_ms: u64,
+}
+
+impl fmt::Debug for CodexConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodexConfig")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("extra_args", &self.extra_args)
+            .field("env", &RedactedMap(&self.env))
+            .field("skip_git_repo_check", &self.skip_git_repo_check)
+            .field("turn_timeout_ms", &self.turn_timeout_ms)
+            .field("cancel_grace_ms", &self.cancel_grace_ms)
+            .finish()
+    }
+}
+
+impl Default for CodexConfig {
+    fn default() -> Self {
+        Self::new("codex")
+    }
+}
+
+impl CodexConfig {
+    /// Configuration running `program` with default options.
+    pub fn new(program: impl Into<String>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            extra_args: Vec::new(),
+            env: BTreeMap::new(),
+            skip_git_repo_check: true,
+            turn_timeout_ms: default_turn_timeout_ms(),
+            cancel_grace_ms: default_cancel_grace_ms(),
+        }
+    }
+
+    /// Set the arguments placed before `exec`.
+    #[must_use]
+    pub fn with_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set the extra `exec` options.
+    #[must_use]
+    pub fn with_extra_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.extra_args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set the cancellation grace period.
+    #[must_use]
+    pub fn with_cancel_grace(mut self, grace: Duration) -> Self {
+        self.cancel_grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        self
+    }
+}
+
+/// Driver for the Codex CLI.
+#[derive(Debug, Clone, Default)]
+pub struct CodexDriver {
+    cfg: CodexConfig,
+}
+
+impl CodexDriver {
+    /// Create from configuration.
+    pub fn new(cfg: CodexConfig) -> Self {
+        Self { cfg }
+    }
+
+    /// Configuration.
+    pub fn config(&self) -> &CodexConfig {
+        &self.cfg
+    }
+
+    /// Command-line arguments for one turn (`thread` resumes an existing thread).
+    ///
+    /// MCP env variables use `${VAR}` indirection and remote headers use
+    /// `env_http_headers` so no secret literal appears on `argv`.
+    pub fn build_args(&self, ctx: &SessionContext, thread: Option<&str>) -> Result<Vec<String>> {
+        let (args, _) = self.build_args_and_mcp_env(ctx, thread)?;
+        Ok(args)
+    }
+
+    fn build_args_and_mcp_env(
+        &self,
+        ctx: &SessionContext,
+        thread: Option<&str>,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        let mut args = self.cfg.args.clone();
+        args.push("exec".into());
+        if thread.is_some() {
+            args.push("resume".into());
+        }
+        args.push("--json".into());
+        if self.cfg.skip_git_repo_check {
+            args.push("--skip-git-repo-check".into());
+        }
+        if let Some(model) = ctx.model.as_deref().filter(|m| !m.is_empty()) {
+            args.push("--model".into());
+            args.push(model.into());
+        }
+        let (overrides, mcp_env) = codex_mcp_overrides_with_env(&ctx.mcp_servers)?;
+        for override_ in overrides {
+            args.push("-c".into());
+            args.push(override_);
+        }
+        args.extend(self.cfg.extra_args.iter().cloned());
+        if let Some(thread) = thread {
+            args.push(thread.into());
+        }
+        args.push("-".into());
+        Ok((args, mcp_env))
+    }
+}
+
+/// TOML basic string (JSON string escapes are a subset TOML accepts).
+fn toml_string(s: &str) -> String {
+    serde_json::Value::String(s.to_owned()).to_string()
+}
+
+fn toml_inline_table(map: &BTreeMap<String, String>) -> String {
+    let body: Vec<String> = map.iter().map(|(k, v)| format!("{} = {}", toml_string(k), toml_string(v))).collect();
+    format!("{{{}}}", body.join(", "))
+}
+
+/// Translate ACP-shaped MCP descriptors into `codex -c mcp_servers.<name>.*`
+/// overrides using env-var indirection (`${VAR}` / `env_http_headers`) so secret
+/// literals are omitted from `argv`, returning `(overrides, env_vars)`.
+fn codex_mcp_overrides_with_env(values: &[Value]) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+    let mut out = Vec::new();
+    let mut mcp_env = BTreeMap::new();
+    for (srv_idx, server) in parse_mcp_servers(values)?.into_iter().enumerate() {
+        if !server.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return Err(SwarmError::InvalidRequest(format!(
+                "MCP server name `{}` must match [A-Za-z0-9_-]+ for Codex",
+                server.name
+            )));
+        }
+        let prefix = format!("mcp_servers.{}", server.name);
+        match server.transport {
+            McpTransport::Stdio { command, args, env } => {
+                out.push(format!("{prefix}.command={}", toml_string(&command)));
+                let args: Vec<String> = args.iter().map(|a| toml_string(a)).collect();
+                out.push(format!("{prefix}.args=[{}]", args.join(", ")));
+                if !env.is_empty() {
+                    let mut env_refs = BTreeMap::new();
+                    for (k, v) in env {
+                        let var = allocate_mcp_env_var(&mut mcp_env, srv_idx, "ENV", &k, v);
+                        env_refs.insert(k, format!("${{{var}}}"));
+                    }
+                    out.push(format!("{prefix}.env={}", toml_inline_table(&env_refs)));
+                }
+            }
+            McpTransport::Remote { url, headers, .. } => {
+                out.push(format!("{prefix}.url={}", toml_string(&url)));
+                if !headers.is_empty() {
+                    let mut header_refs = BTreeMap::new();
+                    for (k, v) in headers {
+                        let var = allocate_mcp_env_var(&mut mcp_env, srv_idx, "HDR", &k, v);
+                        header_refs.insert(k, var);
+                    }
+                    out.push(format!("{prefix}.env_http_headers={}", toml_inline_table(&header_refs)));
+                }
+            }
+        }
+    }
+    Ok((out, mcp_env))
+}
+
+/// Translate ACP-shaped MCP descriptors into `codex -c mcp_servers.<name>.*` overrides.
+fn codex_mcp_overrides(values: &[Value]) -> Result<Vec<String>> {
+    Ok(codex_mcp_overrides_with_env(values)?.0)
+}
+
+#[async_trait]
+impl AgentHarnessDriver for CodexDriver {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Codex
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            streaming: true,
+            native_resume: true,
+            persistent_process: false,
+            cooperative_cancel: false,
+            permission_requests: false,
+            mcp_servers: true,
+            native_capsule_import: false,
+        }
+    }
+
+    async fn start_session(&self, ctx: SessionContext) -> Result<Box<dyn LiveSession>> {
+        codex_mcp_overrides(&ctx.mcp_servers)?;
+        Ok(Box::new(CodexSession::new(self.cfg.clone(), ctx, None)))
+    }
+
+    async fn resume_session(&self, ctx: SessionContext, native_handle: &str) -> Result<Box<dyn LiveSession>> {
+        if native_handle.trim().is_empty() {
+            return Err(SwarmError::InvalidRequest("empty Codex thread id".into()));
+        }
+        codex_mcp_overrides(&ctx.mcp_servers)?;
+        Ok(Box::new(CodexSession::new(self.cfg.clone(), ctx, Some(native_handle.to_owned()))))
+    }
+}
+
+/// Exit status of a per-turn process.
+#[derive(Debug)]
+pub(crate) struct ProcessExit {
+    /// Exit code, if the process exited on its own.
+    pub(crate) code: Option<i32>,
+    /// Last stderr lines.
+    pub(crate) stderr: Vec<String>,
+}
+
+/// Execution context for [`run_jsonl_turn`].
+pub(crate) struct JsonlTurnContext<'a> {
+    pub(crate) cancel: &'a CancellationToken,
+    pub(crate) timeout_ms: u64,
+    pub(crate) grace: Duration,
+    pub(crate) events: &'a broadcast::Sender<SwarmEventKind>,
+    pub(crate) redactor: &'a LeakRedactor,
+}
+
+/// Run one per-turn JSONL process: write `stdin_payload` then close stdin,
+/// pass every JSON object line to `on_event`, and honour cancellation
+/// (`SIGTERM` -> grace -> `SIGKILL` of the process group) and the timeout.
+pub(crate) async fn run_jsonl_turn(
+    spec: &ProcessSpec,
+    stdin_payload: String,
+    ctx: JsonlTurnContext<'_>,
+    mut on_event: impl FnMut(&Value) + Send,
+) -> Result<ProcessExit> {
+    let (mut child, mut io) = ManagedChild::spawn(spec).await?;
+    let mut stdin = io.stdin;
+    let writer = tokio::spawn(async move {
+        let _ = stdin.write_all(stdin_payload.as_bytes()).await;
+        let _ = stdin.flush().await;
+    });
+    let read = async {
+        let mut scratch = Vec::new();
+        loop {
+            let Some(line) = crate::framing::read_bounded_json_line_into(
+                &mut io.stdout,
+                &mut scratch,
+                crate::framing::DEFAULT_MAX_LINE_BYTES,
+            )
+            .await
+            .map_err(SwarmError::from)?
+            else {
+                return Ok::<_, SwarmError>(());
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(value) if value.is_object() => on_event(&value),
+                _ => {
+                    let _ = ctx.events.send(SwarmEventKind::Log {
+                        level: "debug".into(),
+                        message: ctx.redactor.redact(&truncate(trimmed, LOG_LINE_LIMIT)),
+                    });
+                }
+            }
+        }
+    };
+    let result = tokio::select! {
+        r = read => r,
+        () = ctx.cancel.cancelled() => Err(SwarmError::Cancelled),
+        () = tokio::time::sleep(Duration::from_millis(ctx.timeout_ms)) => Err(SwarmError::Timeout(ctx.timeout_ms)),
+    };
+    writer.abort();
+    match result {
+        Ok(()) => {
+            let code = child.wait_timeout(Duration::from_secs(10)).await;
+            child.terminate(Duration::from_millis(50)).await;
+            let stderr = child.stderr_tail().into_iter().map(|l| ctx.redactor.redact(&l)).collect();
+            Ok(ProcessExit { code, stderr })
+        }
+        Err(err) => {
+            child.terminate(ctx.grace).await;
+            Err(scrub_error(ctx.redactor, err))
+        }
+    }
+}
+
+/// Accumulated state of one Codex turn.
+#[derive(Debug, Default)]
+struct CodexTurn {
+    thread_id: Option<String>,
+    messages: Vec<String>,
+    usage: Option<Usage>,
+    failure: Option<String>,
+    completed: bool,
+    redactor: LeakRedactor,
+}
+
+impl CodexTurn {
+    fn with_redactor(redactor: LeakRedactor) -> Self {
+        Self { redactor, ..Default::default() }
+    }
+}
+
+fn codex_usage(value: &Value) -> Usage {
+    let get = |k: &str| value.get(k).and_then(Value::as_u64).unwrap_or(0);
+    Usage {
+        input_tokens: get("input_tokens"),
+        output_tokens: get("output_tokens"),
+        cached_input_tokens: get("cached_input_tokens"),
+        cost_micro_usd: 0,
+    }
+}
+
+fn codex_item_title(item: &Value) -> String {
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or("item");
+    let field = |k: &str| item.get(k).and_then(Value::as_str).map(str::to_owned);
+    match kind {
+        "command_execution" => field("command").unwrap_or_else(|| kind.into()),
+        "mcp_tool_call" => match (field("server"), field("tool")) {
+            (Some(s), Some(t)) => format!("{s}/{t}"),
+            (_, Some(t)) => t,
+            _ => kind.into(),
+        },
+        "web_search" => field("query").map(|q| format!("web_search: {q}")).unwrap_or_else(|| kind.into()),
+        "file_change" => {
+            let paths: Vec<&str> = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .map(|c| c.iter().filter_map(|x| x.get("path").and_then(Value::as_str)).collect())
+                .unwrap_or_default();
+            if paths.is_empty() { kind.into() } else { format!("file_change: {}", paths.join(", ")) }
+        }
+        other => other.into(),
+    }
+}
+
+impl CodexTurn {
+    fn apply(&mut self, event: &Value, events: &broadcast::Sender<SwarmEventKind>) {
+        let kind = event.get("type").and_then(Value::as_str).unwrap_or_default();
+        match kind {
+            "thread.started" => {
+                self.thread_id = event.get("thread_id").and_then(Value::as_str).map(str::to_owned);
+            }
+            "turn.completed" => {
+                self.completed = true;
+                self.usage = Some(event.get("usage").map(codex_usage).unwrap_or_default());
+            }
+            "turn.failed" => {
+                let msg = event.pointer("/error/message").and_then(Value::as_str).unwrap_or("turn failed");
+                self.failure.get_or_insert_with(|| msg.to_owned());
+            }
+            "error" => {
+                let msg = event.get("message").and_then(Value::as_str).unwrap_or("codex error");
+                self.failure.get_or_insert_with(|| msg.to_owned());
+            }
+            "item.started" | "item.updated" | "item.completed" => {
+                let Some(item) = event.get("item") else { return };
+                let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+                let text = item.get("text").and_then(Value::as_str);
+                match item_type {
+                    "agent_message" => {
+                        if let (true, Some(text)) = (kind == "item.completed", text) {
+                            let clean = self.redactor.redact(text);
+                            self.messages.push(clean.clone());
+                            let _ = events.send(SwarmEventKind::AgentMessageChunk { text: clean });
+                        }
+                    }
+                    "reasoning" => {
+                        if let (true, Some(text)) = (kind == "item.completed", text) {
+                            let _ = events.send(SwarmEventKind::AgentThoughtChunk { text: self.redactor.redact(text) });
+                        }
+                    }
+                    "todo_list" => {}
+                    "error" => {
+                        let _ = events.send(SwarmEventKind::Log {
+                            level: "warn".into(),
+                            message: self
+                                .redactor
+                                .redact(item.get("message").and_then(Value::as_str).unwrap_or("item error")),
+                        });
+                    }
+                    _ => {
+                        let id = item.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+                        let status = match (kind, item.get("status").and_then(Value::as_str)) {
+                            ("item.completed", Some("failed" | "declined")) => "failed",
+                            ("item.completed", _) => "completed",
+                            (_, Some("failed")) => "failed",
+                            _ => "in_progress",
+                        };
+                        let _ = events.send(SwarmEventKind::ToolCall {
+                            id,
+                            title: self.redactor.redact(&codex_item_title(item)),
+                            status: status.into(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct CodexSession {
+    cfg: CodexConfig,
+    ctx: SessionContext,
+    thread_id: Option<String>,
+    redactor: LeakRedactor,
+    events: broadcast::Sender<SwarmEventKind>,
+    cancel: CancellationToken,
+}
+
+impl CodexSession {
+    fn new(cfg: CodexConfig, ctx: SessionContext, thread_id: Option<String>) -> Self {
+        let redactor = ctx.effective_redactor(Some(&cfg.env));
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        Self { cfg, ctx, thread_id, redactor, events, cancel: CancellationToken::new() }
+    }
+
+    fn spec(&self) -> Result<ProcessSpec> {
+        let driver = CodexDriver::new(self.cfg.clone());
+        let (args, mcp_env) = driver.build_args_and_mcp_env(&self.ctx, self.thread_id.as_deref())?;
+        let mut env = self.cfg.env.clone();
+        env.extend(self.ctx.env.clone());
+        env.extend(mcp_env);
+        self.ctx.wrapper.wrap(ProcessSpec {
+            program: self.cfg.program.clone(),
+            args,
+            env,
+            guest_env_stdin: BTreeMap::new(),
+            cwd: Some(self.ctx.workdir.clone()),
+        })
+    }
+}
+
+#[async_trait]
+impl LiveSession for CodexSession {
+    fn session_id(&self) -> &SessionId {
+        &self.ctx.session_id
+    }
+
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Codex
+    }
+
+    fn native_handle(&self) -> Option<String> {
+        self.thread_id.clone()
+    }
+
+    async fn prompt(&mut self, text: &str) -> Result<TurnOutcome> {
+        let spec = self.spec()?;
+        let cancel = self.cancel.clone();
+        let events = self.events.clone();
+        let mut turn = CodexTurn::with_redactor(self.redactor.clone());
+        let exit = run_jsonl_turn(
+            &spec,
+            text.to_owned(),
+            JsonlTurnContext {
+                cancel: &cancel,
+                timeout_ms: self.cfg.turn_timeout_ms,
+                grace: Duration::from_millis(self.cfg.cancel_grace_ms),
+                events: &self.events,
+                redactor: &self.redactor,
+            },
+            |event| turn.apply(event, &events),
+        )
+        .await;
+        let exit = match exit {
+            Ok(exit) => exit,
+            Err(err) => {
+                if matches!(err, SwarmError::Cancelled | SwarmError::Timeout(_)) {
+                    self.cancel = CancellationToken::new();
+                }
+                return Err(scrub_error(&self.redactor, err));
+            }
+        };
+        if let Some(thread) = turn.thread_id.take() {
+            self.thread_id = Some(thread);
+        }
+        if let Some(failure) = turn.failure {
+            return Err(scrub_error(&self.redactor, classify_agent_failure(&failure)));
+        }
+        if !turn.completed {
+            return Err(scrub_error(
+                &self.redactor,
+                SwarmError::Harness(format!(
+                    "codex exited ({}) without completing the turn; stderr: {}",
+                    exit.code.map_or_else(|| "signal".to_owned(), |c| c.to_string()),
+                    exit.stderr.join(" | ")
+                )),
+            ));
+        }
+        let usage = turn.usage.unwrap_or_default();
+        let _ = self.events.send(scrub_event_kind(&self.redactor, SwarmEventKind::UsageUpdate { usage }));
+        let text = self.redactor.redact(&turn.messages.join("\n"));
+        Ok(TurnOutcome { text, stop_reason: "end_turn".into(), usage })
+    }
+
+    fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    fn events(&self) -> broadcast::Receiver<SwarmEventKind> {
+        self.events.subscribe()
+    }
+
+    fn is_alive(&mut self) -> bool {
+        true
+    }
+
+    async fn close(self: Box<Self>) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ctx() -> SessionContext {
+        SessionContext::new(SessionId::new("s"), "/work")
+    }
+
+    #[test]
+    fn builds_new_and_resume_args() {
+        let d = CodexDriver::new(CodexConfig::new("codex").with_extra_args(["--sandbox", "workspace-write"]));
+        let mut c = ctx();
+        c.model = Some("gpt-x".into());
+        assert_eq!(
+            d.build_args(&c, None).unwrap(),
+            ["exec", "--json", "--skip-git-repo-check", "--model", "gpt-x", "--sandbox", "workspace-write", "-"]
+        );
+        assert_eq!(
+            d.build_args(&ctx(), Some("t-1")).unwrap(),
+            ["exec", "resume", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "t-1", "-"]
+        );
+    }
+
+    #[test]
+    fn mcp_overrides_are_toml() {
+        let canary_env = "sk-canary-codex-mcp-secret-11";
+        let canary_hdr = "Bearer codex-mcp-header-22";
+        let (o, mcp_env) = codex_mcp_overrides_with_env(&[
+            json!({ "name": "fs", "command": "mcp \"fs\"", "args": ["a"], "env": [{ "name": "K", "value": canary_env }] }),
+            json!({ "type": "http", "name": "web", "url": "https://x/y", "headers": [{ "name": "Authorization", "value": canary_hdr }] }),
+        ])
+        .unwrap();
+        assert_eq!(
+            o,
+            [
+                r#"mcp_servers.fs.command="mcp \"fs\"""#,
+                r#"mcp_servers.fs.args=["a"]"#,
+                r#"mcp_servers.fs.env={"K" = "${SWARM_MCP_0_ENV_K}"}"#,
+                r#"mcp_servers.web.url="https://x/y""#,
+                r#"mcp_servers.web.env_http_headers={"Authorization" = "SWARM_MCP_1_HDR_AUTHORIZATION"}"#,
+            ]
+        );
+        let joined = o.join(" ");
+        assert!(!joined.contains(canary_env));
+        assert!(!joined.contains(canary_hdr));
+        assert_eq!(mcp_env.get("SWARM_MCP_0_ENV_K").map(String::as_str), Some(canary_env));
+        assert_eq!(mcp_env.get("SWARM_MCP_1_HDR_AUTHORIZATION").map(String::as_str), Some(canary_hdr));
+        assert!(codex_mcp_overrides(&[json!({ "name": "bad.name", "command": "x" })]).is_err());
+    }
+
+    #[test]
+    fn parses_turn_events() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let mut turn = CodexTurn::default();
+        for e in [
+            json!({ "type": "thread.started", "thread_id": "th" }),
+            json!({ "type": "item.started", "item": { "id": "i1", "type": "command_execution", "command": "ls", "status": "in_progress" } }),
+            json!({ "type": "item.completed", "item": { "id": "i1", "type": "command_execution", "command": "ls", "status": "completed" } }),
+            json!({ "type": "item.completed", "item": { "id": "i2", "type": "agent_message", "text": "hi" } }),
+            json!({ "type": "turn.completed", "usage": { "input_tokens": 10, "cached_input_tokens": 4, "output_tokens": 3 } }),
+        ] {
+            turn.apply(&e, &tx);
+        }
+        assert_eq!(turn.thread_id.as_deref(), Some("th"));
+        assert_eq!(turn.messages, ["hi"]);
+        assert_eq!(
+            turn.usage.unwrap(),
+            Usage { input_tokens: 10, output_tokens: 3, cached_input_tokens: 4, cost_micro_usd: 0 }
+        );
+        assert!(matches!(rx.try_recv().unwrap(), SwarmEventKind::ToolCall { status, .. } if status == "in_progress"));
+        assert!(
+            matches!(rx.try_recv().unwrap(), SwarmEventKind::ToolCall { status, title, .. } if status == "completed" && title == "ls")
+        );
+    }
+}

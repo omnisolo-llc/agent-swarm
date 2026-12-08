@@ -1,0 +1,392 @@
+//! `agent-swarmd` JSON configuration.
+
+use agent_swarm_core::{PayerMode, Result, SwarmError};
+use agent_swarm_harnesses::custom::{CustomCliConfig, CustomCliDriver};
+use agent_swarm_harnesses::{
+    AcpV1Config, AcpV1Driver, ClaudeCodeConfig, ClaudeCodeDriver, CodexConfig, CodexDriver, HarnessRegistry,
+    OpenCodeDriver,
+};
+use agent_swarm_orchestrator::{OrchestratorConfig, OrchestratorSentinelConfig, SwarmOrchestrator, WarmPoolSpec};
+use agent_swarm_quota::{AuthPool, AuthSlot, BudgetScope, PoolStrategy, UsageLedger};
+use agent_swarm_sandbox::{
+    DockerConfig, DockerProvider, K8sAgentSandboxProvider, K8sConfig, LocalProcessConfig, LocalProcessProvider,
+    MicroVmConfig, MicroVmProvider, TierPolicy,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// One harness entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HarnessEntry {
+    /// Built-in deterministic mock agent (`custom:<name>`), for smoke tests.
+    Mock {
+        /// Name.
+        name: String,
+    },
+    /// Operator-defined custom CLI.
+    Custom(CustomCliConfig),
+    /// Generic ACP v1 agent.
+    AcpV1 {
+        /// Program.
+        program: String,
+        /// Arguments.
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    /// Codex CLI.
+    Codex {
+        /// Program (default `codex`).
+        #[serde(default)]
+        program: Option<String>,
+    },
+    /// Claude Code CLI (BYOK).
+    ClaudeCode {
+        /// Program (default `claude`).
+        #[serde(default)]
+        program: Option<String>,
+    },
+    /// OpenCode CLI (ACP mode).
+    OpenCode {
+        /// Program (default `opencode`).
+        #[serde(default)]
+        program: Option<String>,
+    },
+}
+
+/// Pool strategy selector.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StrategyEntry {
+    /// Exhaust-first with switchover threshold.
+    ExhaustFirst {
+        /// Switch at this used percentage.
+        switch_at_pct: f64,
+    },
+    /// Most remaining quota first.
+    MaxQuota,
+    /// Round robin.
+    RoundRobin,
+    /// Prefer slots whose reset is imminent.
+    PreResetBurst {
+        /// Burst window.
+        burst_window_ms: u64,
+    },
+}
+
+impl From<StrategyEntry> for PoolStrategy {
+    fn from(s: StrategyEntry) -> Self {
+        match s {
+            StrategyEntry::ExhaustFirst { switch_at_pct } => PoolStrategy::ExhaustFirst { switch_at_pct },
+            StrategyEntry::MaxQuota => PoolStrategy::MaxQuota,
+            StrategyEntry::RoundRobin => PoolStrategy::RoundRobin,
+            StrategyEntry::PreResetBurst { burst_window_ms } => PoolStrategy::PreResetBurst { burst_window_ms },
+        }
+    }
+}
+
+/// Credential slot; secret values are read from the daemon environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthSlotEntry {
+    /// Slot id.
+    pub id: String,
+    /// Provider (harness wire name, e.g. `codex`).
+    pub provider: String,
+    /// Account label.
+    #[serde(default)]
+    pub account: String,
+    /// Payer mode.
+    #[serde(default)]
+    pub payer: PayerMode,
+    /// Agent env var -> daemon env var holding the secret.
+    #[serde(default)]
+    pub env_from: BTreeMap<String, String>,
+    /// Weight.
+    #[serde(default = "one")]
+    pub weight: u32,
+}
+
+fn one() -> u32 {
+    1
+}
+
+/// Budget entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetEntry {
+    /// Tenant.
+    pub tenant: String,
+    /// Payer mode.
+    pub payer: PayerMode,
+    /// Budget in micro-USD.
+    pub micro_usd: u64,
+}
+
+/// Whole daemon configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonConfig {
+    /// State directory (sandbox roots live below it).
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
+    /// Wrap local sandboxes in bubblewrap.
+    #[serde(default)]
+    pub bwrap: bool,
+    /// Harnesses.
+    #[serde(default = "default_harnesses")]
+    pub harnesses: Vec<HarnessEntry>,
+    /// Warm pools.
+    #[serde(default)]
+    pub warm_pools: Vec<WarmPoolSpec>,
+    /// Credential pool strategy.
+    #[serde(default)]
+    pub strategy: Option<StrategyEntry>,
+    /// Credential slots.
+    #[serde(default)]
+    pub auth_slots: Vec<AuthSlotEntry>,
+    /// Budgets.
+    #[serde(default)]
+    pub budgets: Vec<BudgetEntry>,
+    /// Max concurrent tasks.
+    #[serde(default)]
+    pub max_concurrent: Option<usize>,
+    /// Queue capacity.
+    #[serde(default)]
+    pub queue_capacity: Option<usize>,
+    /// Embedded Sentinel egress proxy and surrogate-token settings.
+    #[serde(default)]
+    pub sentinel: Option<OrchestratorSentinelConfig>,
+    /// Optional Docker / gVisor on-demand container provider.
+    #[serde(default)]
+    pub docker: Option<DockerConfig>,
+    /// Optional Kubernetes / k3s on-demand sandbox provider.
+    #[serde(default)]
+    pub k8s: Option<K8sConfig>,
+    /// Optional host MicroVM provider (Boxlite / Firecracker).
+    #[serde(default)]
+    pub microvm: Option<MicroVmConfig>,
+    /// Optional fail-closed tier policy override.
+    #[serde(default)]
+    pub tier_policy: Option<TierPolicy>,
+    /// Whether to register the local process provider (defaults to `true` when
+    /// no remote container/k8s/microvm provider is configured).
+    #[serde(default)]
+    pub enable_local_provider: Option<bool>,
+    /// Maximum concurrent isolated sessions inside one shared warm sandbox.
+    #[serde(default)]
+    pub max_sessions_per_shared_sandbox: Option<usize>,
+}
+
+fn default_harnesses() -> Vec<HarnessEntry> {
+    vec![HarnessEntry::Mock { name: "echo".into() }]
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            state_dir: None,
+            bwrap: false,
+            harnesses: default_harnesses(),
+            warm_pools: Vec::new(),
+            strategy: None,
+            auth_slots: Vec::new(),
+            budgets: Vec::new(),
+            max_concurrent: None,
+            queue_capacity: None,
+            sentinel: None,
+            docker: None,
+            k8s: None,
+            microvm: None,
+            tier_policy: None,
+            enable_local_provider: None,
+            max_sessions_per_shared_sandbox: None,
+        }
+    }
+}
+
+/// Default state directory: `$XDG_STATE_HOME/agent-swarm` or `~/.local/state/agent-swarm`.
+pub fn default_state_dir() -> PathBuf {
+    if let Some(x) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(x).join("agent-swarm");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".local/state/agent-swarm");
+    }
+    PathBuf::from("./.agent-swarm-state")
+}
+
+impl DaemonConfig {
+    /// Build the harness registry (writes the mock agent script when needed).
+    pub fn registry(&self, state_dir: &std::path::Path) -> Result<HarnessRegistry> {
+        let mut reg = HarnessRegistry::new();
+        for entry in &self.harnesses {
+            match entry {
+                HarnessEntry::Mock { name } => {
+                    let dir = state_dir.join("bin");
+                    std::fs::create_dir_all(&dir)?;
+                    let script = CustomCliDriver::write_mock_script(&dir)?;
+                    reg.register(Arc::new(CustomCliDriver::mock_agent(name.clone(), script)));
+                }
+                HarnessEntry::Custom(cfg) => {
+                    reg.register(Arc::new(CustomCliDriver::new(cfg.clone())));
+                }
+                other => crate::config::register_cli_driver(&mut reg, other)?,
+            }
+        }
+        Ok(reg)
+    }
+
+    /// Build the credential pool, resolving secrets from the daemon environment.
+    pub fn auth_pool(&self) -> Result<AuthPool> {
+        let mut slots = Vec::new();
+        for s in &self.auth_slots {
+            let mut env = BTreeMap::new();
+            for (agent_var, daemon_var) in &s.env_from {
+                let value = std::env::var(daemon_var).map_err(|_| {
+                    SwarmError::InvalidRequest(format!("auth slot `{}`: env var `{daemon_var}` is not set", s.id))
+                })?;
+                env.insert(agent_var.clone(), value);
+            }
+            slots.push(AuthSlot {
+                id: s.id.clone(),
+                provider: s.provider.clone(),
+                account: s.account.clone(),
+                payer: s.payer,
+                env,
+                weight: s.weight,
+            });
+        }
+        Ok(AuthPool::new(self.strategy.map(Into::into).unwrap_or_default(), slots))
+    }
+
+    /// Build the orchestrator with all configured sandbox providers.
+    pub async fn build(&self) -> Result<Arc<SwarmOrchestrator>> {
+        let state_dir = self.state_dir.clone().unwrap_or_else(default_state_dir);
+        std::fs::create_dir_all(&state_dir)?;
+        let ledger = UsageLedger::new();
+        for b in &self.budgets {
+            ledger.set_budget(BudgetScope { tenant: b.tenant.clone(), payer: b.payer }, b.micro_usd);
+        }
+        let mut cfg = OrchestratorConfig { warm_pools: self.warm_pools.clone(), ..OrchestratorConfig::default() };
+        if let Some(n) = self.max_concurrent {
+            cfg.max_concurrent = n;
+        }
+        if let Some(n) = self.queue_capacity {
+            cfg.queue_capacity = n;
+        }
+        if let Some(sentinel) = &self.sentinel {
+            cfg.sentinel = sentinel.clone();
+        }
+        if let Some(tp) = self.tier_policy {
+            cfg.tier_policy = tp;
+        }
+        if let Some(max_shared) = self.max_sessions_per_shared_sandbox {
+            cfg.max_sessions_per_shared_sandbox = max_shared;
+        }
+        let mut builder = SwarmOrchestrator::builder()
+            .registry(self.registry(&state_dir)?)
+            .auth_pool(Arc::new(self.auth_pool()?))
+            .ledger(Arc::new(ledger))
+            .config(cfg);
+
+        let has_remote = self.docker.is_some() || self.k8s.is_some() || self.microvm.is_some();
+        if self.enable_local_provider.unwrap_or(!has_remote) {
+            let local =
+                LocalProcessProvider::new(LocalProcessConfig::new(state_dir.join("sandboxes")).with_bwrap(self.bwrap))?;
+            builder = builder.provider(Arc::new(local));
+        }
+        if let Some(docker) = &self.docker {
+            builder = builder.provider(Arc::new(DockerProvider::new(docker.clone())));
+        }
+        if let Some(k8s) = &self.k8s {
+            builder = builder.provider(Arc::new(K8sAgentSandboxProvider::new(k8s.clone())));
+        }
+        if let Some(microvm) = &self.microvm {
+            builder = builder.provider(Arc::new(MicroVmProvider::new(microvm.clone())?));
+        }
+        let orch = builder.build()?;
+        let _ = orch.run_maintenance().await?;
+        Ok(orch)
+    }
+}
+
+/// Register a real CLI harness driver (binaries are operator-supplied, never bundled).
+pub fn register_cli_driver(reg: &mut HarnessRegistry, entry: &HarnessEntry) -> Result<()> {
+    match entry {
+        HarnessEntry::AcpV1 { program, args } => {
+            reg.register(Arc::new(AcpV1Driver::new(AcpV1Config::new(program.clone(), args.clone()))));
+        }
+        HarnessEntry::Codex { program } => {
+            let cfg = program.as_ref().map_or_else(CodexConfig::default, |p| CodexConfig::new(p.clone()));
+            reg.register(Arc::new(CodexDriver::new(cfg)));
+        }
+        HarnessEntry::ClaudeCode { program } => {
+            let cfg = program.as_ref().map_or_else(ClaudeCodeConfig::default, |p| ClaudeCodeConfig::new(p.clone()));
+            reg.register(Arc::new(ClaudeCodeDriver::new(cfg)));
+        }
+        HarnessEntry::OpenCode { program } => {
+            let driver = match program {
+                Some(p) => OpenCodeDriver::with_config(AcpV1Config::new(p.clone(), vec!["acp".to_owned()])),
+                None => OpenCodeDriver::new(),
+            };
+            reg.register(Arc::new(driver));
+        }
+        HarnessEntry::Mock { .. } | HarnessEntry::Custom(_) => {
+            return Err(SwarmError::InvalidRequest("mock/custom entries are not CLI drivers".into()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_minimal_and_full_config() {
+        let c: DaemonConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(c.harnesses, default_harnesses());
+        let full = r#"{
+            "harnesses": [{"type":"mock","name":"echo"}],
+            "warm_pools": [{"harness":"custom:echo","tier":"local_process","min_warm":1,"max_slots":2}],
+            "strategy": {"type":"exhaust_first","switch_at_pct":98.0},
+            "auth_slots": [{"id":"a","provider":"codex","env_from":{"OPENAI_API_KEY":"AGENT_SWARM_TEST_UNSET_VAR"}}],
+            "budgets": [{"tenant":"t","payer":"managed_api","micro_usd":1000}]
+        }"#;
+        let c: DaemonConfig = serde_json::from_str(full).unwrap();
+        assert_eq!(c.warm_pools.len(), 1);
+        assert!(c.auth_pool().is_err(), "missing secret env var must fail closed");
+    }
+
+    #[test]
+    fn registers_real_cli_drivers() {
+        let c: DaemonConfig = serde_json::from_str(
+            r#"{"harnesses":[{"type":"codex"},{"type":"claude_code","program":"/opt/claude"},{"type":"open_code"},{"type":"acp_v1","program":"goose","args":["acp"]}]}"#,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let reg = c.registry(dir.path()).unwrap();
+        let kinds = reg.kinds();
+        for k in ["codex", "claude_code", "open_code", "acp_v1"] {
+            assert!(kinds.iter().any(|h| h.as_wire() == k), "{k} registered");
+        }
+    }
+
+    #[test]
+    fn parses_shipped_on_demand_config() {
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/config.on-demand.json"),
+        )
+        .expect("deploy/config.on-demand.json exists");
+        let c: DaemonConfig = serde_json::from_str(&raw).expect("valid DaemonConfig JSON");
+        assert_eq!(c.enable_local_provider, Some(false));
+        let sentinel = c.sentinel.expect("sentinel configured");
+        assert!(sentinel.enabled);
+        assert_eq!(sentinel.advertise_url.as_deref(), Some("http://agent-swarmd:3128"));
+        let docker = c.docker.expect("docker configured");
+        assert!(docker.deny_host_network);
+        assert!(docker.deny_host_bind_mounts);
+        assert!(docker.env_policy.ai_keys_only);
+        assert_eq!(docker.proxy_network.as_deref(), Some("agent-llm-net"));
+    }
+}

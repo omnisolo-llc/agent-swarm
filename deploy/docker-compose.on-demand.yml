@@ -1,0 +1,128 @@
+# Hardened on-demand local Docker spawning for agent-swarmd.
+#
+# Architecture:
+#   1. `docker-socket-proxy` exposes a strictly restricted subset of the Docker
+#      Engine API (containers + exec only; images/volumes/networks/swarm/secrets
+#      disabled) over an internal-only `docker-proxy-net`.
+#   2. `agent-swarmd` talks to `DOCKER_HOST=http://docker-socket-proxy:2375`
+#      and spawns ephemeral agent containers pinned exclusively to the isolated
+#      `agent-llm-net` network with CapDrop=ALL, no-new-privileges, read-only
+#      rootfs, PIDs/memory/CPU limits, image allowlist, and optional gVisor
+#      (`runtime: "runsc"`).
+#   3. Spawned agent containers CANNOT reach internal backend, database, or
+#      gateway networks. All outbound agent traffic is confined through
+#      the Sentinel egress proxy.
+#
+# Quick start:
+#   export AGENT_SWARM_TOKEN="$(openssl rand -hex 32)"
+#   export OPENAI_API_KEY="sk-..." # AI provider key only — never mount internal backend keys!
+#   docker compose -f deploy/docker-compose.on-demand.yml up -d
+#
+# Optional gVisor (`runsc`) overlay:
+#   Install `runsc` on the Docker host and set `"runtime": "runsc"` inside
+#   your `agent-swarmd` Docker provider config to promote containers to
+#   `sandbox_tier = "gvisor"`.
+
+services:
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /run:rw,nosuid,nodev,size=16m
+      - /tmp:rw,nosuid,nodev,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # Minimal API surface required for on-demand ephemeral sandbox containers.
+      CONTAINERS: "1"
+      EXEC: "1"
+      POST: "1"
+      ALLOW_START: "1"
+      ALLOW_STOP: "1"
+      ALLOW_RESTARTS: "1"
+      INFO: "1"
+      PING: "1"
+      # Explicitly deny every dangerous Docker daemon API surface.
+      AUTH: "0"
+      BUILD: "0"
+      COMMIT: "0"
+      CONFIGS: "0"
+      DISTRIBUTION: "0"
+      EVENTS: "0"
+      IMAGES: "0"
+      NETWORKS: "0"
+      NODES: "0"
+      PLUGINS: "0"
+      SECRETS: "0"
+      SERVICES: "0"
+      SESSION: "0"
+      SWARM: "0"
+      SYSTEM: "0"
+      TASKS: "0"
+      VOLUMES: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-proxy-net
+    pids_limit: 64
+    mem_limit: 128m
+
+  agent-swarmd:
+    image: ghcr.io/omnisolo-llc/agent-swarmd:latest
+    restart: unless-stopped
+    depends_on:
+      - docker-socket-proxy
+    user: "65534:65534"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=128m
+      - /var/lib/agent-swarm:rw,nosuid,nodev,size=256m,uid=65534,gid=65534
+    environment:
+      AGENT_SWARM_BIND: "0.0.0.0:7878"
+      AGENT_SWARM_TOKEN: "${AGENT_SWARM_TOKEN:?set AGENT_SWARM_TOKEN}"
+      AGENT_SWARM_CONFIG: "/etc/agent-swarm/config.json"
+      DOCKER_HOST: "http://docker-socket-proxy:2375"
+      # AI-provider keys only (read by Sentinel proxy / AuthPool; never exposed
+      # directly when surrogate swapping is enabled). Never inject backend keys.
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+    command:
+      - "--allow-remote"
+      - "--token-env"
+      - "AGENT_SWARM_TOKEN"
+      - "--state-dir"
+      - "/var/lib/agent-swarm"
+    ports:
+      - "127.0.0.1:7878:7878"
+    volumes:
+      - ./config.on-demand.json:/etc/agent-swarm/config.json:ro
+    networks:
+      - docker-proxy-net
+      - agent-llm-net
+      - sentinel-egress-net
+    pids_limit: 256
+    mem_limit: 512m
+
+networks:
+  # Internal-only link between agent-swarmd and the restricted Docker socket proxy.
+  docker-proxy-net:
+    internal: true
+  # Dedicated internal-only network for ephemeral agent containers + Sentinel proxy.
+  # Because `internal: true` removes any default gateway / NAT route, spawned agent
+  # containers CANNOT bypass the Sentinel proxy to reach the internet, LAN, IMDS,
+  # databases, internal backends, or service gateways directly.
+  agent-llm-net:
+    name: agent-llm-net
+    driver: bridge
+    internal: true
+  # Outbound network attached ONLY to `agent-swarmd` so the Sentinel proxy can reach
+  # allowlisted LLM / read-only endpoints on behalf of confined agent containers.
+  sentinel-egress-net:
+    driver: bridge

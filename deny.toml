@@ -1,0 +1,63 @@
+# cargo-deny configuration (v2 format).
+# Run: cargo deny check
+# Docs: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+version = 2
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+# Add RUSTSEC ids here only with a justification comment and an expiry plan.
+ignore = []
+
+[licenses]
+version = 2
+# Commercial-friendly permissive licenses only.
+#
+# Explicitly NOT allowed (denied by omission; any crate using one of these
+# fails `cargo deny check licenses`):
+#   GPL-*, AGPL-*, LGPL-*        (copyleft / network copyleft)
+#   BSL-1.1 / BUSL-*             (Business Source License, source-available)
+#   SSPL-*                       (Server Side Public License)
+#   CC-BY-NC-*                   (non-commercial)
+#   Commons Clause riders, and any other non-OSI / source-available terms.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.93
+# Per-crate exceptions require maintainer review and a comment explaining why.
+exceptions = []
+
+[licenses.private]
+# Workspace crates are licensed under Apache-2.0; unpublished paths are still checked.
+ignore = false
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

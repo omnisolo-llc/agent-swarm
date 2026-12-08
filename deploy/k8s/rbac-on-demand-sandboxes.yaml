@@ -1,0 +1,135 @@
+# Least-privilege Kubernetes / k3s manifests for on-demand ephemeral agent sandboxes.
+#
+# Security guarantees:
+#   - Dedicated namespace (`agent-swarm-sandboxes`) with Pod Security Admission
+#     set to `restricted`.
+#   - Strictly namespace-scoped Role + RoleBinding (ZERO ClusterRole / cluster-admin).
+#   - Spawned sandbox Pods run with `automountServiceAccountToken: false`,
+#     `runAsNonRoot: true`, `capabilities.drop: ["ALL"]`, `readOnlyRootFilesystem: true`,
+#     optional `runtimeClassName: gvisor`, and `activeDeadlineSeconds` TTL.
+#   - CiliumNetworkPolicy denies all ingress, blocks RFC1918 LAN, cloud IMDS
+#     (`169.254.0.0/16`), IPv6 ULA (`fc00::/7`), database ports, and
+#     internal-backend/gateway namespaces, permitting egress ONLY to the Sentinel
+#     egress proxy.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agent-swarm-sandboxes
+  labels:
+    app.kubernetes.io/part-of: agent-swarm
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-swarm-orchestrator
+  namespace: agent-swarm-sandboxes
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agent-swarm-sandbox-spawner
+  namespace: agent-swarm-sandboxes
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "watch", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/status"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create", "get"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create", "get", "list", "patch", "delete"]
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes"]
+    verbs: ["create", "get", "list", "watch", "patch", "delete"]
+  - apiGroups: ["extensions.agents.x-k8s.io"]
+    resources: ["sandboxclaims", "sandboxtemplates", "sandboxwarmpools"]
+    verbs: ["create", "get", "list", "watch", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agent-swarm-sandbox-spawner-binding
+  namespace: agent-swarm-sandboxes
+subjects:
+  - kind: ServiceAccount
+    name: agent-swarm-orchestrator
+    namespace: agent-swarm-sandboxes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agent-swarm-sandbox-spawner
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: agent-swarm-sandboxes-egress-fence
+  namespace: agent-swarm-sandboxes
+spec:
+  endpointSelector:
+    matchLabels:
+      agent-swarm.io/managed: "true"
+  ingress: []
+  egress:
+    # Allow egress ONLY to the Sentinel egress proxy service (which enforces
+    # LLM + read-only upstream host allowlists and JIT surrogate swapping) and
+    # L7-scoped DNS resolution exclusively for the proxy's cluster hostname.
+    - toEndpoints:
+        - matchLabels:
+            app.kubernetes.io/name: sentinel-proxy
+            k8s:io.kubernetes.pod.namespace: agent-swarm
+      toPorts:
+        - ports:
+            - port: "3128"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          rules:
+            dns:
+              - matchPattern: "sentinel-proxy.*"
+  egressDeny:
+    # Unconditionally block LAN / RFC1918, CGNAT, cloud IMDS, and IPv6 ULA.
+    - toCIDR:
+        - 10.0.0.0/8
+        - 172.16.0.0/12
+        - 192.168.0.0/16
+        - 100.64.0.0/10
+        - 169.254.0.0/16
+        - fc00::/7
+        - fe80::/10
+    # Explicitly deny internal-backend, API/worker gateway, and database workloads.
+    - toEndpoints:
+        - matchExpressions:
+            - key: app.kubernetes.io/component
+              operator: In
+              values:
+                - internal-backend
+                - api-gateway
+                - worker-gateway
+                - database
+    - toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
+            - port: "3306"
+              protocol: TCP
+            - port: "6379"
+              protocol: TCP
+            - port: "27017"
+              protocol: TCP

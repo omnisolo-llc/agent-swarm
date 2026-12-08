@@ -1,0 +1,595 @@
+// agent-swarm v1 wire contract.
+//
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 OmniSolo LLC
+//
+// This file defines the canonical wire contract served by `agent-swarmd`
+// (`application/x-protobuf` primary binary transport and snake_case JSON mirror)
+// matching the Rust domain types in `crates/agent-swarm-core`.
+//
+// Compatibility rules: field numbers are append-only. Never renumber or reuse a
+// removed field; mark it `reserved` instead. Enum zero values are
+// `*_UNSPECIFIED` and map to the Rust `Default` when one exists.
+//
+// This schema intentionally depends on no external .proto imports.
+
+syntax = "proto3";
+
+package agent_swarm.v1;
+
+option java_multiple_files = true;
+option java_package = "dev.omnisolo.agentswarm.v1";
+option go_package = "github.com/omnisolo-llc/agent-swarm/gen/go/agent_swarm/v1;agentswarmv1";
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+// Well-known harness kinds. On the JSON wire a harness is a compact string:
+// `acp_v1`, `codex`, `claude_code`, `open_code`, `goose` or `custom:<name>`.
+// See `Harness`.
+enum HarnessKind {
+  HARNESS_KIND_UNSPECIFIED = 0;
+  // Any agent speaking Agent Client Protocol v1 (JSON-RPC 2.0 over stdio).
+  HARNESS_KIND_ACP_V1 = 1;
+  HARNESS_KIND_CODEX = 2;
+  // Bring-your-own-key only; never bundled.
+  HARNESS_KIND_CLAUDE_CODE = 3;
+  HARNESS_KIND_OPEN_CODE = 4;
+  HARNESS_KIND_GOOSE = 5;
+  // Operator-configured command template; name in `Harness.custom_name`.
+  HARNESS_KIND_CUSTOM = 6;
+}
+
+// Isolation strength, ordered weakest -> strongest:
+// LOCAL_PROCESS < OS_SANDBOX < CONTAINER < GVISOR < MICRO_VM < K8S_SANDBOX.
+enum SandboxTier {
+  // Treated as LOCAL_PROCESS (the Rust default) where a value is required.
+  SANDBOX_TIER_UNSPECIFIED = 0;
+  SANDBOX_TIER_LOCAL_PROCESS = 1;
+  SANDBOX_TIER_OS_SANDBOX = 2;
+  SANDBOX_TIER_CONTAINER = 3;
+  SANDBOX_TIER_MICRO_VM = 4;
+  SANDBOX_TIER_K8S_SANDBOX = 5;
+  SANDBOX_TIER_GVISOR = 6;
+}
+
+// Caller-configurable sandbox isolation mode for session execution.
+enum IsolationMode {
+  ISOLATION_MODE_UNSPECIFIED = 0;
+  // Ephemeral isolated process + HOME/TMPDIR/workdir inside a shared warm sandbox.
+  ISOLATION_MODE_SHARED_SANDBOX = 1;
+  // Dedicated fresh MicroVM/sandbox booted per session and destroyed on exit.
+  ISOLATION_MODE_PER_SESSION_MICROVM = 2;
+}
+
+// How the agent's working directory is provisioned.
+enum WorkspaceIsolation {
+  // Treated as CLEAN_SCRATCH (the Rust default).
+  WORKSPACE_ISOLATION_UNSPECIFIED = 0;
+  WORKSPACE_ISOLATION_EPHEMERAL_WORKTREE = 1;
+  WORKSPACE_ISOLATION_CLEAN_SCRATCH = 2;
+  WORKSPACE_ISOLATION_SHARED_READ_ONLY = 3;
+}
+
+// Who pays for model usage.
+enum PayerMode {
+  // Treated as MANAGED_API (the Rust default).
+  PAYER_MODE_UNSPECIFIED = 0;
+  PAYER_MODE_MANAGED_API = 1;
+  PAYER_MODE_BYOK_API = 2;
+  PAYER_MODE_NATIVE_SUBSCRIPTION = 3;
+  PAYER_MODE_LOCAL = 4;
+}
+
+// Recovery behaviour when a ReuseSession target no longer exists.
+enum OnMissing {
+  // Treated as FAIL (the Rust default).
+  ON_MISSING_UNSPECIFIED = 0;
+  ON_MISSING_FAIL = 1;
+  ON_MISSING_IMPORT_CAPSULE_TO_FRESH = 2;
+  ON_MISSING_START_FRESH = 3;
+}
+
+// Terminal status of a task.
+enum TaskStatus {
+  TASK_STATUS_UNSPECIFIED = 0;
+  TASK_STATUS_COMPLETED = 1;
+  TASK_STATUS_FAILED = 2;
+  TASK_STATUS_CANCELLED = 3;
+}
+
+// Lifecycle state of a task as reported by `GET /v1/tasks/{id}`.
+enum TaskState {
+  TASK_STATE_UNSPECIFIED = 0;
+  TASK_STATE_QUEUED = 1;
+  TASK_STATE_RUNNING = 2;
+  TASK_STATE_COMPLETED = 3;
+  TASK_STATE_FAILED = 4;
+  TASK_STATE_CANCELLED = 5;
+}
+
+enum TurnRole {
+  TURN_ROLE_UNSPECIFIED = 0;
+  TURN_ROLE_SYSTEM = 1;
+  TURN_ROLE_USER = 2;
+  TURN_ROLE_ASSISTANT = 3;
+  TURN_ROLE_TOOL = 4;
+}
+
+enum ImportMode {
+  IMPORT_MODE_UNSPECIFIED = 0;
+  IMPORT_MODE_NATIVE_RESUME = 1;
+  IMPORT_MODE_PROMPT_ENVELOPE = 2;
+}
+
+enum SlotState {
+  SLOT_STATE_UNSPECIFIED = 0;
+  SLOT_STATE_IDLE = 1;
+  SLOT_STATE_BUSY = 2;
+  SLOT_STATE_DRAINING = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Core value types
+// ---------------------------------------------------------------------------
+
+// A harness identity. JSON wire form: `acp_v1|codex|claude_code|open_code|
+// goose|custom:<name>`.
+message Harness {
+  HarnessKind kind = 1;
+  // Required when kind == HARNESS_KIND_CUSTOM; must be non-empty.
+  string custom_name = 2;
+}
+
+// Capabilities a harness driver offers or a task requires.
+message HarnessCapabilities {
+  bool streaming = 1;
+  bool native_resume = 2;
+  bool persistent_process = 3;
+  bool cooperative_cancel = 4;
+  bool permission_requests = 5;
+  bool mcp_servers = 6;
+  bool native_capsule_import = 7;
+}
+
+// Route to the exact same live agent process/session, preserving context.
+message ReuseSession {
+  string session_id = 1;
+  // Current ownership fence from a previous TaskResult. The fence advances when
+  // a session is created, recovered, or replaced by a new owner (and stays
+  // constant across turns on the same live session); a stale fence is rejected
+  // with STALE_FENCE.
+  optional uint64 expected_fence = 2;
+  OnMissing on_missing = 3;
+}
+
+// Start a new agent session with zero context bleed.
+message FreshSession {
+  // Reuse a warm sandbox slot after a deterministic HOME/TMPDIR wipe.
+  // JSON default: true.
+  optional bool reuse_warm_sandbox = 1;
+  WorkspaceIsolation workspace_mode = 2;
+}
+
+// Create a dedicated cold sandbox for this task.
+message FreshSandbox {
+  SandboxTier min_tier = 1;
+  // Destroy the sandbox as soon as the task finishes. JSON default: true.
+  optional bool teardown_on_complete = 2;
+}
+
+// Caller-controlled session continuity and isolation. JSON wire form is
+// internally tagged by `mode`: `reuse_session`, `fresh_session`,
+// `fresh_sandbox`. When unset, defaults to FreshSession{reuse_warm_sandbox:
+// true, workspace_mode: CLEAN_SCRATCH}.
+message SessionPolicy {
+  oneof mode {
+    ReuseSession reuse_session = 1;
+    FreshSession fresh_session = 2;
+    FreshSandbox fresh_sandbox = 3;
+  }
+}
+
+message CapsuleTurn {
+  TurnRole role = 1;
+  string content = 2;
+}
+
+// Portable, harness-neutral snapshot of a session for handoff / recovery.
+message SessionCapsule {
+  uint32 version = 1;
+  string session_id = 2;
+  Harness source_harness = 3;
+  uint64 fence = 4;
+  uint64 exported_at_ms = 5;
+  repeated CapsuleTurn turns = 6;
+  optional string summary = 7;
+  // Harness-native resume handle, when the source harness supports it.
+  optional string native_handle = 8;
+  optional string workspace_ref = 9;
+  map<string, string> metadata = 10;
+}
+
+// What was preserved / lost when a capsule was imported.
+message LossReport {
+  Harness source_harness = 1;
+  Harness target_harness = 2;
+  ImportMode mode = 3;
+  uint64 turns_carried = 4;
+  uint64 turns_dropped = 5;
+  bool native_state_dropped = 6;
+  repeated string notes = 7;
+}
+
+message Usage {
+  uint64 input_tokens = 1;
+  uint64 output_tokens = 2;
+  uint64 cached_input_tokens = 3;
+  uint64 cost_micro_usd = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Sandboxes
+// ---------------------------------------------------------------------------
+
+message NetworkNone {}
+
+message NetworkProxyOnly {
+  // `http://host:port` of the egress (Sentinel) proxy.
+  string proxy_url = 1;
+}
+
+message NetworkHost {}
+
+// JSON wire form is internally tagged by `mode`: `none`, `proxy_only`, `host`.
+message NetworkMode {
+  oneof mode {
+    NetworkNone none = 1;
+    NetworkProxyOnly proxy_only = 2;
+    NetworkHost host = 3;
+  }
+}
+
+message ResourceLimits {
+  uint64 memory_mb = 1;
+  uint64 cpu_millis = 2;
+  uint64 pids = 3;
+}
+
+message ReadOnlyMount {
+  string host_path = 1;
+  string guest_path = 2;
+}
+
+message SandboxSpec {
+  optional string sandbox_id = 1;
+  optional string tenant_id = 2;
+  SandboxTier min_tier = 3;
+  // Multi-tenant work is forced to >= CONTAINER (fail-closed).
+  bool multi_tenant = 4;
+  optional string source_workspace = 5;
+  WorkspaceIsolation workspace_mode = 6;
+  map<string, string> env = 7;
+  NetworkMode network = 8;
+  ResourceLimits limits = 9;
+  optional string image = 10;
+  map<string, string> labels = 11;
+  IsolationMode isolation_mode = 12;
+  repeated ReadOnlyMount read_only_mounts = 13;
+}
+
+// ---------------------------------------------------------------------------
+// Tasks
+// ---------------------------------------------------------------------------
+
+// One unit of agent work.
+message TaskRequest {
+  // Generated server-side (`tsk_<uuid>`) when empty.
+  string task_id = 1;
+  optional string tenant_id = 2;
+  Harness harness = 3;
+  repeated Harness fallback_harnesses = 4;
+  string prompt = 5;
+  SessionPolicy policy = 6;
+  bool multi_tenant = 7;
+  optional SandboxTier min_tier = 8;
+  HarnessCapabilities required_capabilities = 9;
+  int32 priority = 10;
+  optional string model = 11;
+  optional string workspace = 12;
+  map<string, string> env = 13;
+  optional uint64 timeout_ms = 14;
+  optional uint64 budget_micro_usd = 15;
+  PayerMode payer = 16;
+  SessionCapsule capsule = 17;
+  map<string, string> metadata = 18;
+  optional IsolationMode isolation_mode = 19;
+  optional SandboxTier sandbox_tier = 20;
+}
+
+message TaskResult {
+  string task_id = 1;
+  // Reuse with SessionPolicy.reuse_session.
+  string session_id = 2;
+  string slot_id = 3;
+  // Harness that actually executed (may be a fallback).
+  Harness harness = 4;
+  SandboxTier tier = 5;
+  TaskStatus status = 6;
+  string output = 7;
+  optional string error = 8;
+  // Present as ReuseSession.expected_fence on the next turn.
+  uint64 fence = 9;
+  Usage usage = 10;
+  // Credential slot label used (never the secret).
+  optional string auth_slot = 11;
+  LossReport loss_report = 12;
+  uint64 last_event_seq = 13;
+}
+
+message ApiError {
+  // TASK_NOT_FOUND, SESSION_NOT_FOUND, STALE_FENCE, SESSION_BUSY, NO_CAPACITY, QUEUE_FULL,
+  // RESOURCE_EXHAUSTED, BUDGET_EXCEEDED, TIER_POLICY_VIOLATION, HARNESS_ERROR,
+  // PROTOCOL_ERROR, SANDBOX_ERROR, EGRESS_BLOCKED, UNSUPPORTED,
+  // INVALID_REQUEST, UNAUTHORIZED, CANCELLED, TIMEOUT, ...
+  string code = 1;
+  string message = 2;
+}
+
+message TaskStatusResponse {
+  string task_id = 1;
+  TaskState state = 2;
+  TaskResult result = 3;
+  ApiError error = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+message Queued {
+  uint64 position = 1;
+}
+
+message Routed {
+  string slot_id = 1;
+  Harness harness = 2;
+  SandboxTier tier = 3;
+  // Policy label: reuse_session | fresh_session | fresh_sandbox.
+  string policy = 4;
+}
+
+message SessionStarted {
+  string session_id = 1;
+  bool reused = 2;
+}
+
+message AgentMessageChunk {
+  string text = 1;
+}
+
+message AgentThoughtChunk {
+  string text = 1;
+}
+
+message ToolCall {
+  string id = 1;
+  string title = 2;
+  // pending | in_progress | completed | failed
+  string status = 3;
+}
+
+message PermissionDecision {
+  string tool = 1;
+  string decision = 2;
+}
+
+message UsageUpdate {
+  Usage usage = 1;
+}
+
+message QuotaRotated {
+  string from_slot = 1;
+  string to_slot = 2;
+  string reason = 3;
+}
+
+message HarnessFallback {
+  Harness from = 1;
+  Harness to = 2;
+  string reason = 3;
+}
+
+message CapsuleImported {
+  LossReport report = 1;
+}
+
+message Log {
+  // debug | info | warn | error
+  string level = 1;
+  string message = 2;
+}
+
+message Heartbeat {}
+
+message Finished {
+  TaskStatus status = 1;
+  optional string error = 2;
+}
+
+// A sequenced, timestamped event frame. JSON wire form is flat:
+// `{seq, task_id, session_id, ts_ms, type, ...payload fields}` where `type`
+// is the snake_case name of the payload field below.
+message SwarmEvent {
+  uint64 seq = 1;
+  string task_id = 2;
+  optional string session_id = 3;
+  uint64 ts_ms = 4;
+  oneof payload {
+    Queued queued = 10;
+    Routed routed = 11;
+    SessionStarted session_started = 12;
+    AgentMessageChunk agent_message_chunk = 13;
+    AgentThoughtChunk agent_thought_chunk = 14;
+    ToolCall tool_call = 15;
+    PermissionDecision permission_decision = 16;
+    UsageUpdate usage_update = 17;
+    QuotaRotated quota_rotated = 18;
+    HarnessFallback harness_fallback = 19;
+    CapsuleImported capsule_imported = 20;
+    Log log = 21;
+    Heartbeat heartbeat = 22;
+    Finished finished = 23;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pool & quota
+// ---------------------------------------------------------------------------
+
+message SlotStatus {
+  string slot_id = 1;
+  Harness harness = 2;
+  SandboxTier tier = 3;
+  SlotState state = 4;
+  optional string session_id = 5;
+  uint64 tasks_served = 6;
+  // Dedicated (fresh_sandbox) slot; never returned to the warm pool.
+  bool dedicated = 7;
+}
+
+message PoolStatus {
+  repeated SlotStatus slots = 1;
+  uint64 queue_depth = 2;
+  uint64 live_sessions = 3;
+}
+
+// One credential slot (the secret itself is never exposed). Mirrors
+// `agent_swarm_quota::SlotStatus`.
+message AuthSlotStatus {
+  string slot_id = 1;
+  // Provider key (harness wire string, e.g. `codex`).
+  string provider = 2;
+  // Account label.
+  string account = 3;
+  PayerMode payer = 4;
+  // Last reported usage of the current quota window (0-100).
+  double used_pct = 5;
+  // Active cooldown end (ms epoch), if cooling down.
+  optional uint64 cooldown_until_ms = 6;
+  // Known quota-window reset time (ms epoch).
+  optional uint64 reset_at_ms = 7;
+  // Outstanding leases.
+  uint32 in_flight = 8;
+  // Leases granted since creation.
+  uint64 total_leases = 9;
+  // Exhaustion signals received since creation.
+  uint64 exhaustions = 10;
+  // True when the slot can be leased right now.
+  bool healthy = 11;
+}
+
+// Budget scope: one tenant under one payer mode.
+message BudgetScope {
+  string tenant = 1;
+  PayerMode payer = 2;
+}
+
+// Per-scope ledger totals. Mirrors `agent_swarm_quota::ScopeSnapshot`.
+message ScopeSnapshot {
+  BudgetScope scope = 1;
+  // Configured budget, if any.
+  optional uint64 budget_micro_usd = 2;
+  // `budget - reserved - spent` (saturating), if budgeted.
+  optional uint64 remaining_micro_usd = 3;
+  uint64 reserved_micro_usd = 4;
+  uint64 spent_micro_usd = 5;
+  uint64 input_tokens = 6;
+  uint64 output_tokens = 7;
+  uint64 cached_input_tokens = 8;
+  uint64 tasks = 9;
+}
+
+message QuotaStatus {
+  repeated AuthSlotStatus auth_slots = 1;
+  repeated ScopeSnapshot ledger = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Service
+// ---------------------------------------------------------------------------
+
+message SubmitTaskRequest {
+  TaskRequest task = 1;
+  // When true, block until the task finishes and populate `result`.
+  bool wait = 2;
+}
+
+message SubmitTaskResponse {
+  string task_id = 1;
+  string events_url = 2;
+  string status_url = 3;
+  // Populated only when SubmitTaskRequest.wait was true.
+  TaskResult result = 4;
+}
+
+message GetTaskRequest {
+  string task_id = 1;
+}
+
+message StreamEventsRequest {
+  string task_id = 1;
+  // Resume after this sequence number (0 = from the beginning of the replay
+  // buffer).
+  uint64 after_seq = 2;
+}
+
+message CancelTaskRequest {
+  string task_id = 1;
+}
+
+message CancelSessionRequest {
+  string session_id = 1;
+}
+
+message CancelResponse {
+  bool cancelled = 1;
+}
+
+message ExportCapsuleRequest {
+  string session_id = 1;
+}
+
+message CloseSessionRequest {
+  string session_id = 1;
+}
+
+message CloseSessionResponse {
+  bool closed = 1;
+}
+
+message GetPoolStatusRequest {}
+
+message GetQuotaStatusRequest {}
+
+service AgentSwarmService {
+  // POST /v1/tasks[?wait=true]
+  rpc SubmitTask(SubmitTaskRequest) returns (SubmitTaskResponse);
+  // GET /v1/tasks/{id}
+  rpc GetTask(GetTaskRequest) returns (TaskStatusResponse);
+  // GET /v1/tasks/{id}/events?after_seq=N (SSE); ends after `finished`.
+  rpc StreamEvents(StreamEventsRequest) returns (stream SwarmEvent);
+  // POST /v1/tasks/{id}/cancel
+  rpc CancelTask(CancelTaskRequest) returns (CancelResponse);
+  // POST /v1/sessions/{id}/cancel
+  rpc CancelSession(CancelSessionRequest) returns (CancelResponse);
+  // GET /v1/sessions/{id}/capsule
+  rpc ExportCapsule(ExportCapsuleRequest) returns (SessionCapsule);
+  // DELETE /v1/sessions/{id}
+  rpc CloseSession(CloseSessionRequest) returns (CloseSessionResponse);
+  // GET /v1/pool/status
+  rpc GetPoolStatus(GetPoolStatusRequest) returns (PoolStatus);
+  // GET /v1/quota/status
+  rpc GetQuotaStatus(GetQuotaStatusRequest) returns (QuotaStatus);
+}

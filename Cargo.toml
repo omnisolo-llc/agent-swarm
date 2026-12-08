@@ -1,0 +1,78 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agent-swarm-core",
+    "crates/agent-swarm-proto",
+    "crates/agent-swarm-client",
+    "crates/agent-swarm-harnesses",
+    "crates/agent-swarm-quota",
+    "crates/agent-swarm-sandbox",
+    "crates/agent-swarm-orchestrator",
+    "crates/agent-swarm-server",
+]
+exclude = []
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["OmniSolo LLC and agent-swarm contributors"]
+repository = "https://github.com/omnisolo-llc/agent-swarm"
+homepage = "https://github.com/omnisolo-llc/agent-swarm"
+readme = "README.md"
+keywords = ["agents", "orchestration", "sandbox", "acp", "swarm"]
+categories = ["development-tools", "asynchronous"]
+
+[workspace.dependencies]
+# Internal crates
+agent-swarm-core = { path = "crates/agent-swarm-core", version = "0.2.0" }
+agent-swarm-proto = { path = "crates/agent-swarm-proto", version = "0.2.0" }
+agent-swarm-client = { path = "crates/agent-swarm-client", version = "0.2.0" }
+agent-swarm-harnesses = { path = "crates/agent-swarm-harnesses", version = "0.2.0" }
+agent-swarm-quota = { path = "crates/agent-swarm-quota", version = "0.2.0" }
+agent-swarm-sandbox = { path = "crates/agent-swarm-sandbox", version = "0.2.0" }
+agent-swarm-orchestrator = { path = "crates/agent-swarm-orchestrator", version = "0.2.0" }
+
+# Third-party (permissive licenses only; see deny.toml)
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query", "matched-path"] }
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+hex = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "client-legacy", "http1"] }
+libc = "0.2"
+parking_lot = "0.12"
+prost = "0.14"
+prost-build = "0.14"
+protox = "0.10"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

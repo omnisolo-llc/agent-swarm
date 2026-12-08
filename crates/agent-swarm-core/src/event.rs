@@ -1,0 +1,177 @@
+//! Monotonically sequenced streaming events.
+
+use crate::capsule::LossReport;
+use crate::harness::HarnessKind;
+use crate::ids::{SessionId, SlotId, TaskId};
+use crate::sandbox::SandboxTier;
+use crate::task::{TaskStatus, Usage};
+use crate::time::now_ms;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Event payloads. Harness drivers emit the agent-level variants; the
+/// orchestrator adds routing / quota / lifecycle variants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SwarmEventKind {
+    /// Task accepted and waiting in the priority queue.
+    Queued {
+        /// Zero-based position at enqueue time.
+        position: usize,
+    },
+    /// Task routed to a slot.
+    Routed {
+        /// Chosen slot.
+        slot_id: SlotId,
+        /// Harness used.
+        harness: HarnessKind,
+        /// Tier used.
+        tier: SandboxTier,
+        /// Policy label.
+        policy: String,
+    },
+    /// Agent session started or resumed.
+    SessionStarted {
+        /// Session identifier.
+        session_id: SessionId,
+        /// `true` when an existing live session was reused.
+        reused: bool,
+    },
+    /// Incremental assistant text.
+    AgentMessageChunk {
+        /// Text fragment.
+        text: String,
+    },
+    /// Incremental reasoning / thought text.
+    AgentThoughtChunk {
+        /// Text fragment.
+        text: String,
+    },
+    /// Tool call progress.
+    ToolCall {
+        /// Tool call id.
+        id: String,
+        /// Tool title or name.
+        title: String,
+        /// Status (`pending`, `in_progress`, `completed`, `failed`).
+        status: String,
+    },
+    /// A permission request and the governance decision taken.
+    PermissionDecision {
+        /// Tool / action requested.
+        tool: String,
+        /// Decision option id (e.g. `allow_once`, `reject_once`).
+        decision: String,
+    },
+    /// Usage update.
+    UsageUpdate {
+        /// Usage delta.
+        usage: Usage,
+    },
+    /// Credential slot rotated after quota exhaustion.
+    QuotaRotated {
+        /// Exhausted slot.
+        from_slot: String,
+        /// Replacement slot.
+        to_slot: String,
+        /// Reason.
+        reason: String,
+    },
+    /// Fell back to another harness.
+    HarnessFallback {
+        /// Exhausted harness.
+        from: HarnessKind,
+        /// Replacement harness.
+        to: HarnessKind,
+        /// Reason.
+        reason: String,
+    },
+    /// A capsule was imported into a fresh session.
+    CapsuleImported {
+        /// What was preserved / lost.
+        report: LossReport,
+    },
+    /// Diagnostic log line from the harness (already redacted).
+    Log {
+        /// Level (`debug`, `info`, `warn`, `error`).
+        level: String,
+        /// Message.
+        message: String,
+    },
+    /// Keep-alive.
+    Heartbeat,
+    /// Terminal event.
+    Finished {
+        /// Terminal status.
+        status: TaskStatus,
+        /// Error message when failed.
+        error: Option<String>,
+    },
+}
+
+impl SwarmEventKind {
+    /// `true` for the terminal `Finished` frame.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, SwarmEventKind::Finished { .. })
+    }
+}
+
+/// A sequenced, timestamped event frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmEvent {
+    /// Strictly increasing per-sequencer sequence number (starts at 1).
+    pub seq: u64,
+    /// Task the event belongs to.
+    pub task_id: TaskId,
+    /// Session, when known.
+    pub session_id: Option<SessionId>,
+    /// Timestamp (ms since epoch).
+    pub ts_ms: u64,
+    /// Payload.
+    #[serde(flatten)]
+    pub kind: SwarmEventKind,
+}
+
+/// Issues strictly increasing sequence numbers for event frames.
+#[derive(Debug, Default)]
+pub struct EventSequencer {
+    next: AtomicU64,
+}
+
+impl EventSequencer {
+    /// Create a sequencer whose first frame has `seq == 1`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stamp a payload into a sequenced frame.
+    pub fn stamp(&self, task_id: &TaskId, session_id: Option<&SessionId>, kind: SwarmEventKind) -> SwarmEvent {
+        let seq = self.next.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        SwarmEvent { seq, task_id: task_id.clone(), session_id: session_id.cloned(), ts_ms: now_ms(), kind }
+    }
+
+    /// Last issued sequence number.
+    pub fn last(&self) -> u64 {
+        self.next.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequencer_is_monotonic_and_serializes_flat() {
+        let s = EventSequencer::new();
+        let t = TaskId::new("t");
+        let a = s.stamp(&t, None, SwarmEventKind::Heartbeat);
+        let b = s.stamp(&t, None, SwarmEventKind::AgentMessageChunk { text: "hi".into() });
+        assert_eq!(a.seq, 1);
+        assert_eq!(b.seq, 2);
+        let json = serde_json::to_value(&b).unwrap();
+        assert_eq!(json["type"], "agent_message_chunk");
+        assert_eq!(json["text"], "hi");
+        let back: SwarmEvent = serde_json::from_value(json).unwrap();
+        assert_eq!(back, b);
+    }
+}

@@ -1,0 +1,42 @@
+//! # agent-swarm-sandbox
+//!
+//! * [`SandboxProvider`] — async provider trait (`create`, `exec`,
+//!   `reset_slot`, `pause`, `resume`, `destroy`, `reap_orphans`).
+//! * [`TierPolicy`] — fail-closed isolation tier enforcement (multi-tenant
+//!   work requires `>= Container`).
+//! * [`local::LocalProcessProvider`] — scrubbed-env local processes with
+//!   isolated `0700` `HOME`/`TMPDIR`/`XDG_*`, optional bubblewrap wrapping.
+//! * [`docker::DockerProvider`] — hardened OCI containers via the container CLI.
+//! * [`microvm::MicroVmProvider`] / [`k8s::K8sAgentSandboxProvider`] —
+//!   pluggable microVM and Kubernetes agent-sandbox adapters.
+//! * [`proxy::SentinelProxy`] — JIT surrogate-token swapping egress proxy.
+//! * [`redact::StreamingLeakRedactor`] — exact-secret + token-pattern redaction.
+
+pub mod docker;
+pub mod env_guard;
+pub(crate) mod http_client;
+pub mod k8s;
+pub mod local;
+pub mod microvm;
+pub mod process_utils;
+pub mod provider;
+pub mod proxy;
+pub mod redact;
+
+pub use docker::{DockerConfig, DockerProvider, DockerResetMode, DockerTransport};
+pub use env_guard::{DEFAULT_AI_SECRET_ENV_KEYS, EnvPolicy, is_forbidden_env_key, validate_image_allowlist};
+pub use k8s::{K8sAgentSandboxProvider, K8sConfig, K8sProxyTarget, K8sSandboxMode, K8sTransport};
+pub use local::{LocalProcessConfig, LocalProcessProvider};
+pub use microvm::{
+    BoxliteConfig, CommandTemplate, E2bConfig, FirecrackerConfig, MicroVmBackendConfig, MicroVmConfig, MicroVmProvider,
+};
+pub use process_utils::{
+    copy_file_mode_0600, create_dir_mode_0700, host_matches_allowlist, is_explicit_loopback_host, is_pid1_or_subreaper,
+    normalize_host, reap_process_group_zombies, resolve_path_best_effort, safe_resolve_under, signal_process_group,
+    truncate_chars,
+};
+pub use provider::{ExecOutput, SandboxProcessWrapper, SandboxProvider, TierPolicy};
+pub use proxy::{
+    Cidr, EgressPolicy, SentinelConfig, SentinelHandle, SentinelProxy, SentinelStats, new_surrogate_token,
+};
+pub use redact::{LeakRedactor, MIN_SECRET_LEN, REDACTED, StreamingLeakRedactor, expand_encoded_variants};

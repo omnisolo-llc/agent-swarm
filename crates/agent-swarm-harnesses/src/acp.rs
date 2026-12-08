@@ -1,0 +1,1096 @@
+//! Agent Client Protocol v1 driver: JSON-RPC 2.0, newline-delimited, over stdio.
+//!
+//! One persistent agent process serves one ACP session. The driver runs a
+//! background reader task that routes responses to waiting requests through a
+//! pending-request map and answers agent-initiated requests (tool permission
+//! prompts) while a `session/prompt` call is still outstanding.
+//!
+//! Lifecycle:
+//!
+//! 1. `initialize` (protocol version 1, no client file-system or terminal
+//!    capabilities are offered).
+//! 2. `session/new` with the session working directory and MCP servers, or
+//!    `session/load` when resuming (only if the agent advertises
+//!    `loadSession`).
+//! 3. `session/prompt` per turn; `session/update` notifications are streamed
+//!    as [`SwarmEventKind`] events until the prompt response carries a
+//!    `stopReason`.
+//! 4. Cancellation sends the `session/cancel` notification, waits a grace
+//!    period for the turn to end, then escalates to `SIGTERM` / `SIGKILL` of
+//!    the agent's process group.
+
+use crate::driver::{
+    AgentHarnessDriver, LiveSession, PermissionHook, PermissionOption, PermissionRequest, SessionContext, TurnOutcome,
+};
+use crate::process::ManagedChild;
+use crate::redact::{scrub_error, scrub_event_kind};
+use agent_swarm_core::{
+    HarnessCapabilities, HarnessKind, ProcessSpec, RedactedMap, Result, SessionId, SwarmError, SwarmEventKind, Usage,
+};
+use agent_swarm_sandbox::{LeakRedactor, StreamingLeakRedactor};
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, ChildStdout};
+use tokio::sync::{broadcast, oneshot};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+/// ACP protocol version spoken by this driver.
+pub const ACP_PROTOCOL_VERSION: u64 = 1;
+
+/// JSON-RPC "method not found" error code.
+pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
+
+/// Maximum number of bytes of a non-JSON stdout line echoed into a log event.
+const LOG_LINE_LIMIT: usize = 512;
+
+/// Broadcast capacity for streaming events.
+const EVENT_CAPACITY: usize = 1024;
+
+fn default_startup_timeout_ms() -> u64 {
+    60_000
+}
+
+fn default_turn_timeout_ms() -> u64 {
+    30 * 60 * 1000
+}
+
+fn default_cancel_grace_ms() -> u64 {
+    2_000
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Configuration of an ACP v1 agent command.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpV1Config {
+    /// Program to execute (absolute path or `PATH`-resolved name). Never bundled:
+    /// operators install the agent CLI themselves.
+    pub program: String,
+    /// Arguments that put the agent into ACP stdio mode (e.g. `["acp"]`).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Optional display name used in diagnostics.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Extra environment merged under the session environment (redacted from
+    /// `Debug` and omitted from serialization).
+    #[serde(default, skip_serializing)]
+    pub env: BTreeMap<String, String>,
+    /// Budget for `initialize` + `session/new` / `session/load`.
+    #[serde(default = "default_startup_timeout_ms")]
+    pub startup_timeout_ms: u64,
+    /// Per-turn timeout.
+    #[serde(default = "default_turn_timeout_ms")]
+    pub turn_timeout_ms: u64,
+    /// Grace period between `session/cancel`, `SIGTERM` and `SIGKILL`.
+    #[serde(default = "default_cancel_grace_ms")]
+    pub cancel_grace_ms: u64,
+    /// Whether this agent is expected to support `session/load` (reported as
+    /// the static `native_resume` capability; verified at runtime).
+    #[serde(default = "default_true")]
+    pub load_session: bool,
+}
+
+impl fmt::Debug for AcpV1Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcpV1Config")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("name", &self.name)
+            .field("env", &RedactedMap(&self.env))
+            .field("startup_timeout_ms", &self.startup_timeout_ms)
+            .field("turn_timeout_ms", &self.turn_timeout_ms)
+            .field("cancel_grace_ms", &self.cancel_grace_ms)
+            .field("load_session", &self.load_session)
+            .finish()
+    }
+}
+
+impl AcpV1Config {
+    /// Configuration for `program args...` with default timeouts.
+    pub fn new<I, S>(program: impl Into<String>, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            program: program.into(),
+            args: args.into_iter().map(Into::into).collect(),
+            name: None,
+            env: BTreeMap::new(),
+            startup_timeout_ms: default_startup_timeout_ms(),
+            turn_timeout_ms: default_turn_timeout_ms(),
+            cancel_grace_ms: default_cancel_grace_ms(),
+            load_session: true,
+        }
+    }
+
+    /// Set the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Add one environment variable.
+    #[must_use]
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(key.into(), value.into());
+        self
+    }
+
+    /// Set the cancellation grace period.
+    #[must_use]
+    pub fn with_cancel_grace(mut self, grace: Duration) -> Self {
+        self.cancel_grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        self
+    }
+
+    /// Set the per-turn timeout.
+    #[must_use]
+    pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
+        self.turn_timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        self
+    }
+}
+
+/// Driver for any agent speaking ACP v1 over stdio.
+#[derive(Debug, Clone)]
+pub struct AcpV1Driver {
+    cfg: AcpV1Config,
+    kind: HarnessKind,
+}
+
+impl AcpV1Driver {
+    /// Generic ACP driver ([`HarnessKind::AcpV1`]).
+    pub fn new(cfg: AcpV1Config) -> Self {
+        Self::with_kind(cfg, HarnessKind::AcpV1)
+    }
+
+    /// ACP driver reporting a specific harness kind (e.g. OpenCode, Goose).
+    pub fn with_kind(cfg: AcpV1Config, kind: HarnessKind) -> Self {
+        Self { cfg, kind }
+    }
+
+    /// Goose in ACP mode (`goose acp`), reported as [`HarnessKind::Goose`].
+    pub fn goose() -> Self {
+        Self::goose_with(AcpV1Config::new("goose", ["acp"]).with_name("goose"))
+    }
+
+    /// Goose with a custom command configuration.
+    pub fn goose_with(cfg: AcpV1Config) -> Self {
+        Self::with_kind(cfg, HarnessKind::Goose)
+    }
+
+    /// Configuration.
+    pub fn config(&self) -> &AcpV1Config {
+        &self.cfg
+    }
+
+    async fn launch(&self, ctx: SessionContext, resume: Option<&str>) -> Result<Box<dyn LiveSession>> {
+        let redactor = ctx.effective_redactor(Some(&self.cfg.env));
+        let mut env = self.cfg.env.clone();
+        env.extend(ctx.env.clone());
+        let spec = ctx.wrapper.wrap(ProcessSpec {
+            program: self.cfg.program.clone(),
+            args: self.cfg.args.clone(),
+            env,
+            guest_env_stdin: BTreeMap::new(),
+            cwd: Some(ctx.workdir.clone()),
+        })?;
+        let (child, io) = ManagedChild::spawn(&spec).await.map_err(|e| scrub_error(&redactor, e))?;
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let rpc = Arc::new(RpcPeer::new(
+            io.stdin,
+            events,
+            Arc::clone(&ctx.permission_hook),
+            ctx.session_id.clone(),
+            redactor.clone(),
+        ));
+        let reader = tokio::spawn(reader_loop(Arc::clone(&rpc), io.stdout));
+        let mut session = AcpSession {
+            kind: self.kind.clone(),
+            cfg: self.cfg.clone(),
+            ctx,
+            redactor,
+            rpc,
+            child,
+            reader,
+            acp_session_id: String::new(),
+            cancel: CancellationToken::new(),
+        };
+        let startup = Duration::from_millis(self.cfg.startup_timeout_ms);
+        let result = match tokio::time::timeout(startup, session.handshake(resume)).await {
+            Ok(r) => r,
+            Err(_) => Err(SwarmError::Timeout(self.cfg.startup_timeout_ms)),
+        };
+        match result {
+            Ok(()) => Ok(Box::new(session)),
+            Err(err) => {
+                let stderr = session.child.stderr_tail();
+                session.shutdown().await;
+                let wrapped = match err {
+                    SwarmError::Harness(msg) if !stderr.is_empty() => {
+                        SwarmError::Harness(format!("{msg}; stderr: {}", stderr.join(" | ")))
+                    }
+                    other => other,
+                };
+                Err(scrub_error(&session.redactor, wrapped))
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl AgentHarnessDriver for AcpV1Driver {
+    fn kind(&self) -> HarnessKind {
+        self.kind.clone()
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            streaming: true,
+            native_resume: self.cfg.load_session,
+            persistent_process: true,
+            cooperative_cancel: true,
+            permission_requests: true,
+            mcp_servers: true,
+            native_capsule_import: false,
+        }
+    }
+
+    async fn start_session(&self, ctx: SessionContext) -> Result<Box<dyn LiveSession>> {
+        self.launch(ctx, None).await
+    }
+
+    async fn resume_session(&self, ctx: SessionContext, native_handle: &str) -> Result<Box<dyn LiveSession>> {
+        if native_handle.trim().is_empty() {
+            return Err(SwarmError::InvalidRequest("empty ACP session id".into()));
+        }
+        self.launch(ctx, Some(native_handle)).await
+    }
+}
+
+/// A JSON-RPC error object.
+#[derive(Debug, Clone)]
+struct RpcError {
+    code: i64,
+    message: String,
+}
+
+type RpcReply = std::result::Result<Value, RpcError>;
+
+/// Per-turn streaming accumulator.
+struct TurnBuffer {
+    active: bool,
+    text: String,
+    tool_titles: HashMap<String, String>,
+    msg_stream: StreamingLeakRedactor,
+    thought_stream: StreamingLeakRedactor,
+}
+
+impl TurnBuffer {
+    fn new(redactor: &LeakRedactor) -> Self {
+        Self {
+            active: false,
+            text: String::new(),
+            tool_titles: HashMap::new(),
+            msg_stream: StreamingLeakRedactor::from_redactor(redactor.clone()),
+            thought_stream: StreamingLeakRedactor::from_redactor(redactor.clone()),
+        }
+    }
+}
+
+/// Shared JSON-RPC connection state (owned jointly by the session and reader task).
+struct RpcPeer {
+    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<RpcReply>>>,
+    pending_permissions: AtomicU64,
+    next_id: AtomicU64,
+    closed: AtomicBool,
+    turn: Mutex<TurnBuffer>,
+    events: broadcast::Sender<SwarmEventKind>,
+    hook: Arc<dyn PermissionHook>,
+    logical_id: SessionId,
+    acp_session_id: Mutex<Option<String>>,
+    redactor: LeakRedactor,
+}
+
+impl RpcPeer {
+    fn new(
+        stdin: ChildStdin,
+        events: broadcast::Sender<SwarmEventKind>,
+        hook: Arc<dyn PermissionHook>,
+        logical_id: SessionId,
+        redactor: LeakRedactor,
+    ) -> Self {
+        Self {
+            stdin: tokio::sync::Mutex::new(Some(stdin)),
+            pending: Mutex::new(HashMap::new()),
+            pending_permissions: AtomicU64::new(0),
+            next_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+            turn: Mutex::new(TurnBuffer::new(&redactor)),
+            events,
+            hook,
+            logical_id,
+            acp_session_id: Mutex::new(None),
+            redactor,
+        }
+    }
+
+    #[cfg(test)]
+    fn pending_permission_count(&self) -> u64 {
+        self.pending_permissions.load(Ordering::SeqCst)
+    }
+
+    fn emit(&self, event: SwarmEventKind) {
+        let _ = self.events.send(scrub_event_kind(&self.redactor, event));
+    }
+
+    async fn write(&self, message: &Value) -> Result<()> {
+        let mut line = serde_json::to_vec(message)?;
+        line.push(b'\n');
+        let mut guard = self.stdin.lock().await;
+        let stdin = guard.as_mut().ok_or_else(|| SwarmError::Harness("agent stdin is closed".into()))?;
+        stdin.write_all(&line).await?;
+        stdin.flush().await?;
+        Ok(())
+    }
+
+    async fn close_stdin(&self) {
+        self.stdin.lock().await.take();
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> Result<()> {
+        self.write(&json!({ "jsonrpc": "2.0", "method": method, "params": params })).await
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<oneshot::Receiver<RpcReply>> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().insert(id, tx);
+        if self.closed.load(Ordering::SeqCst) {
+            self.pending.lock().remove(&id);
+            return Err(SwarmError::Harness("agent connection is closed".into()));
+        }
+        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        if let Err(err) = self.write(&message).await {
+            self.pending.lock().remove(&id);
+            return Err(err);
+        }
+        Ok(rx)
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let rx = self.request(method, params).await?;
+        match rx.await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(err)) => Err(scrub_error(&self.redactor, rpc_failure(method, &err))),
+            Err(_) => Err(SwarmError::Harness(format!("agent exited before answering `{method}`"))),
+        }
+    }
+
+    fn begin_turn(&self) {
+        let mut turn = self.turn.lock();
+        turn.active = true;
+        turn.text.clear();
+        turn.tool_titles.clear();
+        turn.msg_stream = StreamingLeakRedactor::from_redactor(self.redactor.clone());
+        turn.thought_stream = StreamingLeakRedactor::from_redactor(self.redactor.clone());
+    }
+
+    fn end_turn(&self) -> String {
+        let (text, msg_tail, thought_tail) = {
+            let mut turn = self.turn.lock();
+            turn.active = false;
+            turn.tool_titles.clear();
+            let msg_tail = turn.msg_stream.finish();
+            let thought_tail = turn.thought_stream.finish();
+            if !msg_tail.is_empty() {
+                turn.text.push_str(&msg_tail);
+            }
+            (std::mem::take(&mut turn.text), msg_tail, thought_tail)
+        };
+        if !msg_tail.is_empty() {
+            self.emit(SwarmEventKind::AgentMessageChunk { text: msg_tail });
+        }
+        if !thought_tail.is_empty() {
+            self.emit(SwarmEventKind::AgentThoughtChunk { text: thought_tail });
+        }
+        self.redactor.redact_owned(text)
+    }
+
+    fn fail_all_pending(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let drained: Vec<_> = self.pending.lock().drain().collect();
+        for (_, tx) in drained {
+            let _ = tx.send(Err(RpcError { code: -32000, message: "agent exited".into() }));
+        }
+    }
+
+    async fn dispatch(self: &Arc<Self>, message: Value) {
+        let method = message.get("method").and_then(Value::as_str).map(str::to_owned);
+        let id = message.get("id").filter(|v| !v.is_null()).cloned();
+        match (method, id) {
+            (Some(method), Some(id)) => {
+                if method == "session/request_permission" {
+                    // Dispatch permission hook off the reader task so a slow or
+                    // blocking governance hook never stalls incoming JSON-RPC
+                    // responses or notifications.
+                    let peer = Arc::clone(self);
+                    let params = message.get("params").cloned().unwrap_or(Value::Null);
+                    peer.pending_permissions.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        struct PermGuard(Arc<RpcPeer>);
+                        impl Drop for PermGuard {
+                            fn drop(&mut self) {
+                                self.0.pending_permissions.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        let _guard = PermGuard(Arc::clone(&peer));
+                        let peer_for_hook = Arc::clone(&peer);
+                        let result = tokio::task::spawn_blocking(move || peer_for_hook.decide_permission(&params))
+                            .await
+                            .unwrap_or_else(|_| json!({ "outcome": { "outcome": "cancelled" } }));
+                        let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                        if let Err(err) = peer.write(&reply).await {
+                            tracing::debug!(%err, "failed to answer permission request");
+                        }
+                    });
+                } else {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": JSONRPC_METHOD_NOT_FOUND, "message": format!("method not found: {method}") },
+                    });
+                    if let Err(err) = self.write(&reply).await {
+                        tracing::debug!(%err, method, "failed to answer agent request");
+                    }
+                }
+            }
+            (Some(method), None) => {
+                if method == "session/update" {
+                    self.apply_update(message.get("params").unwrap_or(&Value::Null));
+                }
+            }
+            (None, Some(id)) => {
+                let Some(id) = id.as_u64() else { return };
+                let Some(tx) = self.pending.lock().remove(&id) else { return };
+                let reply = match message.get("error") {
+                    Some(err) => Err(RpcError {
+                        code: err.get("code").and_then(Value::as_i64).unwrap_or(-32603),
+                        message: err.get("message").and_then(Value::as_str).unwrap_or("unknown error").to_owned(),
+                    }),
+                    None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                };
+                let _ = tx.send(reply);
+            }
+            (None, None) => {}
+        }
+    }
+
+    fn decide_permission(&self, params: &Value) -> Value {
+        let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+        let tool = tool_call
+            .get("title")
+            .and_then(Value::as_str)
+            .or_else(|| tool_call.get("kind").and_then(Value::as_str))
+            .or_else(|| tool_call.get("toolCallId").and_then(Value::as_str))
+            .unwrap_or("tool")
+            .to_owned();
+        let options: Vec<PermissionOption> = params
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|opts| {
+                opts.iter()
+                    .filter_map(|o| {
+                        Some(PermissionOption {
+                            option_id: o.get("optionId")?.as_str()?.to_owned(),
+                            kind: o.get("kind").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                            name: o.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let request = PermissionRequest {
+            session_id: self.logical_id.clone(),
+            tool: tool.clone(),
+            raw: tool_call.clone(),
+            options,
+        };
+        let chosen =
+            self.hook.decide(&request).and_then(|id| request.options.iter().find(|o| o.option_id == id).cloned());
+        match chosen {
+            Some(option) => {
+                let decision = if option.kind.is_empty() { option.option_id.clone() } else { option.kind.clone() };
+                self.emit(SwarmEventKind::PermissionDecision { tool, decision });
+                json!({ "outcome": { "outcome": "selected", "optionId": option.option_id } })
+            }
+            None => {
+                self.emit(SwarmEventKind::PermissionDecision { tool, decision: "cancelled".into() });
+                json!({ "outcome": { "outcome": "cancelled" } })
+            }
+        }
+    }
+
+    fn apply_update(&self, params: &Value) {
+        let expected = self.acp_session_id.lock().clone();
+        let got = params.get("sessionId").and_then(Value::as_str);
+        if matches!((expected.as_deref(), got), (Some(e), Some(g)) if e != g) {
+            return;
+        }
+        let update = params.get("update").unwrap_or(&Value::Null);
+        let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or_default();
+        let mut turn = self.turn.lock();
+        if !turn.active {
+            // History replay during `session/load` and idle-time updates are not turn output.
+            return;
+        }
+        let event = match kind {
+            "agent_message_chunk" => content_text(update).and_then(|text| {
+                let clean = turn.msg_stream.push(&text);
+                if clean.is_empty() {
+                    None
+                } else {
+                    turn.text.push_str(&clean);
+                    Some(SwarmEventKind::AgentMessageChunk { text: clean })
+                }
+            }),
+            "agent_thought_chunk" => content_text(update).and_then(|text| {
+                let clean = turn.thought_stream.push(&text);
+                if clean.is_empty() { None } else { Some(SwarmEventKind::AgentThoughtChunk { text: clean }) }
+            }),
+            "tool_call" | "tool_call_update" => {
+                let id = update.get("toolCallId").and_then(Value::as_str).unwrap_or_default().to_owned();
+                let title = match update.get("title").and_then(Value::as_str) {
+                    Some(title) => {
+                        turn.tool_titles.insert(id.clone(), title.to_owned());
+                        title.to_owned()
+                    }
+                    None => turn.tool_titles.get(&id).cloned().unwrap_or_default(),
+                };
+                let default_status = if kind == "tool_call" { "pending" } else { "in_progress" };
+                let status = update.get("status").and_then(Value::as_str).unwrap_or(default_status).to_owned();
+                Some(SwarmEventKind::ToolCall { id, title, status })
+            }
+            _ => None,
+        };
+        drop(turn);
+        if let Some(event) = event {
+            self.emit(event);
+        }
+    }
+}
+
+fn content_text(update: &Value) -> Option<String> {
+    let content = update.get("content")?;
+    let block = match content {
+        Value::Array(items) => items.iter().find(|b| b.get("type").and_then(Value::as_str) == Some("text"))?,
+        other => other,
+    };
+    block.get("text").and_then(Value::as_str).map(str::to_owned)
+}
+
+fn rpc_failure(method: &str, err: &RpcError) -> SwarmError {
+    match classify_agent_failure(&err.message) {
+        SwarmError::Harness(msg) => SwarmError::Harness(format!("`{method}` failed ({}): {msg}", err.code)),
+        other => other,
+    }
+}
+
+async fn reader_loop(rpc: Arc<RpcPeer>, mut stdout: BufReader<ChildStdout>) {
+    let mut scratch = Vec::new();
+    loop {
+        let line = match crate::framing::read_bounded_json_line_into(
+            &mut stdout,
+            &mut scratch,
+            crate::framing::DEFAULT_MAX_LINE_BYTES,
+        )
+        .await
+        {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(err) => {
+                rpc.emit(SwarmEventKind::Log { level: "warn".into(), message: format!("ACP framing error: {err}") });
+                break;
+            }
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(message) if message.is_object() => rpc.dispatch(message).await,
+            _ => rpc.emit(SwarmEventKind::Log { level: "debug".into(), message: truncate(trimmed, LOG_LINE_LIMIT) }),
+        }
+    }
+    rpc.fail_all_pending();
+}
+
+/// Truncate `text` to at most `limit` bytes on a character boundary.
+pub(crate) fn truncate(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+/// Map an agent-reported failure message to a typed error, recognising quota
+/// / rate-limit exhaustion so the orchestrator can rotate credential slots.
+pub(crate) fn classify_agent_failure(message: &str) -> SwarmError {
+    let lower = message.to_ascii_lowercase();
+    const QUOTA_MARKERS: [&str; 7] = [
+        "rate limit",
+        "rate_limit",
+        "usage limit",
+        "quota",
+        "resource_exhausted",
+        "too many requests",
+        "credit balance is too low",
+    ];
+    if QUOTA_MARKERS.iter().any(|m| lower.contains(m)) {
+        SwarmError::QuotaExhausted { retry_after_ms: None }
+    } else {
+        SwarmError::Harness(message.to_owned())
+    }
+}
+
+/// Parse an optional usage object (camelCase or snake_case keys).
+fn parse_acp_usage(value: Option<&Value>) -> Option<Usage> {
+    let usage = value?.as_object()?;
+    let pick = |keys: &[&str]| keys.iter().find_map(|k| usage.get(*k).and_then(Value::as_u64)).unwrap_or(0);
+    Some(Usage {
+        input_tokens: pick(&["inputTokens", "input_tokens"]),
+        output_tokens: pick(&["outputTokens", "output_tokens"]),
+        cached_input_tokens: pick(&[
+            "cachedReadTokens",
+            "cached_read_tokens",
+            "cachedInputTokens",
+            "cached_input_tokens",
+        ]),
+        cost_micro_usd: 0,
+    })
+}
+
+struct AcpSession {
+    kind: HarnessKind,
+    cfg: AcpV1Config,
+    ctx: SessionContext,
+    redactor: LeakRedactor,
+    rpc: Arc<RpcPeer>,
+    child: ManagedChild,
+    reader: JoinHandle<()>,
+    acp_session_id: String,
+    cancel: CancellationToken,
+}
+
+impl AcpSession {
+    fn grace(&self) -> Duration {
+        Duration::from_millis(self.cfg.cancel_grace_ms)
+    }
+
+    async fn handshake(&mut self, resume: Option<&str>) -> Result<()> {
+        let init = self
+            .rpc
+            .call(
+                "initialize",
+                json!({
+                    "protocolVersion": ACP_PROTOCOL_VERSION,
+                    "clientCapabilities": {
+                        "fs": { "readTextFile": false, "writeTextFile": false },
+                        "terminal": false,
+                    },
+                    "clientInfo": { "name": "agent-swarm", "version": env!("CARGO_PKG_VERSION") },
+                }),
+            )
+            .await?;
+        if let Some(version) =
+            init.get("protocolVersion").and_then(Value::as_u64).filter(|v| *v != ACP_PROTOCOL_VERSION)
+        {
+            return Err(SwarmError::Protocol(format!(
+                "agent negotiated ACP protocol version {version}, expected {ACP_PROTOCOL_VERSION}"
+            )));
+        }
+        let load_session = init.pointer("/agentCapabilities/loadSession").and_then(Value::as_bool).unwrap_or(false);
+        let cwd = self.ctx.workdir.to_string_lossy().into_owned();
+        let mcp_servers = Value::Array(self.ctx.mcp_servers.clone());
+        match resume {
+            Some(handle) => {
+                if !load_session {
+                    return Err(SwarmError::Unsupported(format!(
+                        "{} does not advertise ACP loadSession",
+                        self.display_name()
+                    )));
+                }
+                *self.rpc.acp_session_id.lock() = Some(handle.to_owned());
+                self.rpc
+                    .call("session/load", json!({ "sessionId": handle, "cwd": cwd, "mcpServers": mcp_servers }))
+                    .await?;
+                self.acp_session_id = handle.to_owned();
+            }
+            None => {
+                let created = self.rpc.call("session/new", json!({ "cwd": cwd, "mcpServers": mcp_servers })).await?;
+                let id = created
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| SwarmError::Protocol("session/new response lacks sessionId".into()))?;
+                *self.rpc.acp_session_id.lock() = Some(id.to_owned());
+                self.acp_session_id = id.to_owned();
+            }
+        }
+        Ok(())
+    }
+
+    fn display_name(&self) -> String {
+        self.cfg.name.clone().unwrap_or_else(|| self.kind.as_wire())
+    }
+
+    fn exited_error(&self, context: &str) -> SwarmError {
+        let stderr = self.child.stderr_tail();
+        let err = if stderr.is_empty() {
+            SwarmError::Harness(format!("{} {context}", self.display_name()))
+        } else {
+            SwarmError::Harness(format!("{} {context}; stderr: {}", self.display_name(), stderr.join(" | ")))
+        };
+        scrub_error(&self.redactor, err)
+    }
+
+    async fn shutdown(&mut self) {
+        self.rpc.close_stdin().await;
+        let grace = self.grace();
+        if self.child.wait_timeout(grace).await.is_none() {
+            self.child.terminate(grace).await;
+        } else {
+            self.child.terminate(Duration::from_millis(10)).await;
+        }
+        self.reader.abort();
+        self.rpc.fail_all_pending();
+    }
+}
+
+enum TurnEnd {
+    Reply(std::result::Result<RpcReply, oneshot::error::RecvError>),
+    Cancelled,
+    TimedOut,
+}
+
+#[async_trait]
+impl LiveSession for AcpSession {
+    fn session_id(&self) -> &SessionId {
+        &self.ctx.session_id
+    }
+
+    fn kind(&self) -> HarnessKind {
+        self.kind.clone()
+    }
+
+    fn native_handle(&self) -> Option<String> {
+        (!self.acp_session_id.is_empty()).then(|| self.acp_session_id.clone())
+    }
+
+    async fn prompt(&mut self, text: &str) -> Result<TurnOutcome> {
+        if !self.child.is_alive() {
+            return Err(self.exited_error("agent process is not running"));
+        }
+        let cancel = self.cancel.clone();
+        if cancel.is_cancelled() {
+            self.cancel = CancellationToken::new();
+            return Err(SwarmError::Cancelled);
+        }
+        self.rpc.begin_turn();
+        let params = json!({
+            "sessionId": self.acp_session_id,
+            "prompt": [{ "type": "text", "text": text }],
+        });
+        let mut rx = match self.rpc.request("session/prompt", params).await {
+            Ok(rx) => rx,
+            Err(err) => {
+                self.rpc.end_turn();
+                return Err(err);
+            }
+        };
+        let end = tokio::select! {
+            reply = &mut rx => TurnEnd::Reply(reply),
+            () = cancel.cancelled() => TurnEnd::Cancelled,
+            () = tokio::time::sleep(Duration::from_millis(self.cfg.turn_timeout_ms)) => TurnEnd::TimedOut,
+        };
+        match end {
+            TurnEnd::Reply(Ok(Ok(result))) => {
+                let text = self.rpc.end_turn();
+                let stop_reason =
+                    self.redactor.redact(result.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn"));
+                let usage = parse_acp_usage(result.get("usage"));
+                if let Some(usage) = usage {
+                    self.rpc.emit(SwarmEventKind::UsageUpdate { usage });
+                }
+                Ok(TurnOutcome { text, stop_reason, usage: usage.unwrap_or_default() })
+            }
+            TurnEnd::Reply(Ok(Err(err))) => {
+                self.rpc.end_turn();
+                Err(scrub_error(&self.redactor, rpc_failure("session/prompt", &err)))
+            }
+            TurnEnd::Reply(Err(_)) => {
+                self.rpc.end_turn();
+                Err(self.exited_error("exited mid-turn"))
+            }
+            TurnEnd::Cancelled => {
+                let grace = self.grace();
+                let cooperative =
+                    match self.rpc.notify("session/cancel", json!({ "sessionId": self.acp_session_id })).await {
+                        Ok(()) => matches!(tokio::time::timeout(grace, &mut rx).await, Ok(Ok(Ok(_)))),
+                        Err(_) => false,
+                    };
+                if !cooperative {
+                    self.child.terminate(grace).await;
+                }
+                self.rpc.end_turn();
+                self.cancel = CancellationToken::new();
+                Err(SwarmError::Cancelled)
+            }
+            TurnEnd::TimedOut => {
+                self.child.terminate(self.grace()).await;
+                self.rpc.end_turn();
+                self.cancel = CancellationToken::new();
+                Err(SwarmError::Timeout(self.cfg.turn_timeout_ms))
+            }
+        }
+    }
+
+    fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    fn events(&self) -> broadcast::Receiver<SwarmEventKind> {
+        self.rpc.events.subscribe()
+    }
+
+    fn is_alive(&mut self) -> bool {
+        self.child.is_alive() && !self.rpc.closed.load(Ordering::SeqCst)
+    }
+
+    async fn close(mut self: Box<Self>) -> Result<()> {
+        self.shutdown().await;
+        Ok(())
+    }
+}
+
+/// Transport of an MCP server descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum McpTransport {
+    /// Local stdio server.
+    Stdio { command: String, args: Vec<String>, env: BTreeMap<String, String> },
+    /// Remote HTTP (streamable) or SSE server.
+    Remote { url: String, headers: BTreeMap<String, String>, sse: bool },
+}
+
+/// A parsed MCP server descriptor (ACP `McpServer` shape).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct McpServer {
+    pub(crate) name: String,
+    pub(crate) transport: McpTransport,
+}
+
+fn name_value_pairs(value: Option<&Value>) -> BTreeMap<String, String> {
+    match value {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| Some((item.get("name")?.as_str()?.to_owned(), item.get("value")?.as_str()?.to_owned())))
+            .collect(),
+        Some(Value::Object(map)) => map.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect(),
+        _ => BTreeMap::new(),
+    }
+}
+
+/// Parse ACP-shaped MCP server descriptors:
+/// stdio `{name, command, args, env:[{name,value}]}` and remote
+/// `{type: "http"|"sse", name, url, headers:[{name,value}]}`.
+pub(crate) fn parse_mcp_servers(values: &[Value]) -> Result<Vec<McpServer>> {
+    values
+        .iter()
+        .map(|value| {
+            let name = value
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| SwarmError::InvalidRequest("MCP server descriptor lacks a name".into()))?
+                .to_owned();
+            let kind = value.get("type").and_then(Value::as_str).unwrap_or("stdio");
+            let transport = match kind {
+                "http" | "sse" => McpTransport::Remote {
+                    url: value
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| SwarmError::InvalidRequest(format!("MCP server `{name}` lacks a url")))?
+                        .to_owned(),
+                    headers: name_value_pairs(value.get("headers")),
+                    sse: kind == "sse",
+                },
+                "stdio" => McpTransport::Stdio {
+                    command: value
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| SwarmError::InvalidRequest(format!("MCP server `{name}` lacks a command")))?
+                        .to_owned(),
+                    args: value
+                        .get("args")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                        .unwrap_or_default(),
+                    env: name_value_pairs(value.get("env")),
+                },
+                other => {
+                    return Err(SwarmError::InvalidRequest(format!(
+                        "MCP server `{name}` has unsupported transport `{other}`"
+                    )));
+                }
+            };
+            Ok(McpServer { name, transport })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_quota_failures() {
+        assert!(matches!(
+            classify_agent_failure("You've hit your usage limit, try later"),
+            SwarmError::QuotaExhausted { .. }
+        ));
+        assert!(matches!(classify_agent_failure("Rate limit reached"), SwarmError::QuotaExhausted { .. }));
+        assert!(matches!(classify_agent_failure("boom"), SwarmError::Harness(m) if m == "boom"));
+    }
+
+    #[test]
+    fn parses_usage_variants() {
+        let u = parse_acp_usage(Some(&json!({ "inputTokens": 5, "outputTokens": 7, "cachedReadTokens": 2 }))).unwrap();
+        assert_eq!((u.input_tokens, u.output_tokens, u.cached_input_tokens), (5, 7, 2));
+        assert!(parse_acp_usage(None).is_none());
+    }
+
+    #[test]
+    fn content_text_handles_block_and_array() {
+        assert_eq!(content_text(&json!({ "content": { "type": "text", "text": "hi" } })).as_deref(), Some("hi"));
+        assert_eq!(
+            content_text(&json!({ "content": [{ "type": "image" }, { "type": "text", "text": "x" }] })).as_deref(),
+            Some("x")
+        );
+        assert_eq!(content_text(&json!({})), None);
+    }
+
+    #[test]
+    fn parses_mcp_descriptors() {
+        let servers = parse_mcp_servers(&[
+            json!({ "name": "fs", "command": "mcp-fs", "args": ["--root", "/w"], "env": [{ "name": "A", "value": "1" }] }),
+            json!({ "type": "http", "name": "web", "url": "https://mcp.example/x", "headers": [{ "name": "X", "value": "y" }] }),
+        ])
+        .unwrap();
+        assert_eq!(servers.len(), 2);
+        assert!(
+            matches!(&servers[0].transport, McpTransport::Stdio { command, env, .. } if command == "mcp-fs" && env["A"] == "1")
+        );
+        assert!(
+            matches!(&servers[1].transport, McpTransport::Remote { sse: false, headers, .. } if headers["X"] == "y")
+        );
+        assert!(parse_mcp_servers(&[json!({ "command": "x" })]).is_err());
+        assert!(parse_mcp_servers(&[json!({ "name": "n", "type": "carrier-pigeon" })]).is_err());
+    }
+
+    #[test]
+    fn truncate_respects_char_boundaries() {
+        assert_eq!(truncate("abc", 5), "abc");
+        assert_eq!(truncate("héllo", 2), "h…");
+    }
+
+    #[test]
+    fn capabilities_follow_config() {
+        let d = AcpV1Driver::new(AcpV1Config { load_session: false, ..AcpV1Config::new("agent", ["acp"]) });
+        assert!(!d.capabilities().native_resume);
+        assert!(d.capabilities().cooperative_cancel);
+        assert_eq!(AcpV1Driver::goose().kind(), HarnessKind::Goose);
+        assert_eq!(AcpV1Driver::goose().config().args, vec!["acp".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn slow_permission_hook_does_not_block_reader_responses() {
+        use std::sync::Barrier;
+
+        #[derive(Debug)]
+        struct BlockingHook {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+        impl PermissionHook for BlockingHook {
+            fn decide(&self, request: &PermissionRequest) -> Option<String> {
+                self.entered.wait();
+                self.release.wait();
+                request.options.first().map(|o| o.option_id.clone())
+            }
+        }
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let hook = Arc::new(BlockingHook { entered: Arc::clone(&entered), release: Arc::clone(&release) });
+
+        // Spawn a trivial `cat` process purely to obtain a valid ChildStdin handle.
+        let (mut child, io) = ManagedChild::spawn(&ProcessSpec::new("/bin/cat")).await.unwrap();
+        let (events, _) = broadcast::channel(16);
+        let peer = Arc::new(RpcPeer::new(io.stdin, events, hook, SessionId::new("s-perm"), LeakRedactor::default()));
+
+        // Dispatch a permission request that blocks inside the hook.
+        peer.dispatch(json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": { "title": "shell" },
+                "options": [{ "optionId": "allow-1", "kind": "allow_once", "name": "Allow" }]
+            }
+        }))
+        .await;
+
+        // Wait until the blocking hook is actively inside decide() on the blocking pool.
+        let entered_clone = Arc::clone(&entered);
+        tokio::task::spawn_blocking(move || entered_clone.wait()).await.unwrap();
+        assert_eq!(peer.pending_permission_count(), 1);
+
+        // Meanwhile, an incoming response for a pending RPC MUST still dispatch immediately!
+        let (tx, rx) = oneshot::channel();
+        peer.pending.lock().insert(7, tx);
+        peer.dispatch(json!({ "jsonrpc": "2.0", "id": 7, "result": { "ok": true } })).await;
+        let reply = tokio::time::timeout(Duration::from_secs(2), rx).await.unwrap().unwrap().unwrap();
+        assert_eq!(reply["ok"], json!(true));
+
+        // Release the blocking hook and verify pending_permissions drains back to 0.
+        let release_clone = Arc::clone(&release);
+        tokio::task::spawn_blocking(move || release_clone.wait()).await.unwrap();
+        for _ in 0..50 {
+            if peer.pending_permission_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(peer.pending_permission_count(), 0);
+        child.terminate(Duration::from_millis(100)).await;
+    }
+}

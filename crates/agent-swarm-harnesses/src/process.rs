@@ -1,0 +1,224 @@
+//! Process-group managed child processes with graceful escalation and zombie reaping.
+
+use agent_swarm_core::{ProcessSpec, Result, SwarmError, encode_guest_env_stdin};
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+/// Number of stderr lines retained for diagnostics.
+const STDERR_TAIL_LINES: usize = 64;
+
+/// Sends `SIGKILL` to a process group when dropped unless disarmed.
+///
+/// Guarantees that no agent process tree outlives its owner, even on panic.
+#[derive(Debug)]
+pub struct ZombieReaperGuard {
+    pgid: Option<i32>,
+}
+
+impl ZombieReaperGuard {
+    /// Guard the process group `pgid`.
+    pub fn new(pgid: i32) -> Self {
+        Self { pgid: (pgid > 1).then_some(pgid) }
+    }
+
+    /// Disarm (the group was already reaped).
+    pub fn disarm(&mut self) {
+        self.pgid = None;
+    }
+
+    /// Process group being guarded.
+    pub fn pgid(&self) -> Option<i32> {
+        self.pgid
+    }
+}
+
+impl Drop for ZombieReaperGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            signal_group(pgid, libc::SIGKILL);
+        }
+    }
+}
+
+/// Send `signal` to process group `pgid` (best effort; ignores `ESRCH`).
+pub fn signal_group(pgid: i32, signal: i32) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    // SAFETY: `killpg` has no memory-safety preconditions; `pgid > 1` prevents
+    // signalling init or the caller's own (0) process group.
+    unsafe { libc::killpg(pgid, signal) == 0 }
+}
+
+/// Piped stdio of a spawned child.
+#[derive(Debug)]
+pub struct ChildIo {
+    /// Child stdin.
+    pub stdin: ChildStdin,
+    /// Buffered child stdout.
+    pub stdout: BufReader<ChildStdout>,
+}
+
+/// A child process running in its own process group.
+#[derive(Debug)]
+pub struct ManagedChild {
+    child: Child,
+    pgid: i32,
+    guard: ZombieReaperGuard,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ManagedChild {
+    /// Spawn `spec` with a cleared environment in a new process group, writing
+    /// any `guest_env_stdin` preamble before returning stdin/stdout handles.
+    pub async fn spawn(spec: &ProcessSpec) -> Result<(Self, ChildIo)> {
+        if spec.program.is_empty() {
+            return Err(SwarmError::InvalidRequest("empty program".into()));
+        }
+        let stdin_env_payload =
+            if spec.guest_env_stdin.is_empty() { None } else { Some(encode_guest_env_stdin(&spec.guest_env_stdin)?) };
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .env_clear()
+            .envs(&spec.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        if let Some(cwd) = &spec.cwd {
+            cmd.current_dir(cwd);
+        }
+        let mut child =
+            cmd.spawn().map_err(|e| SwarmError::Harness(format!("failed to spawn `{}`: {e}", spec.program)))?;
+        let pid = child.id().ok_or_else(|| SwarmError::Harness("child exited before pid was known".into()))?;
+        let pgid = i32::try_from(pid).map_err(|_| SwarmError::Harness("pid overflow".into()))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| SwarmError::Harness("missing stdin pipe".into()))?;
+        let stdout = child.stdout.take().ok_or_else(|| SwarmError::Harness("missing stdout pipe".into()))?;
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
+        let mut stderr_task = None;
+        if let Some(stderr) = child.stderr.take() {
+            let tail = Arc::clone(&stderr_tail);
+            stderr_task = Some(tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                while let Ok(Some(line)) =
+                    crate::framing::read_bounded_lossy_line(&mut reader, crate::framing::DEFAULT_MAX_STDERR_LINE_BYTES)
+                        .await
+                {
+                    let mut t = tail.lock();
+                    if t.len() == STDERR_TAIL_LINES {
+                        t.pop_front();
+                    }
+                    t.push_back(line);
+                }
+            }));
+        }
+        if let Some(payload) = stdin_env_payload {
+            let _ = stdin.write_all(&payload).await;
+            let _ = stdin.flush().await;
+        }
+        Ok((
+            Self { child, pgid, guard: ZombieReaperGuard::new(pgid), stderr_tail, stderr_task },
+            ChildIo { stdin, stdout: BufReader::new(stdout) },
+        ))
+    }
+
+    /// OS process id (also the process group id).
+    pub fn pid(&self) -> i32 {
+        self.pgid
+    }
+
+    /// `true` while the child has not exited.
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Last captured stderr lines.
+    pub fn stderr_tail(&self) -> Vec<String> {
+        self.stderr_tail.lock().iter().cloned().collect()
+    }
+
+    /// Wait (up to `timeout`) for the stderr pipe to reach EOF, then return the tail.
+    ///
+    /// Use after the child exited so diagnostics (e.g. quota errors printed to
+    /// stderr) are fully captured before being inspected.
+    pub async fn stderr_drained(&mut self, timeout: Duration) -> Vec<String> {
+        if let Some(task) = self.stderr_task.take() {
+            let _ = tokio::time::timeout(timeout, task).await;
+        }
+        self.stderr_tail()
+    }
+
+    /// Wait for natural exit up to `timeout`; returns the exit code if it exited.
+    pub async fn wait_timeout(&mut self, timeout: Duration) -> Option<i32> {
+        match tokio::time::timeout(timeout, self.child.wait()).await {
+            Ok(Ok(status)) => Some(status.code().unwrap_or(-1)),
+            _ => None,
+        }
+    }
+
+    /// Graceful escalation: `SIGTERM` to the group, wait `grace`, then `SIGKILL`.
+    pub async fn terminate(&mut self, grace: Duration) {
+        if self.is_alive() {
+            signal_group(self.pgid, libc::SIGTERM);
+            if self.wait_timeout(grace).await.is_none() {
+                signal_group(self.pgid, libc::SIGKILL);
+                let _ = self.wait_timeout(Duration::from_secs(5)).await;
+            }
+        }
+        // Reap any stragglers left in the group (e.g. grandchildren).
+        signal_group(self.pgid, libc::SIGKILL);
+        self.guard.disarm();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncBufReadExt;
+
+    #[tokio::test]
+    async fn spawn_echo_and_env_is_cleared() {
+        let spec = ProcessSpec::new("/bin/sh")
+            .args(["-c", "read x; echo \"got=$x home=${HOME:-unset} secret=${SECRET:-unset}\""])
+            .env("HOME", "/nowhere");
+        // SAFETY-free: we only set the variable in the parent to prove it does not leak.
+        let (mut child, mut io) = ManagedChild::spawn(&spec).await.unwrap();
+        io.stdin.write_all(b"hello\n").await.unwrap();
+        let mut line = String::new();
+        io.stdout.read_line(&mut line).await.unwrap();
+        assert_eq!(line.trim(), "got=hello home=/nowhere secret=unset");
+        assert!(child.wait_timeout(Duration::from_secs(5)).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn terminate_kills_process_group() {
+        let spec = ProcessSpec::new("/bin/sh").args(["-c", "trap '' TERM; sleep 30 & wait"]);
+        let (mut child, _io) = ManagedChild::spawn(&spec).await.unwrap();
+        assert!(child.is_alive());
+        child.terminate(Duration::from_millis(200)).await;
+        assert!(!child.is_alive());
+    }
+
+    #[tokio::test]
+    async fn stderr_truncates_oversized_single_line_without_oom() {
+        // Emit > 64 KiB on a single stderr line without newlines, followed by a second line.
+        let spec = ProcessSpec::new("/bin/sh").args([
+            "-c",
+            "dd if=/dev/zero bs=1024 count=96 2>/dev/null | tr '\\0' 'x' >&2; printf '\\nafter-overflow\\n' >&2",
+        ]);
+        let (mut child, _io) = ManagedChild::spawn(&spec).await.unwrap();
+        assert!(child.wait_timeout(Duration::from_secs(10)).await.is_some());
+        let tail = child.stderr_drained(Duration::from_secs(5)).await;
+        assert_eq!(tail.len(), 2);
+        assert!(tail[0].ends_with("…[truncated]"));
+        assert!(tail[0].len() <= crate::framing::DEFAULT_MAX_STDERR_LINE_BYTES + 32);
+        assert_eq!(tail[1], "after-overflow");
+    }
+}

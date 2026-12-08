@@ -1,0 +1,238 @@
+//! Warm pool bookkeeping (synchronous state; all I/O happens in the orchestrator).
+
+use agent_swarm_core::{HarnessKind, SandboxHandle, SandboxTier, SessionId, SlotId, WorkspaceIsolation};
+use agent_swarm_quota::KvPrefixRouter;
+use agent_swarm_sandbox::SandboxProvider;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Slot lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotState {
+    /// Free (possibly still hosting an idle, reusable session).
+    Idle,
+    /// Executing a task.
+    Busy,
+    /// Being drained / destroyed.
+    Draining,
+}
+
+/// Workspace provisioning key; slots are only reused for matching keys.
+pub type WorkspaceKey = (WorkspaceIsolation, Option<PathBuf>);
+
+/// One sandbox slot.
+#[derive(Debug, Clone)]
+pub struct SlotRecord {
+    /// Slot id.
+    pub id: SlotId,
+    /// Harness the slot serves.
+    pub harness: HarnessKind,
+    /// Tier delivered by the provider.
+    pub tier: SandboxTier,
+    /// Provider that owns the sandbox.
+    pub provider: Arc<dyn SandboxProvider>,
+    /// Sandbox handle.
+    pub handle: SandboxHandle,
+    /// State.
+    pub state: SlotState,
+    /// Session currently bound to the slot.
+    pub session: Option<SessionId>,
+    /// Tasks served so far.
+    pub tasks_served: u64,
+    /// Dedicated (`FreshSandbox` / `PerSessionMicroVm`) slot — never pooled.
+    pub dedicated: bool,
+    /// Owning tenant (shared sandboxes are never shared across distinct tenants).
+    pub tenant_id: Option<String>,
+    /// Multi-session shared warm sandbox (`IsolationMode::SharedSandbox`).
+    pub shared: bool,
+    /// Concurrent sessions currently hosted inside this shared sandbox.
+    pub active_sessions: BTreeSet<SessionId>,
+    /// Hosted a session since its last reset.
+    pub dirty: bool,
+    /// Last use (ms since epoch).
+    pub last_used_ms: u64,
+    /// Workspace key the sandbox was provisioned with.
+    pub workspace: WorkspaceKey,
+}
+
+/// Serializable slot view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotSnapshot {
+    /// Slot id.
+    pub slot_id: SlotId,
+    /// Harness.
+    pub harness: HarnessKind,
+    /// Tier.
+    pub tier: SandboxTier,
+    /// State.
+    pub state: SlotState,
+    /// Bound session.
+    pub session_id: Option<SessionId>,
+    /// Tasks served.
+    pub tasks_served: u64,
+    /// Dedicated slot.
+    pub dedicated: bool,
+}
+
+/// Outcome of selecting a slot for a fresh session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pick {
+    /// Chosen slot (already marked busy).
+    pub slot_id: SlotId,
+    /// Session that must be evicted first.
+    pub evict: Option<SessionId>,
+    /// Slot must be reset before use.
+    pub needs_reset: bool,
+}
+
+/// Warm pool state.
+#[derive(Debug, Default)]
+pub struct WarmPoolManager {
+    slots: BTreeMap<SlotId, SlotRecord>,
+}
+
+impl WarmPoolManager {
+    /// Empty pool.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert a slot.
+    pub fn insert(&mut self, slot: SlotRecord) {
+        self.slots.insert(slot.id.clone(), slot);
+    }
+
+    /// Remove a slot.
+    pub fn remove(&mut self, id: &SlotId) -> Option<SlotRecord> {
+        self.slots.remove(id)
+    }
+
+    /// Borrow a slot.
+    pub fn get(&self, id: &SlotId) -> Option<&SlotRecord> {
+        self.slots.get(id)
+    }
+
+    /// Mutably borrow a slot.
+    pub fn get_mut(&mut self, id: &SlotId) -> Option<&mut SlotRecord> {
+        self.slots.get_mut(id)
+    }
+
+    /// All slot ids.
+    pub fn ids(&self) -> Vec<SlotId> {
+        self.slots.keys().cloned().collect()
+    }
+
+    /// Non-dedicated slots serving `harness`.
+    pub fn count_pooled(&self, harness: &HarnessKind) -> usize {
+        self.slots.values().filter(|s| !s.dedicated && &s.harness == harness).count()
+    }
+
+    /// Busy slots.
+    pub fn busy_count(&self) -> usize {
+        self.slots.values().filter(|s| s.state == SlotState::Busy).count()
+    }
+
+    /// Select an existing shared warm slot (`IsolationMode::SharedSandbox`)
+    /// matching `(harness, min_tier, tenant_id, workspace)` with room for
+    /// another concurrent isolated session, and atomically reserve `session_id`
+    /// inside `active_sessions`.
+    pub fn pick_for_shared(
+        &mut self,
+        harness: &HarnessKind,
+        min_tier: SandboxTier,
+        tenant_id: Option<&str>,
+        workspace: &WorkspaceKey,
+        max_sessions: usize,
+        session_id: &SessionId,
+    ) -> Option<SlotId> {
+        let cap = max_sessions.max(1);
+        let chosen = self
+            .slots
+            .values()
+            .filter(|s| {
+                s.shared
+                    && !s.dedicated
+                    && s.state != SlotState::Draining
+                    && &s.harness == harness
+                    && s.tier >= min_tier
+                    && s.tenant_id.as_deref() == tenant_id
+                    && &s.workspace == workspace
+                    && s.active_sessions.len() < cap
+            })
+            .min_by_key(|s| (s.active_sessions.len(), s.tasks_served))
+            .map(|s| s.id.clone())?;
+        if let Some(slot) = self.slots.get_mut(&chosen) {
+            slot.active_sessions.insert(session_id.clone());
+        }
+        Some(chosen)
+    }
+
+    /// Select (and mark busy) the best idle pooled slot for a fresh session.
+    ///
+    /// Order: clean idle slots (KV-prefix affinity, then least-loaded), then
+    /// the least-recently-used idle slot whose session gets evicted.
+    pub fn pick_for_fresh(
+        &mut self,
+        harness: &HarnessKind,
+        min_tier: SandboxTier,
+        workspace: &WorkspaceKey,
+        prompt: &str,
+        kv: &KvPrefixRouter,
+    ) -> Option<Pick> {
+        let eligible = |s: &&SlotRecord| {
+            !s.dedicated
+                && !s.shared
+                && s.state == SlotState::Idle
+                && &s.harness == harness
+                && s.tier >= min_tier
+                && &s.workspace == workspace
+        };
+        let clean: Vec<String> =
+            self.slots.values().filter(eligible).filter(|s| s.session.is_none()).map(|s| s.id.to_string()).collect();
+        let chosen = if clean.is_empty() {
+            self.slots.values().filter(eligible).min_by_key(|s| s.last_used_ms).map(|s| s.id.clone())
+        } else {
+            let affinity = kv.pick(prompt, &clean).cloned();
+            affinity.map(SlotId::new).or_else(|| {
+                self.slots
+                    .values()
+                    .filter(eligible)
+                    .filter(|s| s.session.is_none())
+                    .min_by_key(|s| s.tasks_served)
+                    .map(|s| s.id.clone())
+            })
+        }?;
+        let slot = self.slots.get_mut(&chosen)?;
+        slot.state = SlotState::Busy;
+        let evict = slot.session.take();
+        Some(Pick { slot_id: chosen, needs_reset: slot.dirty || evict.is_some(), evict })
+    }
+
+    /// Least-recently-used idle pooled slot for `harness` (eviction candidate).
+    pub fn lru_idle(&self, harness: &HarnessKind) -> Option<SlotId> {
+        self.slots
+            .values()
+            .filter(|s| !s.dedicated && !s.shared && s.state == SlotState::Idle && &s.harness == harness)
+            .min_by_key(|s| s.last_used_ms)
+            .map(|s| s.id.clone())
+    }
+
+    /// Snapshot for status APIs.
+    pub fn snapshot(&self) -> Vec<SlotSnapshot> {
+        self.slots
+            .values()
+            .map(|s| SlotSnapshot {
+                slot_id: s.id.clone(),
+                harness: s.harness.clone(),
+                tier: s.tier,
+                state: s.state,
+                session_id: s.session.clone(),
+                tasks_served: s.tasks_served,
+                dedicated: s.dedicated,
+            })
+            .collect()
+    }
+}

@@ -1,0 +1,35 @@
+[package]
+name = "agent-swarm-client"
+description = "SSRF-hardened Protobuf HTTP client for agent-swarmd."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+agent-swarm-core.workspace = true
+agent-swarm-proto.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+prost.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+agent-swarm-harnesses.workspace = true
+agent-swarm-orchestrator.workspace = true
+agent-swarm-sandbox.workspace = true
+agent-swarm-server = { path = "../agent-swarm-server" }
+axum.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
