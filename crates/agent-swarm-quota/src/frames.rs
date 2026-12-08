@@ -770,13 +770,8 @@ pub fn acp_frame_indicates_quota_exhausted(line: &str) -> bool {
         }
     }
 
-    if obj.get("quotaExceeded").and_then(Value::as_bool) == Some(true)
+    obj.get("quotaExceeded").and_then(Value::as_bool) == Some(true)
         || obj.get("quota_exhausted").and_then(Value::as_bool) == Some(true)
-    {
-        return true;
-    }
-
-    false
 }
 
 /// Normalized view of one provider quota window (e.g. 5-hour rolling or 7-day weekly).

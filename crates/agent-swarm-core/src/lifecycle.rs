@@ -315,10 +315,7 @@ fn looks_like_secret_line(line: &str) -> bool {
             return true;
         }
     }
-    if (lower.contains("api_key=") || lower.contains("password=") || lower.contains("bearer ")) && line.len() > 24 {
-        return true;
-    }
-    false
+    (lower.contains("api_key=") || lower.contains("password=") || lower.contains("bearer ")) && line.len() > 24
 }
 
 /// Extract deduplicated durable memory candidates from transcript lines while
