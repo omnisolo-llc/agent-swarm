@@ -68,3 +68,11 @@ Keep local `CARGO_TARGET_DIR` off tmpfs (`/tmp`, `/dev/shm`, `/run`), e.g.
 `CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agent-swarm/cargo-target"`,
 keep build jobs bounded, and keep all tests hermetic (no live network or real
 third-party binaries).
+
+## 5. General Engineering & Workflow Defaults
+
+- **VCS (`jj` first)**: Prefer colocated `jj --no-pager` over raw `git` (`jj git init` when `.jj/` is absent and safe); fall back to `git` only for harness worktrees, submodules, LFS, or Git hooks.
+- **PR-first & cleanup**: Before starting, remove clean, idle secondary workspaces/worktrees already merged into `main`. Isolate work in a dedicated workspace/branch off `origin/main`, open a PR, ensure all four CI gates in §4 pass before merging (`--squash --delete-branch`), then immediately fast-forward `main` and remove the merged workspace and branch.
+- **Deterministic-first**: Prefer deterministic compiled Rust over LLM calls; validate structured/numerical outputs deterministically.
+- **Zero mocks & mandatory regression tests**: Test real state, servers, and binaries without `Mock*`/`Fake*`/`Stub*` doubles or skipped tests. Every bug/behavioral fix MUST include real regression test(s) reproducing the failure before merge.
+- **Config, modularity & neutrality**: Centralize typed config and fail closed; keep new modules focused (`<= 800` LOC), maintain one canonical implementation, and prune dead duplicates. Avoid unrelated company/product mentions in code (public tool setup docs in `README.md`—e.g., installing skills into `agy`/`codex`—are fine), and use neutral Git authorship with zero AI/bot trailers.
