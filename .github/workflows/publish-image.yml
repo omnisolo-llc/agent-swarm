@@ -37,19 +37,34 @@ jobs:
           load: true
           push: false
           tags: local/agent-swarmd:ci
-          cache-from: type=gha,scope=agent-swarmd-runtime
-          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agent-swarmd-runtime' || '' }}
+          cache-from: |
+            type=gha,scope=agent-swarmd-amd64
+            type=gha,scope=agent-swarmd-multiarch
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agent-swarmd-amd64' || '' }}
 
       - name: Smoke-test hardened container under UID 1000 and UID 65534
         run: |
           set -euo pipefail
           CID_1000=""
           CID_65534=""
+          TMP_CFG_DIR="$(mktemp -d)"
           cleanup() {
+            local rc=$?
+            if [ "${rc}" -ne 0 ]; then
+              [ -n "${CID_1000}" ] && { echo "--- UID 1000 container logs ---"; docker logs "${CID_1000}" || true; }
+              [ -n "${CID_65534}" ] && { echo "--- UID 65534 container logs ---"; docker logs "${CID_65534}" || true; }
+            fi
             [ -n "${CID_1000}" ] && docker rm -f "${CID_1000}" >/dev/null 2>&1 || true
             [ -n "${CID_65534}" ] && docker rm -f "${CID_65534}" >/dev/null 2>&1 || true
+            rm -rf "${TMP_CFG_DIR}"
           }
           trap cleanup EXIT
+
+          chmod 0755 "${TMP_CFG_DIR}"
+          cp deploy/config.on-demand.json "${TMP_CFG_DIR}/config.on-demand.json"
+          chmod 0644 "${TMP_CFG_DIR}/config.on-demand.json"
+
+          TOKEN="ci-smoke-canary-token-0123456789"
 
           # 1. Verify UID 1000:1000 socketless hardened runtime (/var/tmp/agent-swarm)
           CID_1000="$(docker run -d \
@@ -60,7 +75,7 @@ jobs:
             --tmpfs /tmp:rw,nosuid,nodev,size=64m \
             --tmpfs /var/tmp/agent-swarm:rw,nosuid,nodev,size=128m,uid=1000,gid=1000,mode=0700 \
             -e AGENT_SWARM_BIND=0.0.0.0:7777 \
-            -e AGENT_SWARM_TOKEN=ci-smoke-canary-token-0123456789 \
+            -e AGENT_SWARM_TOKEN="${TOKEN}" \
             -e HOME=/var/tmp/agent-swarm \
             -e XDG_STATE_HOME=/var/tmp/agent-swarm/state \
             -p 127.0.0.1:17777:7777 \
@@ -76,8 +91,15 @@ jobs:
             sleep 0.5
           done
           curl -fsS http://127.0.0.1:17777/healthz | grep -q '"status":"ok"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:17777/metrics)" = "401"
+          curl -fsS -H "Authorization: Bearer ${TOKEN}" http://127.0.0.1:17777/metrics >/dev/null
+          TASK_RESP="$(curl -fsS -X POST 'http://127.0.0.1:17777/v1/tasks?wait=true' \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -H 'Content-Type: application/json' \
+            -d '{"harness":"custom:echo","prompt":"ci-smoke-1000","policy":{"mode":"fresh_session"}}')"
+          echo "${TASK_RESP}" | grep -q '"output":"echo: ci-smoke-1000"'
 
-          # 2. Verify UID 65534:65534 hardened runtime (/var/lib/agent-swarm)
+          # 2. Verify UID 65534:65534 hardened runtime with deploy/config.on-demand.json mounted :ro
           CID_65534="$(docker run -d \
             --read-only \
             --cap-drop ALL \
@@ -85,8 +107,11 @@ jobs:
             --user 65534:65534 \
             --tmpfs /tmp:rw,nosuid,nodev,size=64m \
             --tmpfs /var/lib/agent-swarm:rw,nosuid,nodev,size=128m,uid=65534,gid=65534 \
+            -v "${TMP_CFG_DIR}/config.on-demand.json:/etc/agent-swarm/config.json:ro" \
             -e AGENT_SWARM_BIND=0.0.0.0:7878 \
-            -e AGENT_SWARM_TOKEN=ci-smoke-canary-token-0123456789 \
+            -e AGENT_SWARM_TOKEN="${TOKEN}" \
+            -e AGENT_SWARM_CONFIG=/etc/agent-swarm/config.json \
+            -e DOCKER_HOST=http://docker-socket-proxy:2375 \
             -p 127.0.0.1:17878:7878 \
             local/agent-swarmd:ci \
             --allow-remote --token-env AGENT_SWARM_TOKEN --state-dir /var/lib/agent-swarm)"
@@ -100,14 +125,21 @@ jobs:
             sleep 0.5
           done
           curl -fsS http://127.0.0.1:17878/healthz | grep -q '"status":"ok"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:17878/v1/pool/status)" = "401"
+          curl -fsS -H "Authorization: Bearer ${TOKEN}" http://127.0.0.1:17878/v1/pool/status | grep -q '"live_sessions":0'
 
-          # 3. Verify auxiliary binaries & preload shim readability under UID 65534
+          # 3. Verify agent-swarm-guest health & real egress_guard.so LD_PRELOAD interception under UID 65534
           docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-            --user 65534:65534 --entrypoint /usr/local/bin/agent-swarm-guest \
-            local/agent-swarmd:ci --version
-          docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-            --user 65534:65534 --entrypoint /bin/sh \
-            local/agent-swarmd:ci -c 'test -r /opt/agent-swarm/egress_guard.so'
+            --user 65534:65534 --tmpfs /tmp:rw,nosuid,nodev,size=16m \
+            --entrypoint /bin/sh local/agent-swarmd:ci -c '
+              set -eu
+              /usr/local/bin/agent-swarm-guest --version
+              LD_PRELOAD=/opt/agent-swarm/egress_guard.so /usr/local/bin/agent-swarm-guest health
+              if LD_PRELOAD=/opt/agent-swarm/egress_guard.so SWARM_EGRESS_BLOCKED_DOMAINS=localhost getent ahosts localhost >/dev/null 2>&1; then
+                echo "ERROR: egress_guard.so failed to block configured domain" >&2
+                exit 1
+              fi
+            '
 
   publish:
     name: Build and Push Multi-Arch OCI Image
@@ -168,5 +200,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=agent-swarmd-runtime
-          cache-to: type=gha,mode=max,scope=agent-swarmd-runtime
+          cache-from: |
+            type=gha,scope=agent-swarmd-multiarch
+            type=gha,scope=agent-swarmd-amd64
+          cache-to: type=gha,mode=max,scope=agent-swarmd-multiarch

@@ -25,8 +25,9 @@ RUN apt-get update \
        $( [ "${TARGETARCH}" = "arm64" ] && [ "${BUILDARCH}" != "arm64" ] && echo "gcc-aarch64-linux-gnu libc6-dev-arm64-cross" || true ) \
        $( [ "${TARGETARCH}" = "amd64" ] && [ "${BUILDARCH}" != "amd64" ] && echo "gcc-x86-64-linux-gnu libc6-dev-amd64-cross" || true ) \
     && rm -rf /var/lib/apt/lists/* \
-    && if [ "${TARGETARCH}" = "arm64" ] && [ "${BUILDARCH}" != "arm64" ]; then rustup target add aarch64-unknown-linux-gnu; fi \
-    && if [ "${TARGETARCH}" = "amd64" ] && [ "${BUILDARCH}" != "amd64" ]; then rustup target add x86_64-unknown-linux-gnu; fi
+    && if [ "${TARGETARCH}" = "arm64" ] && [ "${BUILDARCH}" != "arm64" ]; then rustup target add aarch64-unknown-linux-gnu; \
+       elif [ "${TARGETARCH}" = "amd64" ] && [ "${BUILDARCH}" != "amd64" ]; then rustup target add x86_64-unknown-linux-gnu; \
+       elif [ "${TARGETARCH}" != "${BUILDARCH}" ]; then echo "Unsupported cross-compile: ${BUILDARCH} -> ${TARGETARCH}" >&2; exit 1; fi
 
 COPY Cargo.toml Cargo.lock LICENSE NOTICE README.md ./
 COPY proto ./proto
@@ -51,11 +52,14 @@ RUN --mount=type=cache,id=cargo-reg-agent-swarm-${TARGETARCH},target=/usr/local/
       cargo build --release --locked --target x86_64-unknown-linux-gnu \
         -p agent-swarm-server --bin agent-swarmd --bin agent-swarm-guest; \
       BIN_DIR="/build/target/x86_64-unknown-linux-gnu/release"; \
-    else \
+    elif [ "${TARGETARCH}" = "${BUILDARCH}" ]; then \
       TARGET_CC="gcc"; \
       cargo build --release --locked \
         -p agent-swarm-server --bin agent-swarmd --bin agent-swarm-guest; \
       BIN_DIR="/build/target/release"; \
+    else \
+      echo "Unsupported cross-compile: ${BUILDARCH} -> ${TARGETARCH}" >&2; \
+      exit 1; \
     fi; \
     make -C csrc/egress_guard clean; \
     make -C csrc/egress_guard CC="${TARGET_CC}"; \
@@ -91,6 +95,7 @@ COPY --from=builder /out/usr/share/doc/agent-swarm/NOTICE /usr/share/doc/agent-s
 
 ENV MALLOC_ARENA_MAX=2 \
     HOME=/tmp \
+    TMPDIR=/tmp \
     RUST_LOG=info
 
 EXPOSE 7878
