@@ -412,8 +412,12 @@ impl LiveSession for ClaudeSession {
     }
 
     async fn prompt(&mut self, text: &str) -> Result<TurnOutcome> {
-        let spec = self.spec()?;
         let cancel = self.cancel.clone();
+        if cancel.is_cancelled() {
+            self.cancel = CancellationToken::new();
+            return Err(SwarmError::Cancelled);
+        }
+        let spec = self.spec()?;
         let events = self.events.clone();
         let mut turn = ClaudeTurn::new(self.redactor.clone());
         let exit = run_jsonl_turn(

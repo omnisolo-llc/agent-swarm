@@ -119,14 +119,12 @@ impl ManagedChild {
                 }
             }));
         }
+        let managed = Self { child, pgid, guard: ZombieReaperGuard::new(pgid), stderr_tail, stderr_task };
         if let Some(payload) = stdin_env_payload {
             let _ = stdin.write_all(&payload).await;
             let _ = stdin.flush().await;
         }
-        Ok((
-            Self { child, pgid, guard: ZombieReaperGuard::new(pgid), stderr_tail, stderr_task },
-            ChildIo { stdin, stdout: BufReader::new(stdout) },
-        ))
+        Ok((managed, ChildIo { stdin, stdout: BufReader::new(stdout) }))
     }
 
     /// OS process id (also the process group id).
@@ -169,12 +167,25 @@ impl ManagedChild {
             signal_group(self.pgid, libc::SIGTERM);
             if self.wait_timeout(grace).await.is_none() {
                 signal_group(self.pgid, libc::SIGKILL);
+                let _ = self.child.start_kill();
                 let _ = self.wait_timeout(Duration::from_secs(5)).await;
             }
         }
         // Reap any stragglers left in the group (e.g. grandchildren).
         signal_group(self.pgid, libc::SIGKILL);
+        if self.child.id().is_some() {
+            let _ = self.child.start_kill();
+            let _ = self.wait_timeout(Duration::from_secs(1)).await;
+        }
         self.guard.disarm();
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
     }
 }
 

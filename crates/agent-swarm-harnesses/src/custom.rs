@@ -246,6 +246,10 @@ impl CustomSession {
     async fn line_turn(&mut self, text: &str, done_marker: &str) -> Result<TurnOutcome> {
         let timeout = Duration::from_millis(self.driver.cfg.turn_timeout_ms);
         let cancel = self.cancel.clone();
+        if cancel.is_cancelled() {
+            self.cancel = CancellationToken::new();
+            return Err(SwarmError::Cancelled);
+        }
         let events = self.events.clone();
         let redactor = self.redactor.clone();
         let (child, io) = self.process.as_mut().ok_or_else(|| SwarmError::Harness("session process is gone".into()))?;
@@ -257,12 +261,12 @@ impl CustomSession {
             ));
         }
         let escaped = text.replace('\\', "\\\\").replace('\n', "\\n");
-        io.stdin.write_all(escaped.as_bytes()).await?;
-        io.stdin.write_all(b"\n").await?;
-        io.stdin.flush().await?;
-
         let mut stream_redactor = StreamingLeakRedactor::from_redactor(redactor.clone());
-        let read = async {
+        let io_turn = async {
+            io.stdin.write_all(escaped.as_bytes()).await?;
+            io.stdin.write_all(b"\n").await?;
+            io.stdin.flush().await?;
+
             let mut emitted = String::new();
             let mut has_lines = false;
             let mut scratch = Vec::new();
@@ -296,7 +300,7 @@ impl CustomSession {
             }
         };
         let outcome = tokio::select! {
-            r = read => r,
+            r = io_turn => r,
             () = cancel.cancelled() => Err(SwarmError::Cancelled),
             () = tokio::time::sleep(timeout) => Err(SwarmError::Timeout(self.driver.cfg.turn_timeout_ms)),
         };
@@ -315,11 +319,15 @@ impl CustomSession {
     }
 
     async fn one_shot_turn(&mut self, text: &str) -> Result<TurnOutcome> {
+        let cancel = self.cancel.clone();
+        if cancel.is_cancelled() {
+            self.cancel = CancellationToken::new();
+            return Err(SwarmError::Cancelled);
+        }
         let args = self.driver.cfg.args.iter().map(|a| substitute(a, text, &self.ctx)).collect();
         let spec = self.driver.base_spec(&self.ctx, args)?;
         let (mut child, mut io) = ManagedChild::spawn(&spec).await.map_err(|e| scrub_error(&self.redactor, e))?;
         drop(io.stdin);
-        let cancel = self.cancel.clone();
         let events = self.events.clone();
         let redactor = self.redactor.clone();
         let mut stream_redactor = StreamingLeakRedactor::from_redactor(redactor.clone());

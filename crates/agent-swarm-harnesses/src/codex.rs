@@ -313,10 +313,16 @@ pub(crate) async fn run_jsonl_turn(
 ) -> Result<ProcessExit> {
     let (mut child, mut io) = ManagedChild::spawn(spec).await?;
     let mut stdin = io.stdin;
-    let writer = tokio::spawn(async move {
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let writer = AbortOnDrop(tokio::spawn(async move {
         let _ = stdin.write_all(stdin_payload.as_bytes()).await;
         let _ = stdin.flush().await;
-    });
+    }));
     let read = async {
         let mut scratch = Vec::new();
         loop {
@@ -350,7 +356,7 @@ pub(crate) async fn run_jsonl_turn(
         () = ctx.cancel.cancelled() => Err(SwarmError::Cancelled),
         () = tokio::time::sleep(Duration::from_millis(ctx.timeout_ms)) => Err(SwarmError::Timeout(ctx.timeout_ms)),
     };
-    writer.abort();
+    drop(writer);
     match result {
         Ok(()) => {
             let code = child.wait_timeout(Duration::from_secs(10)).await;
@@ -528,8 +534,12 @@ impl LiveSession for CodexSession {
     }
 
     async fn prompt(&mut self, text: &str) -> Result<TurnOutcome> {
-        let spec = self.spec()?;
         let cancel = self.cancel.clone();
+        if cancel.is_cancelled() {
+            self.cancel = CancellationToken::new();
+            return Err(SwarmError::Cancelled);
+        }
+        let spec = self.spec()?;
         let events = self.events.clone();
         let mut turn = CodexTurn::with_redactor(self.redactor.clone());
         let exit = run_jsonl_turn(
