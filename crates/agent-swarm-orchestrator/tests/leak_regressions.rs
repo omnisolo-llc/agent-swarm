@@ -58,8 +58,7 @@ async fn wait_pid_gone(pid: i32, timeout: Duration) -> bool {
 ///    task on `max_slots = 1` succeeds immediately.
 #[tokio::test]
 async fn run_turn_grace_kills_hung_child_ignoring_cancel_and_releases_slot() {
-    let dir =
-        tempfile::Builder::new().prefix("agent-swarm-hung-turn").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = tempfile::Builder::new().prefix("agent-swarm-hung-turn").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let pid_file = dir.path().join("hung_acp.pid");
 
     // Real ACP v1 script: handles initialize + session/new; if prompt contains "hang",
@@ -140,7 +139,10 @@ for raw in sys.stdin:
 
     if let Ok(raw) = std::fs::read_to_string(&pid_file) {
         if let Ok(hung_pid) = raw.trim().parse::<i32>() {
-            assert!(wait_pid_gone(hung_pid, Duration::from_secs(10)).await, "hung child pid {hung_pid} was not killed/reaped");
+            assert!(
+                wait_pid_gone(hung_pid, Duration::from_secs(10)).await,
+                "hung child pid {hung_pid} was not killed/reaped"
+            );
         }
     }
 
@@ -169,7 +171,10 @@ for raw in sys.stdin:
     let cerr = handle.wait().await.unwrap_err();
     assert_eq!(cerr.code, "CANCELLED");
     assert!(t1.elapsed() < Duration::from_secs(20), "cancel hung past cancel_grace_ms: {:?}", t1.elapsed());
-    assert!(wait_pid_gone(hung_pid2, Duration::from_secs(10)).await, "hung child pid {hung_pid2} was not killed/reaped");
+    assert!(
+        wait_pid_gone(hung_pid2, Duration::from_secs(10)).await,
+        "hung child pid {hung_pid2} was not killed/reaped"
+    );
 
     let ok2 = orch.run(TaskRequest::new(HarnessKind::AcpV1, "after-cancel")).await.unwrap();
     assert_eq!(ok2.output, "ok:after-cancel");
@@ -345,7 +350,10 @@ async fn mixed_shared_and_exclusive_slots_evict_idle_instead_of_no_capacity() {
     assert!(orch.close_session(&tc.session_id).await.unwrap());
 
     // (b) An exclusive FreshSession must evict an idle empty shared slot (NOT NO_CAPACITY!).
-    let ex1 = orch.run(TaskRequest::new(mock.clone(), "exclusive-1").with_policy(SessionPolicy::fresh_session())).await.unwrap();
+    let ex1 = orch
+        .run(TaskRequest::new(mock.clone(), "exclusive-1").with_policy(SessionPolicy::fresh_session()))
+        .await
+        .unwrap();
     assert_eq!(ex1.output, "echo: exclusive-1");
 
     // Fill BOTH slots with idle exclusive slots (reuse_warm = false forces a 2nd exclusive slot).
@@ -558,7 +566,12 @@ async fn cancelled_shared_slot_creation_releases_pending_counters() {
         default_task_timeout_ms: 60_000,
         ..OrchestratorConfig::default()
     };
-    let orch = SwarmOrchestrator::builder().registry(reg).provider(Arc::clone(&provider) as Arc<dyn SandboxProvider>).config(cfg).build().unwrap();
+    let orch = SwarmOrchestrator::builder()
+        .registry(reg)
+        .provider(Arc::clone(&provider) as Arc<dyn SandboxProvider>)
+        .config(cfg)
+        .build()
+        .unwrap();
 
     // (a) Cancel while blocked inside `obtain_shared_slot` -> `create_slot_inner`.
     let first = orch
@@ -573,7 +586,11 @@ async fn cancelled_shared_slot_creation_releases_pending_counters() {
     assert!(orch.cancel_task(&first.task_id));
     let err = first.wait().await.unwrap_err();
     assert_eq!(err.code, "CANCELLED");
-    assert_eq!(orch.pending_create_counts(), (0, 0), "both pending_creates and pending_shared_creates must return to 0");
+    assert_eq!(
+        orch.pending_create_counts(),
+        (0, 0),
+        "both pending_creates and pending_shared_creates must return to 0"
+    );
 
     // (b) Timeout while blocked inside `obtain_shared_slot` -> `create_slot_inner`.
     provider.block_next.store(true, Ordering::SeqCst);
@@ -608,8 +625,7 @@ async fn cancelled_shared_slot_creation_releases_pending_counters() {
 ///      and during `run_maintenance`.
 #[tokio::test]
 async fn dead_session_supervisor_cleans_up_slot_and_active_sessions() {
-    let dir =
-        tempfile::Builder::new().prefix("agent-swarm-dead-sup").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = tempfile::Builder::new().prefix("agent-swarm-dead-sup").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
 
     // (a) Line-delimited persistent agent that prints one answer + done marker and exits immediately.
     let self_exit_script = write_executable(
@@ -685,7 +701,10 @@ exit 0
         .unwrap();
     let pid: i32 = r1.output.split_whitespace().find_map(|p| p.strip_prefix("pid=")).unwrap().parse().unwrap();
     let home_r1 = orch
-        .run(TaskRequest::new(mock_kind.clone(), "printenv HOME").with_policy(SessionPolicy::reuse(r1.session_id.clone())))
+        .run(
+            TaskRequest::new(mock_kind.clone(), "printenv HOME")
+                .with_policy(SessionPolicy::reuse(r1.session_id.clone())),
+        )
         .await
         .unwrap()
         .output
@@ -735,10 +754,8 @@ exit 0
 ///    `AcpV1Config::cancel_grace_ms` is huge (60s).
 #[tokio::test]
 async fn run_turn_flooding_child_cannot_starve_timeout_or_grace_kill() {
-    let dir = tempfile::Builder::new()
-        .prefix("agent-swarm-flood-turn")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .unwrap();
+    let dir =
+        tempfile::Builder::new().prefix("agent-swarm-flood-turn").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let pid_file = dir.path().join("flood_acp.pid");
 
     let acp_script = write_executable(
@@ -834,10 +851,8 @@ for raw in sys.stdin:
 ///    zero stuck busy slots, and zero `NO_CAPACITY` starvation afterward.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_shared_eviction_reuse_close_and_maintenance_stress() {
-    let dir = tempfile::Builder::new()
-        .prefix("agent-swarm-race-stress")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .unwrap();
+    let dir =
+        tempfile::Builder::new().prefix("agent-swarm-race-stress").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let script = CustomCliDriver::write_mock_script(dir.path()).unwrap();
     let mock = HarnessKind::Custom("mock".into());
     let mut reg = HarnessRegistry::new();
@@ -875,8 +890,7 @@ async fn concurrent_shared_eviction_reuse_close_and_maintenance_stress() {
     tokio::time::sleep(Duration::from_millis(240)).await;
     let reuse_handle = orch
         .submit(
-            TaskRequest::new(mock.clone(), "sleep 0.5")
-                .with_policy(SessionPolicy::reuse(seeded.session_id.clone())),
+            TaskRequest::new(mock.clone(), "sleep 0.5").with_policy(SessionPolicy::reuse(seeded.session_id.clone())),
         )
         .unwrap();
 
@@ -961,10 +975,8 @@ async fn budget_exceeded_before_reuse_turn_preserves_live_session_and_releases_s
     use agent_swarm_core::PayerMode;
     use agent_swarm_quota::{BudgetScope, UsageLedger};
 
-    let dir = tempfile::Builder::new()
-        .prefix("agent-swarm-reuse-budget")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .unwrap();
+    let dir =
+        tempfile::Builder::new().prefix("agent-swarm-reuse-budget").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let script = CustomCliDriver::write_mock_script(dir.path()).unwrap();
     let mock = HarnessKind::Custom("mock".into());
     let mut reg = HarnessRegistry::new();
@@ -994,10 +1006,7 @@ async fn budget_exceeded_before_reuse_turn_preserves_live_session_and_releases_s
         .unwrap();
 
     // First turn succeeds and stores process memory.
-    let first = orch
-        .run(TaskRequest::new(mock.clone(), "remember cobalt").with_tenant("t-budget"))
-        .await
-        .unwrap();
+    let first = orch.run(TaskRequest::new(mock.clone(), "remember cobalt").with_tenant("t-budget")).await.unwrap();
     assert_eq!(first.output, "stored");
 
     // Request a reuse turn whose reservation exceeds the remaining budget -> must fail BEFORE run_turn.

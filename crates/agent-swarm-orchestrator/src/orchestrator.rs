@@ -285,10 +285,7 @@ fn quota_frame(err: &SwarmError) -> Option<QuotaFrame> {
 }
 
 enum SlotPlan {
-    Picked {
-        pick: crate::warm_pool::Pick,
-        evicted_entry: Option<(SessionId, Box<SessionEntry>)>,
-    },
+    Picked { pick: crate::warm_pool::Pick, evicted_entry: Option<(SessionId, Box<SessionEntry>)> },
     Create,
     EvictThenCreate(Option<Box<SlotRecord>>, Vec<(SessionId, SessionEntry)>),
     Wait,
@@ -318,7 +315,10 @@ enum DiscardOutcome {
 /// Atomically remove a victim idle slot from the pool and extract any bound
 /// sessions from `st.sessions` so no concurrent task can claim them while the
 /// slot is being destroyed.
-fn extract_victim_slot(st: &mut State, victim_id: &SlotId) -> (Option<Box<SlotRecord>>, Vec<(SessionId, SessionEntry)>) {
+fn extract_victim_slot(
+    st: &mut State,
+    victim_id: &SlotId,
+) -> (Option<Box<SlotRecord>>, Vec<(SessionId, SessionEntry)>) {
     let Some(mut slot) = st.pool.remove(victim_id) else {
         return (None, Vec::new());
     };
@@ -482,12 +482,7 @@ impl<'a> EvictedSessionGuard<'a> {
     }
 
     fn exclusive(orch: &'a SwarmOrchestrator, evicted_sid: SessionId, evicted_entry: Box<SessionEntry>) -> Self {
-        Self {
-            orch,
-            evicted: Some((evicted_sid, evicted_entry)),
-            shared_cleanup: None,
-            release_exclusive_slot: None,
-        }
+        Self { orch, evicted: Some((evicted_sid, evicted_entry)), shared_cleanup: None, release_exclusive_slot: None }
     }
 
     /// Hand off releasing `slot_id` to the background cleanup task so the
@@ -745,9 +740,7 @@ impl<'a> SlotTurnGuard<'a> {
             let mut st = self.orch.state.lock();
             let entry = st.sessions.remove(&session_id);
             let cleanup = if shared {
-                st.pool
-                    .get(&slot_id)
-                    .map(|slot| Box::new((Arc::clone(&slot.provider), slot.handle.clone())))
+                st.pool.get(&slot_id).map(|slot| Box::new((Arc::clone(&slot.provider), slot.handle.clone())))
             } else {
                 if let Some(slot) = st.pool.get_mut(&slot_id) {
                     if slot.session.as_ref() == Some(&session_id) {
@@ -869,10 +862,8 @@ impl Drop for SlotTurnGuard<'_> {
                         let slot = st.pool.remove(&slot_id);
                         (entry, slot, None)
                     } else if shared {
-                        let cleanup = st
-                            .pool
-                            .get(&slot_id)
-                            .map(|slot| (Arc::clone(&slot.provider), slot.handle.clone()));
+                        let cleanup =
+                            st.pool.get(&slot_id).map(|slot| (Arc::clone(&slot.provider), slot.handle.clone()));
                         (entry, None, cleanup)
                     } else {
                         if let Some(slot) = st.pool.get_mut(&slot_id) {
@@ -1238,8 +1229,10 @@ impl SwarmOrchestrator {
                     // Bound credential slot entered cooldown since the previous
                     // turn: carry context into a fresh session on a healthy
                     // credential slot via a capsule.
-                    let capsule =
-                        tokio::time::timeout(self.close_budget(), sup.export_capsule(fence)).await.ok().and_then(Result::ok);
+                    let capsule = tokio::time::timeout(self.close_budget(), sup.export_capsule(fence))
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
                     slot_guard.discard_active().await;
                     let decision = match req.isolation_mode {
                         Some(IsolationMode::PerSessionMicroVm) => RouteDecision::Dedicated {
@@ -1325,8 +1318,10 @@ impl SwarmOrchestrator {
                     // Credential exhausted mid-session: carry context into a fresh
                     // session on the next credential slot via a capsule.
                     self.auth_pool.mark_exhausted(slot, &frame, now_ms());
-                    let capsule =
-                        tokio::time::timeout(self.close_budget(), sup.export_capsule(fence)).await.ok().and_then(Result::ok);
+                    let capsule = tokio::time::timeout(self.close_budget(), sup.export_capsule(fence))
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
                     slot_guard.discard_active().await;
                     let decision = match req.isolation_mode {
                         Some(IsolationMode::PerSessionMicroVm) => RouteDecision::Dedicated {
@@ -1612,7 +1607,8 @@ impl SwarmOrchestrator {
                     Ok(x) => x,
                     Err(e) => {
                         reservation.release_now();
-                        let quota_hit = auth_lease.as_ref().and_then(|l| quota_frame(&e).map(|f| (l.slot_id.clone(), f)));
+                        let quota_hit =
+                            auth_lease.as_ref().and_then(|l| quota_frame(&e).map(|f| (l.slot_id.clone(), f)));
                         auth_lease.release_now();
                         slot_guard.abort_pre_session().await;
                         if let Some((auth_slot_id, frame)) = quota_hit {
@@ -2076,12 +2072,8 @@ impl SwarmOrchestrator {
                     st.pool.pick_for_shared(harness, required, tenant.as_deref(), workspace, max_per_slot, session_id)
                 {
                     SharedSlotPlan::Picked(slot_id)
-                } else if let Some((slot_id, victim_sid)) = st.pool.pick_shared_for_session_eviction(
-                    harness,
-                    required,
-                    tenant.as_deref(),
-                    workspace,
-                    |sid| {
+                } else if let Some((slot_id, victim_sid)) =
+                    st.pool.pick_shared_for_session_eviction(harness, required, tenant.as_deref(), workspace, |sid| {
                         st.sessions.get(sid).and_then(|e| {
                             if e.busy {
                                 None
@@ -2091,8 +2083,8 @@ impl SwarmOrchestrator {
                                 Some(e.last_used_ms.max(1))
                             }
                         })
-                    },
-                ) {
+                    })
+                {
                     if let Some(evicted_entry) = st.sessions.remove(&victim_sid) {
                         if let Some(slot) = st.pool.get_mut(&slot_id) {
                             slot.active_sessions.remove(&victim_sid);
@@ -2278,10 +2270,8 @@ impl SwarmOrchestrator {
                     None
                 };
                 if let Some(pick) = picked {
-                    let evicted_entry = pick
-                        .evict
-                        .as_ref()
-                        .and_then(|old| st.sessions.remove(old).map(|e| (old.clone(), Box::new(e))));
+                    let evicted_entry =
+                        pick.evict.as_ref().and_then(|old| st.sessions.remove(old).map(|e| (old.clone(), Box::new(e))));
                     SlotPlan::Picked { pick, evicted_entry }
                 } else {
                     let pending = st.pending_creates.get(harness).copied().unwrap_or(0);
@@ -3122,7 +3112,8 @@ mod tests {
         for _ in 0..200 {
             let empty_shared = {
                 let st = orch.state.lock();
-                st.sessions.is_empty() && st.pool.ids().iter().all(|id| st.pool.get(id).is_none_or(|s| s.active_sessions.is_empty()))
+                st.sessions.is_empty()
+                    && st.pool.ids().iter().all(|id| st.pool.get(id).is_none_or(|s| s.active_sessions.is_empty()))
             };
             if empty_shared {
                 break;

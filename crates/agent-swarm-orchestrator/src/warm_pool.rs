@@ -290,11 +290,7 @@ impl WarmPoolManager {
                     }
             })
             .min_by_key(|s| {
-                let occupied = if s.shared {
-                    s.active_sessions.len()
-                } else {
-                    usize::from(s.session.is_some())
-                };
+                let occupied = if s.shared { s.active_sessions.len() } else { usize::from(s.session.is_some()) };
                 (u8::from(occupied > 0), occupied, s.last_used_ms)
             })
             .map(|s| s.id.clone())
