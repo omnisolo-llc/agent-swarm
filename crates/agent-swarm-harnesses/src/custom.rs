@@ -425,12 +425,18 @@ impl LiveSession for CustomSession {
 
     async fn close(mut self: Box<Self>) -> Result<()> {
         let grace = self.grace();
+        let cancelled = self.cancel.is_cancelled();
         if let Some((mut child, io)) = self.process.take() {
             drop(io.stdin); // EOF lets well-behaved agents exit on their own.
-            if child.wait_timeout(grace).await.is_none() {
-                child.terminate(grace).await;
+            if cancelled {
+                child.terminate(Duration::from_millis(100)).await;
             } else {
-                child.terminate(Duration::from_millis(10)).await;
+                let eof_wait = grace.min(Duration::from_millis(500));
+                if child.wait_timeout(eof_wait).await.is_none() {
+                    child.terminate(grace).await;
+                } else {
+                    child.terminate(Duration::from_millis(10)).await;
+                }
             }
         }
         Ok(())

@@ -727,3 +727,303 @@ exit 0
     orch.shutdown(Duration::from_secs(2)).await;
     assert_eq!(provider.live_count(), 0);
 }
+
+/// 7. Event-flooding hung ACP child ignoring `session/cancel` & `SIGTERM`:
+///    Proves `run_turn`'s `select!` priority prevents stdout/event floods from
+///    starving `deadline` / `grace_deadline`, and proves `AcpSession::shutdown`
+///    immediately kills & reaps on `cancel.is_cancelled()` even when
+///    `AcpV1Config::cancel_grace_ms` is huge (60s).
+#[tokio::test]
+async fn run_turn_flooding_child_cannot_starve_timeout_or_grace_kill() {
+    let dir = tempfile::Builder::new()
+        .prefix("agent-swarm-flood-turn")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let pid_file = dir.path().join("flood_acp.pid");
+
+    let acp_script = write_executable(
+        dir.path(),
+        "flood-acp.py",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, signal, sys, time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+PID_FILE = {pid_file:?}
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": False}}}}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "acp-flood-1"}}}}), flush=True)
+    elif method == "session/prompt":
+        prompt_text = msg.get("params", {{}}).get("prompt", [{{}}])[0].get("text", "")
+        if "flood" in prompt_text:
+            tmp = PID_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+            os.replace(tmp, PID_FILE)
+            chunk = json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "acp-flood-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "spam "}}}}}}}})
+            while True:
+                print(chunk, flush=True)
+                time.sleep(0.002)
+        else:
+            print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "acp-flood-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": f"clean:{{prompt_text}}"}}}}}}}}), flush=True)
+            print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+"#,
+            pid_file = pid_file.to_string_lossy().into_owned()
+        ),
+    );
+
+    let mut acp_cfg = AcpV1Config::new(acp_script.to_string_lossy().into_owned(), Vec::<String>::new());
+    acp_cfg.cancel_grace_ms = 60_000;
+    let mut reg = HarnessRegistry::new();
+    reg.register(Arc::new(AcpV1Driver::new(acp_cfg)));
+
+    let provider = Arc::new(LocalProcessProvider::new(LocalProcessConfig::new(dir.path().join("sb"))).unwrap());
+    let cfg = OrchestratorConfig {
+        warm_pools: vec![WarmPoolSpec {
+            harness: HarnessKind::AcpV1,
+            tier: SandboxTier::LocalProcess,
+            min_warm: 1,
+            max_slots: 1,
+        }],
+        slot_wait_timeout_ms: 5_000,
+        default_task_timeout_ms: 60_000,
+        cancel_grace_ms: 250,
+        ..OrchestratorConfig::default()
+    };
+    let orch = SwarmOrchestrator::builder().registry(reg).provider(provider.clone()).config(cfg).build().unwrap();
+    orch.warm_up().await.unwrap();
+
+    let t0 = tokio::time::Instant::now();
+    let mut req = TaskRequest::new(HarnessKind::AcpV1, "flood-forever");
+    req.timeout_ms = Some(1_000);
+    let err = orch.run(req).await.unwrap_err();
+    assert_eq!(err.code, "TIMEOUT");
+    assert!(
+        t0.elapsed() < Duration::from_secs(20),
+        "event-flooding child starved timeout/grace-kill: {:?}",
+        t0.elapsed()
+    );
+    if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+        if let Ok(pid) = raw.trim().parse::<i32>() {
+            assert!(wait_pid_gone(pid, Duration::from_secs(10)).await, "flooding child pid {pid} leaked");
+        }
+    }
+    assert_eq!(orch.pool_status().slots[0].state, SlotState::Idle);
+    assert_eq!(orch.pool_status().live_sessions, 0);
+
+    let ok = orch.run(TaskRequest::new(HarnessKind::AcpV1, "after-burst")).await.unwrap();
+    assert_eq!(ok.output, "clean:after-burst");
+
+    orch.shutdown(Duration::from_secs(2)).await;
+    assert_eq!(provider.live_count(), 0);
+}
+
+/// 8. Concurrent race stress: shared-slot eviction, `ReuseSession`, `close_session`,
+///    random `cancel_task`, and concurrent `run_maintenance` sweeps with
+///    `max_slots = 1`, `max_sessions_per_shared_sandbox = 2`.
+///    Verifies zero TOCTOU kills of active reuse turns, zero leaked pending counters,
+///    zero stuck busy slots, and zero `NO_CAPACITY` starvation afterward.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_shared_eviction_reuse_close_and_maintenance_stress() {
+    let dir = tempfile::Builder::new()
+        .prefix("agent-swarm-race-stress")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let script = CustomCliDriver::write_mock_script(dir.path()).unwrap();
+    let mock = HarnessKind::Custom("mock".into());
+    let mut reg = HarnessRegistry::new();
+    reg.register(Arc::new(CustomCliDriver::mock_agent("mock", &script)));
+
+    let provider = Arc::new(LocalProcessProvider::new(LocalProcessConfig::new(dir.path().join("sb"))).unwrap());
+    let cfg = OrchestratorConfig {
+        warm_pools: vec![WarmPoolSpec {
+            harness: mock.clone(),
+            tier: SandboxTier::LocalProcess,
+            min_warm: 0,
+            max_slots: 1,
+        }],
+        max_sessions_per_shared_sandbox: 2,
+        session_idle_ttl_ms: 200,
+        slot_wait_timeout_ms: 20_000,
+        default_task_timeout_ms: 60_000,
+        cancel_grace_ms: 250,
+        ..OrchestratorConfig::default()
+    };
+    let orch = SwarmOrchestrator::builder().registry(reg).provider(provider.clone()).config(cfg).build().unwrap();
+
+    // Seed an active shared session that will be reused while maintenance + close_session race.
+    let seeded = orch
+        .run(
+            TaskRequest::new(mock.clone(), "remember race-seed")
+                .with_tenant("t-stress")
+                .with_isolation_mode(IsolationMode::SharedSandbox),
+        )
+        .await
+        .unwrap();
+
+    // Launch a slow ReuseSession turn alongside concurrent close_session + maintenance sweeps
+    // (after the 200ms idle TTL has elapsed so maintenance sees it as TTL-expired if idle).
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    let reuse_handle = orch
+        .submit(
+            TaskRequest::new(mock.clone(), "sleep 0.5")
+                .with_policy(SessionPolicy::reuse(seeded.session_id.clone())),
+        )
+        .unwrap();
+
+    // Wait briefly until the reuse turn is running, then hammer with close_session + run_maintenance.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (close_res, maint_res) = tokio::join!(orch.close_session(&seeded.session_id), orch.run_maintenance());
+    match close_res {
+        Err(SwarmError::SessionBusy(_)) | Ok(false) | Ok(true) => {}
+        Err(other) => panic!("unexpected close_session error during active reuse: {other}"),
+    }
+    let _ = maint_res.unwrap();
+    let reuse_out = reuse_handle.wait().await.unwrap();
+    assert_eq!(reuse_out.output, "slept");
+
+    // Concurrent storm: 4 shared tasks (2 cancelled + 2 normal) + concurrent maintenance.
+    let stop_maint = Arc::new(AtomicBool::new(false));
+    let orch_m = Arc::clone(&orch);
+    let stop_m = Arc::clone(&stop_maint);
+    let maint_task = tokio::spawn(async move {
+        while !stop_m.load(Ordering::Relaxed) {
+            let _ = orch_m.run_maintenance().await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    });
+
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let prompt = if i % 2 == 0 { "sleep 10".to_owned() } else { format!("storm-{i}") };
+        let h = orch
+            .submit(
+                TaskRequest::new(mock.clone(), prompt)
+                    .with_tenant("t-stress")
+                    .with_isolation_mode(IsolationMode::SharedSandbox),
+            )
+            .unwrap();
+        handles.push((i, h));
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    for (i, h) in &handles {
+        if i % 2 == 0 {
+            let _ = orch.cancel_task(&h.task_id);
+        }
+    }
+    for (i, h) in handles {
+        let res = h.wait().await;
+        if i % 2 != 0 {
+            let ok = res.expect("non-cancelled stress task must not hit NO_CAPACITY or leak");
+            assert_eq!(ok.output, format!("echo: storm-{i}"));
+        }
+    }
+    stop_maint.store(true, Ordering::Relaxed);
+    let _ = maint_task.await;
+
+    assert_eq!(orch.pending_create_counts(), (0, 0));
+    let status = orch.pool_status();
+    assert!(
+        status.slots.iter().all(|s| s.state == SlotState::Idle),
+        "no slot may remain Busy/Draining after stress storm: {:?}",
+        status.slots
+    );
+
+    // Final task on a DIFFERENT tenant proves zero starvation.
+    let final_ok = orch
+        .run(
+            TaskRequest::new(mock.clone(), "post-stress-ok")
+                .with_tenant("t-other")
+                .with_isolation_mode(IsolationMode::SharedSandbox),
+        )
+        .await
+        .unwrap();
+    assert_eq!(final_ok.output, "echo: post-stress-ok");
+
+    orch.shutdown(Duration::from_secs(2)).await;
+    assert_eq!(provider.live_count(), 0);
+}
+
+/// 9. Budget rejection before `run_turn` on `ReuseSession`:
+///    `SlotTurnGuard` must release the slot back to `Idle` WITHOUT killing or
+///    cancelling the live reusable session.
+#[tokio::test]
+async fn budget_exceeded_before_reuse_turn_preserves_live_session_and_releases_slot() {
+    use agent_swarm_core::PayerMode;
+    use agent_swarm_quota::{BudgetScope, UsageLedger};
+
+    let dir = tempfile::Builder::new()
+        .prefix("agent-swarm-reuse-budget")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let script = CustomCliDriver::write_mock_script(dir.path()).unwrap();
+    let mock = HarnessKind::Custom("mock".into());
+    let mut reg = HarnessRegistry::new();
+    reg.register(Arc::new(CustomCliDriver::mock_agent("mock", &script)));
+
+    let provider = Arc::new(LocalProcessProvider::new(LocalProcessConfig::new(dir.path().join("sb"))).unwrap());
+    let ledger = Arc::new(UsageLedger::new());
+    let scope = BudgetScope { tenant: "t-budget".into(), payer: PayerMode::ManagedApi };
+    ledger.set_budget(scope.clone(), 100);
+
+    let cfg = OrchestratorConfig {
+        warm_pools: vec![WarmPoolSpec {
+            harness: mock.clone(),
+            tier: SandboxTier::LocalProcess,
+            min_warm: 1,
+            max_slots: 1,
+        }],
+        default_reservation_micro_usd: 50,
+        ..OrchestratorConfig::default()
+    };
+    let orch = SwarmOrchestrator::builder()
+        .registry(reg)
+        .provider(provider.clone())
+        .ledger(Arc::clone(&ledger))
+        .config(cfg)
+        .build()
+        .unwrap();
+
+    // First turn succeeds and stores process memory.
+    let first = orch
+        .run(TaskRequest::new(mock.clone(), "remember cobalt").with_tenant("t-budget"))
+        .await
+        .unwrap();
+    assert_eq!(first.output, "stored");
+
+    // Request a reuse turn whose reservation exceeds the remaining budget -> must fail BEFORE run_turn.
+    let mut over = TaskRequest::new(mock.clone(), "recall")
+        .with_tenant("t-budget")
+        .with_policy(SessionPolicy::reuse(first.session_id.clone()));
+    over.budget_micro_usd = Some(500);
+    let err = orch.run(over).await.unwrap_err();
+    assert_eq!(err.code, "BUDGET_EXCEEDED");
+
+    // Slot must be back to Idle AND the live session must still be alive & intact!
+    let status = orch.pool_status();
+    assert_eq!(status.slots.len(), 1);
+    assert_eq!(status.slots[0].state, SlotState::Idle);
+    assert_eq!(status.live_sessions, 1);
+
+    let recall = orch
+        .run(
+            TaskRequest::new(mock.clone(), "recall")
+                .with_tenant("t-budget")
+                .with_policy(SessionPolicy::reuse(first.session_id.clone())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recall.output, "memory=cobalt");
+
+    orch.shutdown(Duration::from_secs(2)).await;
+    assert_eq!(provider.live_count(), 0);
+}

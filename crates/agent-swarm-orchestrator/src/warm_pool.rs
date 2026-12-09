@@ -269,10 +269,13 @@ impl WarmPoolManager {
     /// Considers both non-shared `Idle` slots (whose bound session, if any, is
     /// idle) and `shared` `Idle` slots whose `active_sessions` are all idle (or
     /// empty). Completely empty slots are evicted before occupied idle slots.
+    /// `session_is_idle(session_id, is_shared)` reports whether `session_id` is
+    /// safe to evict (for shared slots, reserved-but-unstarted sessions absent
+    /// from the session table must return `false`).
     pub fn lru_evictable_idle(
         &self,
         harness: &HarnessKind,
-        session_is_idle: impl Fn(&SessionId) -> bool,
+        session_is_idle: impl Fn(&SessionId, bool) -> bool,
     ) -> Option<SlotId> {
         self.slots
             .values()
@@ -281,9 +284,9 @@ impl WarmPoolManager {
                     && s.state == SlotState::Idle
                     && &s.harness == harness
                     && if s.shared {
-                        s.active_sessions.iter().all(&session_is_idle)
+                        s.active_sessions.iter().all(|sid| session_is_idle(sid, true))
                     } else {
-                        s.session.as_ref().is_none_or(&session_is_idle)
+                        s.session.as_ref().is_none_or(|sid| session_is_idle(sid, false))
                     }
             })
             .min_by_key(|s| {

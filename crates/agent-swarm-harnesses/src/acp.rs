@@ -777,11 +777,18 @@ impl AcpSession {
         // Bound stdin closure so a blocked writer (e.g. a full pipe to a hung child)
         // can never deadlock teardown before we terminate the process group.
         let _ = tokio::time::timeout(Duration::from_millis(200), self.rpc.close_stdin()).await;
-        let grace = self.grace();
-        if self.child.wait_timeout(grace).await.is_none() {
-            self.child.terminate(grace).await;
+        if self.cancel.is_cancelled() {
+            // Cooperative cancel was already requested and did not finish; escalate
+            // promptly so the process group is terminated and reaped within close budgets.
+            self.child.terminate(Duration::from_millis(100)).await;
         } else {
-            self.child.terminate(Duration::from_millis(10)).await;
+            let grace = self.grace();
+            let eof_wait = grace.min(Duration::from_millis(500));
+            if self.child.wait_timeout(eof_wait).await.is_none() {
+                self.child.terminate(grace).await;
+            } else {
+                self.child.terminate(Duration::from_millis(10)).await;
+            }
         }
         self.reader.abort();
         self.rpc.fail_all_pending();

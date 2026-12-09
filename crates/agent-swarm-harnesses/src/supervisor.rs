@@ -214,6 +214,7 @@ impl SessionSupervisor {
             loop {
                 tokio::select! {
                     biased;
+                    res = &mut fut => break res,
                     ev = rx.recv() => match ev {
                         Ok(kind) => { self.record(kind); }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -221,7 +222,6 @@ impl SessionSupervisor {
                         }
                         Err(broadcast::error::RecvError::Closed) => break fut.await,
                     },
-                    res = &mut fut => break res,
                 }
             }
         };

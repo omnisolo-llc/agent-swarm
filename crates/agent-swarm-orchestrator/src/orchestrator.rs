@@ -24,6 +24,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore, broadcast};
 use tokio::time::Instant;
@@ -217,9 +218,9 @@ impl SwarmOrchestratorBuilder {
             auth_pool,
             ledger: self.ledger.unwrap_or_else(|| Arc::new(UsageLedger::new())),
             metrics: Arc::new(MetricsRegistry::default()),
-            state: Mutex::new(State::default()),
+            state: Arc::new(Mutex::new(State::default())),
             tasks: Mutex::new(Tasks::default()),
-            slot_freed: Notify::new(),
+            slot_freed: Arc::new(Notify::new()),
             fences: FenceCounter::default(),
             sentinel: Mutex::new(sentinel_handle),
             surrogates,
@@ -227,6 +228,7 @@ impl SwarmOrchestratorBuilder {
             sentinel_secrets,
             base_redactor: Mutex::new((initial_secret_version, initial_redactor)),
             in_flight_cleanups: Mutex::new(Vec::new()),
+            in_flight_creates: AtomicUsize::new(0),
             cfg,
         });
         let dispatcher = Arc::clone(&orch);
@@ -244,11 +246,11 @@ pub struct SwarmOrchestrator {
     ledger: Arc<UsageLedger>,
     kv: KvPrefixRouter,
     metrics: Arc<MetricsRegistry>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     tasks: Mutex<Tasks>,
     queue: PriorityQueue<QueuedTask>,
     permits: Arc<Semaphore>,
-    slot_freed: Notify,
+    slot_freed: Arc<Notify>,
     fences: FenceCounter,
     sentinel: Mutex<Option<SentinelHandle>>,
     surrogates: HashMap<(String, String), String>,
@@ -256,6 +258,7 @@ pub struct SwarmOrchestrator {
     sentinel_secrets: Vec<String>,
     base_redactor: Mutex<(u64, LeakRedactor)>,
     in_flight_cleanups: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    in_flight_creates: AtomicUsize,
 }
 
 impl std::fmt::Debug for SwarmOrchestrator {
@@ -282,7 +285,10 @@ fn quota_frame(err: &SwarmError) -> Option<QuotaFrame> {
 }
 
 enum SlotPlan {
-    Picked(crate::warm_pool::Pick),
+    Picked {
+        pick: crate::warm_pool::Pick,
+        evicted_entry: Option<(SessionId, Box<SessionEntry>)>,
+    },
     Create,
     EvictThenCreate(Option<Box<SlotRecord>>, Vec<(SessionId, SessionEntry)>),
     Wait,
@@ -300,6 +306,13 @@ enum SharedSlotPlan {
     Create,
     EvictThenCreate(Option<Box<SlotRecord>>, Vec<(SessionId, SessionEntry)>),
     Wait,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscardOutcome {
+    NotFound,
+    Busy,
+    Discarded,
 }
 
 /// Atomically remove a victim idle slot from the pool and extract any bound
@@ -367,36 +380,189 @@ impl Drop for PendingCreateGuard<'_> {
     }
 }
 
-/// RAII guard ensuring a removed victim sandbox is destroyed even if the
-/// evicting task is aborted or panics before `destroy()` finishes.
-struct VictimSlotGuard {
-    slot: Option<Box<SlotRecord>>,
+/// RAII guard tracking an in-flight `create_slot_inner` call (pooled or dedicated)
+/// so `shutdown()` waits for all cancelled creates to register cleanup handles.
+struct InFlightCreateGuard<'a>(&'a AtomicUsize);
+
+impl<'a> InFlightCreateGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
 }
 
-impl VictimSlotGuard {
-    fn new(slot: Option<Box<SlotRecord>>) -> Self {
-        Self { slot }
+impl Drop for InFlightCreateGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// RAII guard ensuring a removed victim sandbox and all its evicted sessions
+/// are closed and destroyed even if the evicting task is cancelled, aborted,
+/// or panics before teardown completes.
+struct VictimSlotGuard<'a> {
+    orch: &'a SwarmOrchestrator,
+    slot: Option<Box<SlotRecord>>,
+    entries: Vec<(SessionId, SessionEntry)>,
+}
+
+impl<'a> VictimSlotGuard<'a> {
+    fn new(
+        orch: &'a SwarmOrchestrator,
+        slot: Option<Box<SlotRecord>>,
+        entries: Vec<(SessionId, SessionEntry)>,
+    ) -> Self {
+        Self { orch, slot, entries }
     }
 
-    async fn destroy(mut self) {
-        if let Some(slot) = self.slot.take() {
+    async fn finish(&mut self) {
+        while let Some((sid, entry)) = self.entries.last() {
+            self.orch.close_session_entry(sid, entry).await;
+            self.entries.pop();
+        }
+        if let Some(slot) = self.slot.as_ref() {
             if let Err(e) = slot.provider.destroy(&slot.handle).await {
                 tracing::warn!(slot = %slot.id, error = %e, "failed to destroy evicted sandbox");
             }
+            self.slot = None;
         }
     }
 }
 
-impl Drop for VictimSlotGuard {
+impl Drop for VictimSlotGuard<'_> {
     fn drop(&mut self) {
-        if let Some(slot) = self.slot.take() {
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn(async move {
+        let slot = self.slot.take();
+        let entries = std::mem::take(&mut self.entries);
+        if slot.is_none() && entries.is_empty() {
+            return;
+        }
+        let budget = self.orch.close_budget();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let handle = rt.spawn(async move {
+                for (sid, entry) in entries {
+                    if tokio::time::timeout(budget, entry.supervisor.close()).await.is_err() {
+                        tracing::warn!(session = %sid, "closing evicted session on drop exceeded budget");
+                    }
+                }
+                if let Some(slot) = slot {
                     if let Err(e) = slot.provider.destroy(&slot.handle).await {
                         tracing::warn!(slot = %slot.id, error = %e, "failed to destroy evicted sandbox on drop");
                     }
-                });
+                }
+            });
+            self.orch.track_cleanup(handle);
+        }
+    }
+}
+
+/// RAII guard ensuring an evicted session (and optional shared-sandbox session
+/// directory cleanup / exclusive-slot release) always finishes even if the
+/// evicting caller is cancelled or aborted mid-close.
+struct EvictedSessionGuard<'a> {
+    orch: &'a SwarmOrchestrator,
+    evicted: Option<(SessionId, Box<SessionEntry>)>,
+    shared_cleanup: Option<(Arc<dyn SandboxProvider>, Box<SandboxHandle>)>,
+    release_exclusive_slot: Option<SlotId>,
+}
+
+impl<'a> EvictedSessionGuard<'a> {
+    fn shared(
+        orch: &'a SwarmOrchestrator,
+        evicted_sid: SessionId,
+        evicted_entry: Box<SessionEntry>,
+        provider: Arc<dyn SandboxProvider>,
+        base_handle: Box<SandboxHandle>,
+    ) -> Self {
+        Self {
+            orch,
+            evicted: Some((evicted_sid, evicted_entry)),
+            shared_cleanup: Some((provider, base_handle)),
+            release_exclusive_slot: None,
+        }
+    }
+
+    fn exclusive(orch: &'a SwarmOrchestrator, evicted_sid: SessionId, evicted_entry: Box<SessionEntry>) -> Self {
+        Self {
+            orch,
+            evicted: Some((evicted_sid, evicted_entry)),
+            shared_cleanup: None,
+            release_exclusive_slot: None,
+        }
+    }
+
+    /// Hand off releasing `slot_id` to the background cleanup task so the
+    /// exclusive slot is not reset/reused until the evicted session finishes closing.
+    fn release_exclusive_on_drop(&mut self, slot_id: SlotId) {
+        self.release_exclusive_slot = Some(slot_id);
+    }
+
+    async fn finish(&mut self) {
+        if let Some((sid, entry)) = self.evicted.as_ref() {
+            self.orch.close_session_entry(sid, entry).await;
+        }
+        if let (Some((provider, base_handle)), Some((sid, _))) = (self.shared_cleanup.as_ref(), self.evicted.as_ref()) {
+            if let Err(e) = provider.cleanup_session(base_handle, sid.as_str()).await {
+                tracing::warn!(session = %sid, error = %e, "evicted shared session cleanup failed");
             }
+        }
+        self.evicted = None;
+        self.shared_cleanup = None;
+    }
+}
+
+impl Drop for EvictedSessionGuard<'_> {
+    fn drop(&mut self) {
+        let evicted = self.evicted.take();
+        let shared_cleanup = self.shared_cleanup.take();
+        let release_slot = self.release_exclusive_slot.take();
+        if evicted.is_none() && shared_cleanup.is_none() && release_slot.is_none() {
+            return;
+        }
+        let budget = self.orch.close_budget();
+        let state = Arc::clone(&self.orch.state);
+        let slot_freed = Arc::clone(&self.orch.slot_freed);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let handle = rt.spawn(async move {
+                let sid_for_cleanup = evicted.as_ref().map(|(sid, _)| sid.clone());
+                if let Some((sid, entry)) = evicted {
+                    if tokio::time::timeout(budget, entry.supervisor.close()).await.is_err() {
+                        tracing::warn!(session = %sid, "closing evicted session on drop exceeded budget");
+                    }
+                }
+                if let (Some((provider, base_handle)), Some(sid)) = (shared_cleanup, sid_for_cleanup) {
+                    if let Err(e) = provider.cleanup_session(&base_handle, sid.as_str()).await {
+                        tracing::warn!(session = %sid, error = %e, "evicted shared session cleanup on drop failed");
+                    }
+                }
+                if let Some(slot_id) = release_slot {
+                    {
+                        let mut st = state.lock();
+                        if let Some(slot) = st.pool.get_mut(&slot_id) {
+                            if slot.state == SlotState::Busy {
+                                slot.state = SlotState::Idle;
+                            }
+                            slot.session = None;
+                            slot.dirty = true;
+                            slot.last_used_ms = now_ms();
+                        }
+                    }
+                    slot_freed.notify_waiters();
+                }
+            });
+            self.orch.track_cleanup(handle);
+        } else if let Some(slot_id) = release_slot {
+            {
+                let mut st = state.lock();
+                if let Some(slot) = st.pool.get_mut(&slot_id) {
+                    if slot.state == SlotState::Busy {
+                        slot.state = SlotState::Idle;
+                    }
+                    slot.session = None;
+                    slot.dirty = true;
+                    slot.last_used_ms = now_ms();
+                }
+            }
+            slot_freed.notify_waiters();
         }
     }
 }
@@ -482,6 +648,7 @@ enum SlotGuardKind {
         shared: bool,
         dedicated_teardown: bool,
         supervisor: Option<Arc<SessionSupervisor>>,
+        in_turn: bool,
     },
 }
 
@@ -511,7 +678,14 @@ impl<'a> SlotTurnGuard<'a> {
     ) -> Self {
         Self {
             orch,
-            kind: Some(SlotGuardKind::Active { slot_id, session_id, shared, dedicated_teardown, supervisor }),
+            kind: Some(SlotGuardKind::Active {
+                slot_id,
+                session_id,
+                shared,
+                dedicated_teardown,
+                supervisor,
+                in_turn: false,
+            }),
         }
     }
 
@@ -539,14 +713,62 @@ impl<'a> SlotTurnGuard<'a> {
                 shared,
                 dedicated_teardown,
                 supervisor: Some(supervisor),
+                in_turn: false,
             });
         }
+    }
+
+    fn mark_in_turn(&mut self) {
+        if let Some(SlotGuardKind::Active { in_turn, .. }) = self.kind.as_mut() {
+            *in_turn = true;
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.kind = None;
     }
 
     fn release_active(&mut self) {
         if let Some(SlotGuardKind::Active { slot_id, session_id, shared, .. }) = self.kind.take() {
             self.orch.finish_session_turn(&slot_id, &session_id, shared);
         }
+    }
+
+    /// Atomically remove and close an active session without exposing it as
+    /// `Idle` to concurrent tasks before teardown completes.
+    async fn discard_active(mut self) {
+        let Some(SlotGuardKind::Active { slot_id, session_id, shared, dedicated_teardown, .. }) = self.kind.take()
+        else {
+            return;
+        };
+        let (entry, shared_cleanup) = {
+            let mut st = self.orch.state.lock();
+            let entry = st.sessions.remove(&session_id);
+            let cleanup = if shared {
+                st.pool
+                    .get(&slot_id)
+                    .map(|slot| Box::new((Arc::clone(&slot.provider), slot.handle.clone())))
+            } else {
+                if let Some(slot) = st.pool.get_mut(&slot_id) {
+                    if slot.session.as_ref() == Some(&session_id) {
+                        slot.session = None;
+                    }
+                }
+                None
+            };
+            (entry, cleanup)
+        };
+        // Re-arm as pre-session reserved while closing `entry` so even an
+        // abrupt abort mid-close still frees/destroys the slot and cleans dirs.
+        self.kind = if shared {
+            Some(SlotGuardKind::SharedReserved { slot_id, session_id: session_id.clone(), cleanup: shared_cleanup })
+        } else {
+            Some(SlotGuardKind::ExclusiveReserved { slot_id, dedicated: dedicated_teardown })
+        };
+        if let Some(entry) = entry {
+            self.orch.close_session_entry(&session_id, &entry).await;
+        }
+        self.abort_pre_session().await;
     }
 
     async fn destroy_pre_session(mut self) {
@@ -613,57 +835,103 @@ impl Drop for SlotTurnGuard<'_> {
                 }
             }
             SlotGuardKind::SharedReserved { slot_id, session_id, cleanup } => {
-                self.orch.release_shared_reservation(&slot_id, &session_id);
                 if let Some(boxed) = cleanup {
-                    let (provider, base_handle) = *boxed;
                     if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        let (provider, base_handle) = *boxed;
+                        let state = Arc::clone(&self.orch.state);
+                        let slot_freed = Arc::clone(&self.orch.slot_freed);
                         let handle = rt.spawn(async move {
                             let _ = provider.cleanup_session(&base_handle, session_id.as_str()).await;
+                            if let Some(slot) = state.lock().pool.get_mut(&slot_id) {
+                                slot.active_sessions.remove(&session_id);
+                                slot.last_used_ms = now_ms();
+                            }
+                            slot_freed.notify_waiters();
                         });
                         self.orch.track_cleanup(handle);
+                        return;
                     }
                 }
+                self.orch.release_shared_reservation(&slot_id, &session_id);
             }
-            SlotGuardKind::Active { slot_id, session_id, shared, dedicated_teardown, supervisor } => {
+            SlotGuardKind::Active { slot_id, session_id, shared, dedicated_teardown, supervisor, in_turn } => {
+                if !in_turn && !dedicated_teardown {
+                    self.orch.finish_session_turn(&slot_id, &session_id, shared);
+                    return;
+                }
                 if let Some(ref sup) = supervisor {
                     sup.cancel();
                 }
-                let (removed_entry, removed_slot) = {
+                let (removed_entry, removed_slot, shared_cleanup) = {
                     let mut st = self.orch.state.lock();
-                    if let Some(entry) = st.sessions.get_mut(&session_id) {
-                        entry.busy = false;
-                    }
+                    let entry = st.sessions.remove(&session_id);
                     if dedicated_teardown {
-                        let entry = st.sessions.remove(&session_id);
                         let slot = st.pool.remove(&slot_id);
-                        (entry, slot)
+                        (entry, slot, None)
+                    } else if shared {
+                        let cleanup = st
+                            .pool
+                            .get(&slot_id)
+                            .map(|slot| (Arc::clone(&slot.provider), slot.handle.clone()));
+                        (entry, None, cleanup)
                     } else {
-                        if !shared {
-                            let alive = st.sessions.contains_key(&session_id);
-                            if let Some(slot) = st.pool.get_mut(&slot_id) {
+                        if let Some(slot) = st.pool.get_mut(&slot_id) {
+                            if slot.session.as_ref() == Some(&session_id) {
+                                slot.session = None;
+                            }
+                            slot.dirty = true;
+                        }
+                        (entry, None, None)
+                    }
+                };
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let budget = self.orch.close_budget();
+                    let state = Arc::clone(&self.orch.state);
+                    let slot_freed = Arc::clone(&self.orch.slot_freed);
+                    let handle = rt.spawn(async move {
+                        if let Some(entry) = removed_entry {
+                            let _ = tokio::time::timeout(budget, entry.supervisor.close()).await;
+                        } else if let Some(sup) = supervisor {
+                            let _ = tokio::time::timeout(budget, sup.close()).await;
+                        }
+                        if let Some(slot) = removed_slot {
+                            let _ = slot.provider.destroy(&slot.handle).await;
+                        } else if shared {
+                            if let Some((provider, base_handle)) = shared_cleanup {
+                                let _ = provider.cleanup_session(&base_handle, session_id.as_str()).await;
+                            }
+                            if let Some(slot) = state.lock().pool.get_mut(&slot_id) {
+                                slot.active_sessions.remove(&session_id);
+                                slot.last_used_ms = now_ms();
+                            }
+                        } else if let Some(slot) = state.lock().pool.get_mut(&slot_id) {
+                            if slot.state == SlotState::Busy {
+                                slot.state = SlotState::Idle;
+                            }
+                            slot.session = None;
+                            slot.dirty = true;
+                            slot.last_used_ms = now_ms();
+                        }
+                        slot_freed.notify_waiters();
+                    });
+                    self.orch.track_cleanup(handle);
+                } else {
+                    {
+                        let mut st = self.orch.state.lock();
+                        if let Some(slot) = st.pool.get_mut(&slot_id) {
+                            if shared {
+                                slot.active_sessions.remove(&session_id);
+                            } else {
                                 if slot.state == SlotState::Busy {
                                     slot.state = SlotState::Idle;
                                 }
-                                slot.session = if alive { Some(session_id.clone()) } else { None };
-                                slot.last_used_ms = now_ms();
+                                slot.session = None;
+                                slot.dirty = true;
                             }
+                            slot.last_used_ms = now_ms();
                         }
-                        (None, None)
                     }
-                };
-                self.orch.slot_freed.notify_waiters();
-                if removed_entry.is_some() || removed_slot.is_some() {
-                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                        let handle = rt.spawn(async move {
-                            if let Some(entry) = removed_entry {
-                                let _ = tokio::time::timeout(Duration::from_secs(5), entry.supervisor.close()).await;
-                            }
-                            if let Some(slot) = removed_slot {
-                                let _ = slot.provider.destroy(&slot.handle).await;
-                            }
-                        });
-                        self.orch.track_cleanup(handle);
-                    }
+                    self.orch.slot_freed.notify_waiters();
                 }
             }
         }
@@ -873,9 +1141,9 @@ impl SwarmOrchestrator {
         }
         // A reuse target whose agent died is discarded first (its capsule is kept).
         if let agent_swarm_core::SessionPolicy::ReuseSession { session_id, .. } = &req.policy {
-            let dead = self.state.lock().sessions.get(session_id).is_some_and(|e| !e.supervisor.is_alive());
+            let dead = self.state.lock().sessions.get(session_id).is_some_and(|e| !e.busy && !e.supervisor.is_alive());
             if dead {
-                self.discard_session(session_id).await;
+                let _ = self.discard_session_if_idle(session_id).await;
             }
         }
         let decision = {
@@ -944,7 +1212,7 @@ impl SwarmOrchestrator {
             }
         };
         let Some((sup, slot_id, harness, fence, auth_slot, payer, tier, shared_session)) = claim else {
-            self.discard_session(session_id).await;
+            let _ = self.discard_session_if_idle(session_id).await;
             return Err(SwarmError::SessionNotFound(session_id.clone()));
         };
         let mut slot_guard = SlotTurnGuard::active_session(
@@ -972,8 +1240,7 @@ impl SwarmOrchestrator {
                     // credential slot via a capsule.
                     let capsule =
                         tokio::time::timeout(self.close_budget(), sup.export_capsule(fence)).await.ok().and_then(Result::ok);
-                    slot_guard.release_active();
-                    self.discard_session(session_id).await;
+                    slot_guard.discard_active().await;
                     let decision = match req.isolation_mode {
                         Some(IsolationMode::PerSessionMicroVm) => RouteDecision::Dedicated {
                             session_id: session_id.clone(),
@@ -1019,7 +1286,15 @@ impl SwarmOrchestrator {
         } else {
             AuthLeaseGuard::new(&self.auth_pool, None)
         };
-        let mut reservation = BudgetReservationGuard::new(&self.ledger, self.reserve(req, payer)?);
+        let raw_reservation = match self.reserve(req, payer) {
+            Ok(res) => res,
+            Err(err) => {
+                slot_guard.release_active();
+                return Err(err);
+            }
+        };
+        let mut reservation = BudgetReservationGuard::new(&self.ledger, raw_reservation);
+        slot_guard.mark_in_turn();
         let outcome = self.run_turn(record, &sup, &req.prompt, deadline, timeout_ms).await;
         auth_lease.release_now();
         match outcome {
@@ -1036,9 +1311,10 @@ impl SwarmOrchestrator {
                         s.last_used_ms = now_ms();
                     }
                 }
-                slot_guard.release_active();
                 if !sup.is_alive() {
-                    self.discard_session(session_id).await;
+                    slot_guard.discard_active().await;
+                } else {
+                    slot_guard.release_active();
                 }
                 Ok(self.result(req, record, session_id, &slot_id, harness, tier, turn, fence, auth_slot, None))
             }
@@ -1051,8 +1327,7 @@ impl SwarmOrchestrator {
                     self.auth_pool.mark_exhausted(slot, &frame, now_ms());
                     let capsule =
                         tokio::time::timeout(self.close_budget(), sup.export_capsule(fence)).await.ok().and_then(Result::ok);
-                    slot_guard.release_active();
-                    self.discard_session(session_id).await;
+                    slot_guard.discard_active().await;
                     let decision = match req.isolation_mode {
                         Some(IsolationMode::PerSessionMicroVm) => RouteDecision::Dedicated {
                             session_id: session_id.clone(),
@@ -1090,9 +1365,10 @@ impl SwarmOrchestrator {
                         )
                         .await;
                 }
-                slot_guard.release_active();
                 if !sup.is_alive() {
-                    self.discard_session(session_id).await;
+                    slot_guard.discard_active().await;
+                } else {
+                    slot_guard.release_active();
                 }
                 Err(err)
             }
@@ -1379,6 +1655,7 @@ impl SwarmOrchestrator {
                     record.emit(SwarmEventKind::CapsuleImported { report: report.clone() });
                 }
 
+                slot_guard.mark_in_turn();
                 let outcome = self.run_turn(record, &sup, &req.prompt, deadline, timeout_ms).await;
                 match outcome {
                     Ok(turn) => {
@@ -1395,9 +1672,10 @@ impl SwarmOrchestrator {
                                 e.last_used_ms = now_ms();
                             }
                         }
-                        slot_guard.release_active();
                         if (dedicated && teardown) || !sup.is_alive() {
-                            self.discard_session(&session_id).await;
+                            slot_guard.discard_active().await;
+                        } else {
+                            slot_guard.release_active();
                         }
                         return Ok(self.result(
                             req,
@@ -1426,15 +1704,15 @@ impl SwarmOrchestrator {
                                     import = Some(capsule);
                                 }
                             }
-                            slot_guard.release_active();
-                            self.discard_session(&session_id).await;
+                            slot_guard.discard_active().await;
                             exhausted_from = Some((auth_slot_id, frame.reason));
                             last_err = Some(SwarmError::QuotaExhausted { retry_after_ms: Some(frame.retry_after_ms) });
                             continue;
                         }
-                        slot_guard.release_active();
                         if (dedicated && teardown) || !sup.is_alive() {
-                            self.discard_session(&session_id).await;
+                            slot_guard.discard_active().await;
+                        } else {
+                            slot_guard.release_active();
                         }
                         return Err(err);
                     }
@@ -1516,25 +1794,6 @@ impl SwarmOrchestrator {
             loop {
                 tokio::select! {
                     biased;
-                    ev = rx.recv() => {
-                        if let Ok(ev) = ev {
-                            record.emit(ev.kind);
-                        }
-                    }
-                    r = &mut fut => break r,
-                    () = record.cancel.cancelled(), if !cancel_sent => {
-                        cancel_sent = true;
-                        grace_deadline = Some(Instant::now() + grace);
-                        sup.cancel();
-                    }
-                    () = tokio::time::sleep_until(deadline), if !timed_out => {
-                        timed_out = true;
-                        if !cancel_sent {
-                            cancel_sent = true;
-                            grace_deadline = Some(Instant::now() + grace);
-                            sup.cancel();
-                        }
-                    }
                     () = async {
                         match grace_deadline {
                             Some(gd) => tokio::time::sleep_until(gd).await,
@@ -1547,6 +1806,23 @@ impl SwarmOrchestrator {
                         } else {
                             Err(SwarmError::Cancelled)
                         };
+                    }
+                    r = &mut fut => break r,
+                    () = record.cancel.cancelled(), if !cancel_sent => {
+                        cancel_sent = true;
+                        grace_deadline = Some(Instant::now() + grace);
+                        sup.cancel();
+                    }
+                    () = tokio::time::sleep_until(deadline), if !timed_out && !cancel_sent => {
+                        timed_out = true;
+                        cancel_sent = true;
+                        grace_deadline = Some(Instant::now() + grace);
+                        sup.cancel();
+                    }
+                    ev = rx.recv() => {
+                        if let Ok(ev) = ev {
+                            record.emit(ev.kind);
+                        }
                     }
                 }
             }
@@ -1597,6 +1873,7 @@ impl SwarmOrchestrator {
     fn release_shared_reservation(&self, slot_id: &SlotId, session_id: &SessionId) {
         if let Some(slot) = self.state.lock().pool.get_mut(slot_id) {
             slot.active_sessions.remove(session_id);
+            slot.last_used_ms = now_ms();
         }
         self.slot_freed.notify_waiters();
     }
@@ -1648,6 +1925,7 @@ impl SwarmOrchestrator {
                 return Err(SwarmError::Timeout(timeout_ms));
             }
         }
+        let _in_flight_create = InFlightCreateGuard::new(&self.in_flight_creates);
         let slot_id = SlotId::random();
         let mut labels = std::collections::BTreeMap::new();
         labels.insert("agent-swarm.slot".to_owned(), slot_id.to_string());
@@ -1736,7 +2014,7 @@ impl SwarmOrchestrator {
         Ok(slot_id)
     }
 
-    async fn close_session_entry(&self, session_id: &SessionId, entry: SessionEntry) {
+    async fn close_session_entry(&self, session_id: &SessionId, entry: &SessionEntry) {
         let budget = self.close_budget();
         let _ = tokio::time::timeout(budget, self.store_capsule(&entry.supervisor, entry.fence)).await;
         match tokio::time::timeout(budget, entry.supervisor.close()).await {
@@ -1746,16 +2024,21 @@ impl SwarmOrchestrator {
         }
     }
 
-    async fn evict_victim_slot(
+    async fn evict_victim_slot_cancellable(
         &self,
         victim_slot: Option<Box<SlotRecord>>,
         evicted_entries: Vec<(SessionId, SessionEntry)>,
-    ) {
-        let victim_guard = VictimSlotGuard::new(victim_slot);
-        for (sid, entry) in evicted_entries {
-            self.close_session_entry(&sid, entry).await;
+        cancel: &CancellationToken,
+        deadline: Instant,
+        timeout_ms: u64,
+    ) -> Result<()> {
+        let mut victim_guard = VictimSlotGuard::new(self, victim_slot, evicted_entries);
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(SwarmError::Cancelled),
+            () = tokio::time::sleep_until(deadline) => Err(SwarmError::Timeout(timeout_ms)),
+            () = victim_guard.finish() => Ok(()),
         }
-        victim_guard.destroy().await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1785,6 +2068,8 @@ impl SwarmOrchestrator {
                 return Err(SwarmError::Timeout(timeout_ms));
             }
             let notified = self.slot_freed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let plan = {
                 let mut st = self.state.lock();
                 if let Some(slot_id) =
@@ -1838,8 +2123,12 @@ impl SwarmOrchestrator {
                         *st.pending_creates.entry(harness.clone()).or_insert(0) += 1;
                         *st.pending_shared_creates.entry(key.clone()).or_insert(0) += 1;
                         SharedSlotPlan::Create
-                    } else if let Some(victim_id) = st.pool.lru_evictable_idle(harness, |sid| {
-                        st.sessions.get(sid).is_some_and(|e| !e.busy)
+                    } else if let Some(victim_id) = st.pool.lru_evictable_idle(harness, |sid, is_shared| {
+                        if is_shared {
+                            st.sessions.get(sid).is_some_and(|e| !e.busy)
+                        } else {
+                            st.sessions.get(sid).is_none_or(|e| !e.busy)
+                        }
                     }) {
                         let (victim_slot, evicted_entries) = extract_victim_slot(&mut st, &victim_id);
                         *st.pending_creates.entry(harness.clone()).or_insert(0) += 1;
@@ -1857,9 +2146,18 @@ impl SwarmOrchestrator {
                 }
                 SharedSlotPlan::EvictedSession { slot_id, evicted_sid, evicted_entry, provider, base_handle } => {
                     let guard = SlotTurnGuard::shared_pre_session(self, slot_id.clone(), session_id.clone());
-                    self.close_session_entry(&evicted_sid, *evicted_entry).await;
-                    if let Err(e) = provider.cleanup_session(&base_handle, evicted_sid.as_str()).await {
-                        tracing::warn!(session = %evicted_sid, error = %e, "evicted shared session cleanup failed");
+                    let mut evicted_guard =
+                        EvictedSessionGuard::shared(self, evicted_sid, evicted_entry, provider, base_handle);
+                    let evict_res = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => Err(SwarmError::Cancelled),
+                        () = tokio::time::sleep_until(deadline) => Err(SwarmError::Timeout(timeout_ms)),
+                        () = evicted_guard.finish() => Ok(()),
+                    };
+                    if let Err(err) = evict_res {
+                        drop(evicted_guard);
+                        guard.abort_pre_session().await;
+                        return Err(err);
                     }
                     if cancel.is_cancelled() {
                         guard.abort_pre_session().await;
@@ -1906,7 +2204,8 @@ impl SwarmOrchestrator {
                 SharedSlotPlan::EvictThenCreate(victim_slot, evicted_entries) => {
                     let _pending_guard =
                         PendingCreateGuard::new(&self.state, &self.slot_freed, harness.clone(), Some(key.clone()));
-                    self.evict_victim_slot(victim_slot, evicted_entries).await;
+                    self.evict_victim_slot_cancellable(victim_slot, evicted_entries, cancel, deadline, timeout_ms)
+                        .await?;
                     let slot_id = self
                         .create_slot_inner(
                             harness,
@@ -1969,6 +2268,8 @@ impl SwarmOrchestrator {
                 return Err(SwarmError::Timeout(timeout_ms));
             }
             let notified = self.slot_freed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let plan = {
                 let mut st = self.state.lock();
                 let picked = if reuse_warm {
@@ -1977,14 +2278,22 @@ impl SwarmOrchestrator {
                     None
                 };
                 if let Some(pick) = picked {
-                    SlotPlan::Picked(pick)
+                    let evicted_entry = pick
+                        .evict
+                        .as_ref()
+                        .and_then(|old| st.sessions.remove(old).map(|e| (old.clone(), Box::new(e))));
+                    SlotPlan::Picked { pick, evicted_entry }
                 } else {
                     let pending = st.pending_creates.get(harness).copied().unwrap_or(0);
                     if st.pool.count_pooled(harness) + pending < max_slots {
                         *st.pending_creates.entry(harness.clone()).or_insert(0) += 1;
                         SlotPlan::Create
-                    } else if let Some(victim_id) = st.pool.lru_evictable_idle(harness, |sid| {
-                        st.sessions.get(sid).is_some_and(|e| !e.busy)
+                    } else if let Some(victim_id) = st.pool.lru_evictable_idle(harness, |sid, is_shared| {
+                        if is_shared {
+                            st.sessions.get(sid).is_some_and(|e| !e.busy)
+                        } else {
+                            st.sessions.get(sid).is_none_or(|e| !e.busy)
+                        }
                     }) {
                         let (victim_slot, evicted_entries) = extract_victim_slot(&mut st, &victim_id);
                         *st.pending_creates.entry(harness.clone()).or_insert(0) += 1;
@@ -1995,10 +2304,23 @@ impl SwarmOrchestrator {
                 }
             };
             match plan {
-                SlotPlan::Picked(pick) => {
-                    let guard = SlotTurnGuard::exclusive_pre_session(self, pick.slot_id.clone(), false);
-                    if let Some(old) = &pick.evict {
-                        self.evict_session_keep_slot(old).await;
+                SlotPlan::Picked { pick, evicted_entry } => {
+                    let mut guard = SlotTurnGuard::exclusive_pre_session(self, pick.slot_id.clone(), false);
+                    if let Some((old_sid, old_entry)) = evicted_entry {
+                        let mut evicted_guard = EvictedSessionGuard::exclusive(self, old_sid, old_entry);
+                        let evict_res = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => Err(SwarmError::Cancelled),
+                            () = tokio::time::sleep_until(deadline) => Err(SwarmError::Timeout(timeout_ms)),
+                            () = evicted_guard.finish() => Ok(()),
+                        };
+                        if let Err(err) = evict_res {
+                            // Keep the exclusive slot busy until the evicted session finishes
+                            // closing in the background so no concurrent task resets its dirs.
+                            guard.disarm();
+                            evicted_guard.release_exclusive_on_drop(pick.slot_id);
+                            return Err(err);
+                        }
                     }
                     if pick.needs_reset {
                         let target = {
@@ -2053,7 +2375,8 @@ impl SwarmOrchestrator {
                 }
                 SlotPlan::EvictThenCreate(victim_slot, evicted_entries) => {
                     let _pending_guard = PendingCreateGuard::new(&self.state, &self.slot_freed, harness.clone(), None);
-                    self.evict_victim_slot(victim_slot, evicted_entries).await;
+                    self.evict_victim_slot_cancellable(victim_slot, evicted_entries, cancel, deadline, timeout_ms)
+                        .await?;
                     let slot_id = self
                         .create_slot_inner(
                             harness,
@@ -2089,14 +2412,20 @@ impl SwarmOrchestrator {
 
     /// Mark a turn finished on `session_id` and release the slot if non-shared.
     fn finish_session_turn(&self, slot_id: &SlotId, session_id: &SessionId, shared_session: bool) {
-        if let Some(entry) = self.state.lock().sessions.get_mut(session_id) {
-            entry.busy = false;
-        }
         if !shared_session {
             self.release_slot(slot_id, Some(session_id));
-        } else {
-            self.slot_freed.notify_waiters();
+            return;
         }
+        {
+            let mut st = self.state.lock();
+            if let Some(entry) = st.sessions.get_mut(session_id) {
+                entry.busy = false;
+            }
+            if let Some(slot) = st.pool.get_mut(slot_id) {
+                slot.last_used_ms = now_ms();
+            }
+        }
+        self.slot_freed.notify_waiters();
     }
 
     /// Mark a slot idle again (keeping `session` bound on non-shared slots) and wake waiters.
@@ -2216,14 +2545,64 @@ impl SwarmOrchestrator {
         }
     }
 
-    /// Remove a session: export its capsule, close the agent, clean up any
-    /// per-session shared-sandbox dirs, and free (pooled) or destroy (dedicated) its slot.
+    /// Atomically remove and close an idle session without TOCTOU races against
+    /// concurrent `run_reuse`, `obtain_slot`, or `run_maintenance`.
+    async fn discard_session_if_idle(&self, session_id: &SessionId) -> DiscardOutcome {
+        let extracted = {
+            let mut st = self.state.lock();
+            let Some(e) = st.sessions.get(session_id) else {
+                return DiscardOutcome::NotFound;
+            };
+            let busy =
+                e.busy || (!e.shared_session && st.pool.get(&e.slot_id).is_some_and(|s| s.state != SlotState::Idle));
+            if busy {
+                return DiscardOutcome::Busy;
+            }
+            let Some(entry) = st.sessions.remove(session_id) else {
+                return DiscardOutcome::NotFound;
+            };
+            let slot_id = entry.slot_id.clone();
+            let shared_session = entry.shared_session;
+            let (dedicated, shared_cleanup) = match st.pool.get_mut(&slot_id) {
+                Some(slot) => {
+                    if shared_session {
+                        (slot.dedicated, Some((Arc::clone(&slot.provider), slot.handle.clone())))
+                    } else {
+                        slot.state = SlotState::Busy;
+                        if slot.session.as_ref() == Some(session_id) {
+                            slot.session = None;
+                        }
+                        (slot.dedicated, None)
+                    }
+                }
+                None => (false, None),
+            };
+            (entry, slot_id, shared_session, dedicated, shared_cleanup)
+        };
+        let (entry, slot_id, shared_session, dedicated, shared_cleanup) = extracted;
+        let guard = if shared_session {
+            let mut g = SlotTurnGuard::shared_pre_session(self, slot_id, session_id.clone());
+            if let Some((provider, base_handle)) = shared_cleanup {
+                g.attach_shared_cleanup(provider, base_handle);
+            }
+            g
+        } else {
+            SlotTurnGuard::exclusive_pre_session(self, slot_id, dedicated)
+        };
+        self.close_session_entry(session_id, &entry).await;
+        guard.abort_pre_session().await;
+        DiscardOutcome::Discarded
+    }
+
+    /// Unconditionally remove a session (used by `shutdown()`): export its capsule,
+    /// close the agent, clean up any per-session shared-sandbox dirs, and free
+    /// (pooled) or destroy (dedicated) its slot.
     async fn discard_session(&self, session_id: &SessionId) {
         let entry = self.state.lock().sessions.remove(session_id);
         let Some(entry) = entry else { return };
         let slot_id = entry.slot_id.clone();
         let shared_session = entry.shared_session;
-        self.close_session_entry(session_id, entry).await;
+        self.close_session_entry(session_id, &entry).await;
         let (dedicated, shared_cleanup) = {
             let mut st = self.state.lock();
             match st.pool.get_mut(&slot_id) {
@@ -2258,14 +2637,6 @@ impl SwarmOrchestrator {
         }
     }
 
-    /// Evict a session from a pooled slot that has just been claimed for reuse.
-    async fn evict_session_keep_slot(&self, session_id: &SessionId) {
-        let entry = self.state.lock().sessions.remove(session_id);
-        if let Some(entry) = entry {
-            self.close_session_entry(session_id, entry).await;
-        }
-    }
-
     /// Export a portable capsule for a live or recently closed session.
     pub async fn export_capsule(&self, session_id: &SessionId) -> Result<SessionCapsule> {
         let redactor = self.redactor_for(None);
@@ -2287,20 +2658,11 @@ impl SwarmOrchestrator {
 
     /// Close a live session (its capsule stays available for import).
     pub async fn close_session(&self, session_id: &SessionId) -> Result<bool> {
-        let busy = {
-            let st = self.state.lock();
-            match st.sessions.get(session_id) {
-                None => return Ok(false),
-                Some(e) => {
-                    e.busy || (!e.shared_session && st.pool.get(&e.slot_id).is_some_and(|s| s.state == SlotState::Busy))
-                }
-            }
-        };
-        if busy {
-            return Err(SwarmError::SessionBusy(session_id.clone()));
+        match self.discard_session_if_idle(session_id).await {
+            DiscardOutcome::NotFound => Ok(false),
+            DiscardOutcome::Busy => Err(SwarmError::SessionBusy(session_id.clone())),
+            DiscardOutcome::Discarded => Ok(true),
         }
-        self.discard_session(session_id).await;
-        Ok(true)
     }
 
     /// Current fence of a live session.
@@ -2414,13 +2776,15 @@ impl SwarmOrchestrator {
             (dead, idle)
         };
         for sid in &dead {
-            self.discard_session(sid).await;
+            if self.discard_session_if_idle(sid).await == DiscardOutcome::Discarded {
+                report.dead_sessions += 1;
+            }
         }
         for sid in &idle {
-            self.discard_session(sid).await;
+            if self.discard_session_if_idle(sid).await == DiscardOutcome::Discarded {
+                report.idle_evicted += 1;
+            }
         }
-        report.dead_sessions = dead.len();
-        report.idle_evicted = idle.len();
 
         // Repair any orphaned Busy exclusive slots whose bound session is gone
         // or already marked non-busy, and evict idle empty shared slots past TTL.
@@ -2460,10 +2824,13 @@ impl SwarmOrchestrator {
             }
             stale_ids.into_iter().filter_map(|id| st.pool.remove(&id)).collect()
         };
+        let had_stale_shared = !stale_shared.is_empty();
         for slot in stale_shared {
-            if let Err(e) = slot.provider.destroy(&slot.handle).await {
-                tracing::warn!(slot = %slot.id, error = %e, "failed to destroy stale empty shared sandbox");
-            }
+            let mut guard = VictimSlotGuard::new(self, Some(Box::new(slot)), Vec::new());
+            guard.finish().await;
+        }
+        if had_stale_shared {
+            self.slot_freed.notify_waiters();
         }
 
         let probes: Vec<(SlotId, Arc<dyn SandboxProvider>, agent_swarm_core::SandboxHandle)> = {
@@ -2553,10 +2920,13 @@ impl SwarmOrchestrator {
         for r in records {
             r.cancel.cancel();
         }
-        // Wait briefly for any cancelled in-flight slot creations to unwind and
-        // register their background destroy handles before draining slots.
+        // Wait briefly for any cancelled in-flight slot creations (pooled or
+        // dedicated) to unwind and register their background destroy handles
+        // before draining slots.
         let unwind_deadline = Instant::now() + grace.max(Duration::from_secs(5));
-        while self.pending_create_counts().0 > 0 && Instant::now() < unwind_deadline {
+        while (self.pending_create_counts().0 > 0 || self.in_flight_creates.load(Ordering::SeqCst) > 0)
+            && Instant::now() < unwind_deadline
+        {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let sessions: Vec<SessionId> = self.state.lock().sessions.keys().cloned().collect();
@@ -2671,5 +3041,106 @@ mod tests {
         assert!(id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
         assert!(!id.starts_with('-') && !id.ends_with('-'));
         assert_eq!(dns_safe_sandbox_id(&SlotId::from("Slot_ABC_123")), "slot-abc-123");
+    }
+
+    #[tokio::test]
+    async fn aborting_execute_mid_turn_cleans_up_exclusive_and_shared_sessions() {
+        use crate::config::WarmPoolSpec;
+        use agent_swarm_harnesses::custom::CustomCliDriver;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = CustomCliDriver::write_mock_script(dir.path()).unwrap();
+        let mock = HarnessKind::Custom("mock".into());
+        let mut reg = HarnessRegistry::new();
+        reg.register(Arc::new(CustomCliDriver::mock_agent("mock", &script)));
+
+        let provider = Arc::new(LocalProcessProvider::new(LocalProcessConfig::new(dir.path().join("sb"))).unwrap());
+        let cfg = OrchestratorConfig {
+            warm_pools: vec![WarmPoolSpec {
+                harness: mock.clone(),
+                tier: SandboxTier::LocalProcess,
+                min_warm: 0,
+                max_slots: 1,
+            }],
+            max_sessions_per_shared_sandbox: 1,
+            slot_wait_timeout_ms: 5_000,
+            default_task_timeout_ms: 60_000,
+            cancel_grace_ms: 250,
+            ..OrchestratorConfig::default()
+        };
+        let orch = SwarmOrchestrator::builder().registry(reg).provider(provider.clone()).config(cfg).build().unwrap();
+
+        // (a) Abort an in-flight exclusive pooled turn via JoinHandle::abort().
+        let req_ex = TaskRequest::new(mock.clone(), "sleep 30");
+        let rec_ex = Arc::new(TaskRecord::new(req_ex.task_id.clone(), 64, LeakRedactor::default()));
+        let orch_ex = Arc::clone(&orch);
+        let jh_ex = tokio::spawn(async move {
+            orch_ex.execute_task(QueuedTask { req: req_ex, record: rec_ex }).await;
+        });
+        for _ in 0..200 {
+            if orch.pool_status().live_sessions == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(orch.pool_status().live_sessions, 1);
+        jh_ex.abort();
+        let _ = jh_ex.await;
+
+        // Wait for SlotTurnGuard::drop's tracked cleanup task to close the aborted session and free the slot.
+        for _ in 0..200 {
+            let st = orch.pool_status();
+            if st.live_sessions == 0 && st.slots.iter().all(|s| s.state == SlotState::Idle) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(orch.pool_status().live_sessions, 0, "aborted exclusive session must be removed");
+        assert_eq!(orch.pool_status().slots[0].state, SlotState::Idle);
+        let ok_ex = orch.run(TaskRequest::new(mock.clone(), "after-ex-abort")).await.unwrap();
+        assert_eq!(ok_ex.output, "echo: after-ex-abort");
+
+        // (b) Abort an in-flight SharedSandbox turn via JoinHandle::abort().
+        let req_sh = TaskRequest::new(mock.clone(), "sleep 30")
+            .with_tenant("t-abort")
+            .with_isolation_mode(IsolationMode::SharedSandbox);
+        let rec_sh = Arc::new(TaskRecord::new(req_sh.task_id.clone(), 64, LeakRedactor::default()));
+        let orch_sh = Arc::clone(&orch);
+        let jh_sh = tokio::spawn(async move {
+            orch_sh.execute_task(QueuedTask { req: req_sh, record: rec_sh }).await;
+        });
+        for _ in 0..200 {
+            if orch.state.lock().sessions.values().any(|e| e.shared_session && e.busy) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(orch.state.lock().sessions.values().any(|e| e.shared_session && e.busy));
+        jh_sh.abort();
+        let _ = jh_sh.await;
+
+        for _ in 0..200 {
+            let empty_shared = {
+                let st = orch.state.lock();
+                st.sessions.is_empty() && st.pool.ids().iter().all(|id| st.pool.get(id).is_none_or(|s| s.active_sessions.is_empty()))
+            };
+            if empty_shared {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(orch.pool_status().live_sessions, 0, "aborted shared session must be removed");
+        let ok_sh = orch
+            .run(
+                TaskRequest::new(mock.clone(), "after-sh-abort")
+                    .with_tenant("t-abort")
+                    .with_isolation_mode(IsolationMode::SharedSandbox),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_sh.output, "echo: after-sh-abort");
+
+        orch.shutdown(Duration::from_secs(2)).await;
+        assert_eq!(provider.live_count(), 0);
     }
 }
