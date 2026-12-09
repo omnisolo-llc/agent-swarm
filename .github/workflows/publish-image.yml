@@ -1,0 +1,206 @@
+name: Publish Container Image
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  verify-image:
+    name: Build and Smoke-Test Runtime Image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build linux/amd64 runtime image (no push)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: local/agent-swarmd:ci
+          cache-from: |
+            type=gha,scope=agent-swarmd-amd64
+            type=gha,scope=agent-swarmd-multiarch
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agent-swarmd-amd64' || '' }}
+
+      - name: Smoke-test hardened container under UID 1000 and UID 65534
+        run: |
+          set -euo pipefail
+          CID_1000=""
+          CID_65534=""
+          TMP_CFG_DIR="$(mktemp -d)"
+          cleanup() {
+            local rc=$?
+            if [ "${rc}" -ne 0 ]; then
+              [ -n "${CID_1000}" ] && { echo "--- UID 1000 container logs ---"; docker logs "${CID_1000}" || true; }
+              [ -n "${CID_65534}" ] && { echo "--- UID 65534 container logs ---"; docker logs "${CID_65534}" || true; }
+            fi
+            [ -n "${CID_1000}" ] && docker rm -f "${CID_1000}" >/dev/null 2>&1 || true
+            [ -n "${CID_65534}" ] && docker rm -f "${CID_65534}" >/dev/null 2>&1 || true
+            rm -rf "${TMP_CFG_DIR}"
+          }
+          trap cleanup EXIT
+
+          chmod 0755 "${TMP_CFG_DIR}"
+          cp deploy/config.on-demand.json "${TMP_CFG_DIR}/config.on-demand.json"
+          chmod 0644 "${TMP_CFG_DIR}/config.on-demand.json"
+
+          TOKEN="ci-smoke-canary-token-0123456789"
+
+          # 1. Verify UID 1000:1000 socketless hardened runtime (/var/tmp/agent-swarm)
+          CID_1000="$(docker run -d \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --user 1000:1000 \
+            --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+            --tmpfs /var/tmp/agent-swarm:rw,nosuid,nodev,size=128m,uid=1000,gid=1000,mode=0700 \
+            -e AGENT_SWARM_BIND=0.0.0.0:7777 \
+            -e AGENT_SWARM_TOKEN="${TOKEN}" \
+            -e HOME=/var/tmp/agent-swarm \
+            -e XDG_STATE_HOME=/var/tmp/agent-swarm/state \
+            -p 127.0.0.1:17777:7777 \
+            local/agent-swarmd:ci \
+            --allow-remote --token-env AGENT_SWARM_TOKEN --state-dir /var/tmp/agent-swarm/state)"
+
+          for _ in $(seq 1 30); do
+            if RESP="$(curl -fsS http://127.0.0.1:17777/healthz 2>/dev/null)"; then
+              echo "UID 1000 /healthz: ${RESP}"
+              echo "${RESP}" | grep -q '"status":"ok"'
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:17777/healthz | grep -q '"status":"ok"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:17777/metrics)" = "401"
+          curl -fsS -H "Authorization: Bearer ${TOKEN}" http://127.0.0.1:17777/metrics >/dev/null
+          TASK_RESP="$(curl -fsS -X POST 'http://127.0.0.1:17777/v1/tasks?wait=true' \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -H 'Content-Type: application/json' \
+            -d '{"harness":"custom:echo","prompt":"ci-smoke-1000","policy":{"mode":"fresh_session"}}')"
+          echo "${TASK_RESP}" | grep -q '"output":"echo: ci-smoke-1000"'
+
+          # 2. Verify UID 65534:65534 hardened runtime with deploy/config.on-demand.json mounted :ro
+          CID_65534="$(docker run -d \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --user 65534:65534 \
+            --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+            --tmpfs /var/lib/agent-swarm:rw,nosuid,nodev,size=128m,uid=65534,gid=65534 \
+            -v "${TMP_CFG_DIR}/config.on-demand.json:/etc/agent-swarm/config.json:ro" \
+            -e AGENT_SWARM_BIND=0.0.0.0:7878 \
+            -e AGENT_SWARM_TOKEN="${TOKEN}" \
+            -e AGENT_SWARM_CONFIG=/etc/agent-swarm/config.json \
+            -e DOCKER_HOST=http://docker-socket-proxy:2375 \
+            -p 127.0.0.1:17878:7878 \
+            local/agent-swarmd:ci \
+            --allow-remote --token-env AGENT_SWARM_TOKEN --state-dir /var/lib/agent-swarm)"
+
+          for _ in $(seq 1 30); do
+            if RESP="$(curl -fsS http://127.0.0.1:17878/healthz 2>/dev/null)"; then
+              echo "UID 65534 /healthz: ${RESP}"
+              echo "${RESP}" | grep -q '"status":"ok"'
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:17878/healthz | grep -q '"status":"ok"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:17878/v1/pool/status)" = "401"
+          curl -fsS -H "Authorization: Bearer ${TOKEN}" http://127.0.0.1:17878/v1/pool/status | grep -q '"live_sessions":0'
+
+          # 3. Verify agent-swarm-guest health & real egress_guard.so LD_PRELOAD interception under UID 65534
+          docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            --user 65534:65534 --tmpfs /tmp:rw,nosuid,nodev,size=16m \
+            --entrypoint /bin/sh local/agent-swarmd:ci -c '
+              set -eu
+              /usr/local/bin/agent-swarm-guest --version
+              LD_PRELOAD=/opt/agent-swarm/egress_guard.so /usr/local/bin/agent-swarm-guest health
+              if LD_PRELOAD=/opt/agent-swarm/egress_guard.so SWARM_EGRESS_BLOCKED_DOMAINS=localhost getent ahosts localhost >/dev/null 2>&1; then
+                echo "ERROR: egress_guard.so failed to block configured domain" >&2
+                exit 1
+              fi
+            '
+
+  publish:
+    name: Build and Push Multi-Arch OCI Image
+    needs: [verify-image]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub (optional)
+        if: vars.DOCKERHUB_IMAGE != ''
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PAT }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: |
+            ghcr.io/${{ github.repository_owner }}/agent-swarmd
+            ${{ vars.DOCKERHUB_IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+          labels: |
+            org.opencontainers.image.title=agent-swarmd
+            org.opencontainers.image.description=Sandboxed multi-agent orchestration control-plane daemon
+            org.opencontainers.image.vendor=OmniSolo LLC
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Build and push multi-arch runtime image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: |
+            type=gha,scope=agent-swarmd-multiarch
+            type=gha,scope=agent-swarmd-amd64
+          cache-to: type=gha,mode=max,scope=agent-swarmd-multiarch
