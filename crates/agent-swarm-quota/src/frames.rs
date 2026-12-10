@@ -26,21 +26,77 @@ const MAX_JSON_DEPTH: usize = 8;
 const EXHAUSTION_MARKERS: &[&str] = &[
     "resource_exhausted",
     "resource exhausted",
+    "resourceexhausted",
     "too many requests",
     "rate limit",
     "rate-limit",
     "rate_limit",
     "ratelimit",
     "rate limited",
+    "individual quota reached",
+    "quota reached",
     "quota exceeded",
     "exceeded your current quota",
     "exceeded quota",
     "quota exhausted",
+    "quota_exhausted",
+    "quota limit reached",
+    "quota limit exceeded",
     "out of quota",
     "insufficient_quota",
+    "credit balance is too low",
+    "session limit reached",
     "usage limit",
     "usage_limit",
+    "5-hour limit",
+    "5 hour limit",
+    "5h limit",
+    "five-hour limit",
+    "five hour limit",
+    "5-hour quota",
+    "5 hour quota",
+    "5h quota",
+    "five-hour quota",
+    "five hour quota",
 ];
+
+const TERMINAL_BANNER_PREFIXES: &[&str] = &[
+    "individual quota reached",
+    "quota reached",
+    "quota exceeded",
+    "quota exhausted",
+    "quota_exhausted",
+    "quota limit reached",
+    "quota limit exceeded",
+    "out of quota",
+    "insufficient_quota",
+    "credit balance is too low",
+    "session limit reached",
+    "usage limit reached",
+    "usage limit exceeded",
+    "rate limit reached",
+    "rate limit exceeded",
+    "rate-limit reached",
+    "rate-limit exceeded",
+    "you've hit your usage limit",
+    "you have hit your usage limit",
+    "you've reached your usage limit",
+    "you have reached your usage limit",
+    "you've reached your quota",
+    "you have reached your quota",
+    "you exceeded your current quota",
+    "too many requests",
+    "resource_exhausted",
+    "resourceexhausted",
+    "transport error:",
+    "transport error (",
+    "provider error:",
+    "api error:",
+    "upstream error:",
+    "error:",
+];
+
+const MAX_TERMINAL_BANNER_CHARS: usize = 500;
 
 const DELAY_PHRASES: &[&str] = &[
     "try again in",
@@ -672,6 +728,39 @@ pub fn reason_mentions_five_hour_limit(text: &str) -> bool {
     MARKERS.iter().any(|m| contains_ascii_ignore_case(bytes, m))
 }
 
+/// Detect a bare plain-text provider quota-exhaustion banner returned as an
+/// entire assistant turn when an ACP CLI maps upstream `HTTP 429` / exhaustion
+/// onto normal message text instead of a JSON-RPC `error`.
+///
+/// Prose-safe by construction: ignores empty text, outputs exceeding 500
+/// characters, JSON payloads (`{...}` / `[...]`), fenced code blocks, and
+/// conversational sentences that merely discuss rate limits or status 429.
+#[must_use]
+pub fn parse_terminal_quota_banner(text: &str, now_ms: u64) -> Option<QuotaFrame> {
+    let trimmed = text.trim().trim_start_matches(['⚠', '\u{fe0f}', '❌']).trim();
+    if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with("```") {
+        return None;
+    }
+    if trimmed.chars().count() > MAX_TERMINAL_BANNER_CHARS {
+        return None;
+    }
+    let normalized = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = normalized.to_ascii_lowercase();
+    let matched_prefix = TERMINAL_BANNER_PREFIXES.iter().any(|prefix| {
+        let Some(rest) = lower.strip_prefix(prefix) else {
+            return false;
+        };
+        prefix.ends_with([':', '('])
+            || rest.is_empty()
+            || rest.starts_with(['.', ':', ',', '!', ';', '(', ')', '-', '/'])
+            || (prefix.len() >= 18 && rest.starts_with(' '))
+    });
+    if !matched_prefix {
+        return None;
+    }
+    QuotaFrameParser::parse_text(&normalized, now_ms)
+}
+
 /// Return `true` when a single raw text line carries a quota-exhaustion marker.
 #[must_use]
 pub fn line_indicates_quota_exhausted(line: &str) -> bool {
@@ -1256,6 +1345,26 @@ mod tests {
         // Non-ASCII UTF-8 bytes around markers stay safe.
         assert!(line_indicates_quota_exhausted("éàü ReSoUrCe_ExHaUsTeD 中文"));
         assert!(!line_indicates_quota_exhausted("éàü normal status 中文"));
+    }
+
+    #[test]
+    fn terminal_quota_banner_extracts_reset_duration_without_matching_prose() {
+        let banner =
+            "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 65h27m58s.";
+        let frame = parse_terminal_quota_banner(banner, NOW).expect("must classify bare quota banner");
+        assert_eq!(frame.retry_after_ms, (65 * 3600 + 27 * 60 + 58) * 1_000);
+
+        let wrapped = "⚠️ Transport error (ResourceExhausted, HTTP 429): quota reached; resets in 2h 15m";
+        let frame2 = parse_terminal_quota_banner(wrapped, NOW).expect("must classify prefixed transport banner");
+        assert_eq!(frame2.retry_after_ms, (2 * 3600 + 15 * 60) * 1_000);
+
+        // Prose discussing 429 / JSON outputs / fenced blocks must not trigger false cooldowns.
+        assert!(parse_terminal_quota_banner("HTTP 429 RESOURCE_EXHAUSTED means rate limit exceeded", NOW).is_none());
+        assert!(
+            parse_terminal_quota_banner("The upstream API returned Individual quota reached yesterday.", NOW).is_none()
+        );
+        assert!(parse_terminal_quota_banner(r#"{"status":"Individual quota reached"}"#, NOW).is_none());
+        assert!(parse_terminal_quota_banner("```\nIndividual quota reached.\n```", NOW).is_none());
     }
 
     #[test]

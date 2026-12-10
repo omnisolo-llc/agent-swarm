@@ -253,6 +253,7 @@ fn slot(id: &str, provider: &str, key: &str) -> AuthSlot {
         account: id.into(),
         payer: PayerMode::NativeSubscription,
         env,
+        config_env: BTreeMap::new(),
         weight: 1,
     }
 }
@@ -670,5 +671,140 @@ async fn cancelled_slot_creation_releases_pending_capacity() {
     // If pending_creates leaked, this second task would time out waiting for capacity on max_slots = 1.
     let second = orch.run(task("after cancelled create", SessionPolicy::fresh_session())).await.unwrap();
     assert_eq!(second.output, "echo: after cancelled create");
+    orch.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn acp_v1_rotates_auth_slots_on_terminal_quota_banner_and_empty_stderr_and_preserves_reset_window() {
+    use agent_swarm_harnesses::{AcpV1Config, AcpV1Driver};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_a = dir.path().join("profiles/slot-a");
+    let dir_b = dir.path().join("profiles/slot-b");
+    let dir_c = dir.path().join("profiles/slot-c");
+    for d in [&dir_a, &dir_b, &dir_c] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let log_file = dir.path().join("calls.log");
+    let script = dir.path().join("acp_agent.py");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import json, os, sys
+profile = ""
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--profile-dir" and i + 1 < len(args):
+        profile = os.path.basename(args[i + 1])
+with open({log_path:?}, "a", encoding="utf-8") as fh:
+    fh.write(profile + "\n")
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": False}}}}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": f"sess-{{profile}}"}}}}), flush=True)
+    elif method == "session/prompt":
+        if profile == "slot-a":
+            for chunk in [
+                "Individual quota reached. Please upgrade your subscription ",
+                "to increase your limits. Resets in 65h27m58s.",
+            ]:
+                print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "sess-slot-a", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": chunk}}}}}}}}), flush=True)
+        elif profile == "slot-c":
+            sys.stderr.write("transport error (ResourceExhausted, HTTP 429): quota reached; resets in 3h\n")
+            sys.stderr.flush()
+        else:
+            out = json.dumps({{"decision": "hold", "slot": profile}})
+            print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": f"sess-{{profile}}", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": out}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+"#,
+            log_path = log_file.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut reg = HarnessRegistry::new();
+    reg.register(Arc::new(AcpV1Driver::new(AcpV1Config::new(
+        "/usr/bin/python3",
+        ["-u", script.to_str().unwrap(), "--profile-dir", "${AGENT_PROFILE_DIR}"],
+    ))));
+    let pool = Arc::new(AuthPool::new(
+        PoolStrategy::ExhaustFirst { switch_at_pct: 98.0 },
+        vec![
+            AuthSlot::new("slot-a", "acp_v1", "acct-a", PayerMode::NativeSubscription)
+                .with_config_env("AGENT_PROFILE_DIR", dir_a.to_string_lossy().into_owned()),
+            AuthSlot::new("slot-c", "acp_v1", "acct-c", PayerMode::NativeSubscription)
+                .with_config_env("AGENT_PROFILE_DIR", dir_c.to_string_lossy().into_owned()),
+            AuthSlot::new("slot-b", "acp_v1", "acct-b", PayerMode::NativeSubscription)
+                .with_config_env("AGENT_PROFILE_DIR", dir_b.to_string_lossy().into_owned()),
+        ],
+    ));
+    let provider = Arc::new(LocalProcessProvider::new(LocalProcessConfig::new(dir.path().join("sb"))).unwrap());
+    let cfg = OrchestratorConfig {
+        warm_pools: vec![WarmPoolSpec {
+            harness: HarnessKind::AcpV1,
+            tier: SandboxTier::LocalProcess,
+            min_warm: 0,
+            max_slots: 4,
+        }],
+        default_task_timeout_ms: 20_000,
+        ..OrchestratorConfig::default()
+    };
+    let orch = SwarmOrchestrator::builder()
+        .registry(reg)
+        .provider(provider)
+        .auth_pool(Arc::clone(&pool))
+        .config(cfg)
+        .build()
+        .unwrap();
+
+    let make_req = |prompt: &str| {
+        let mut r = TaskRequest::new(HarnessKind::AcpV1, prompt);
+        r.policy = SessionPolicy::fresh_session();
+        r
+    };
+
+    let handle = orch.submit(make_req("run cycle 1")).unwrap();
+    let (backlog, mut rx) = handle.subscribe(0);
+    let res1 = handle.wait().await.unwrap();
+    assert_eq!(res1.output, r#"{"decision": "hold", "slot": "slot-b"}"#);
+    assert_eq!(res1.auth_slot.as_deref(), Some("slot-b"));
+
+    let mut rotations = Vec::new();
+    for ev in backlog {
+        if let SwarmEventKind::QuotaRotated { from_slot, to_slot, .. } = ev.kind {
+            rotations.push((from_slot, to_slot));
+        }
+    }
+    while let Ok(ev) = rx.try_recv() {
+        if let SwarmEventKind::QuotaRotated { from_slot, to_slot, .. } = ev.kind {
+            rotations.push((from_slot, to_slot));
+        }
+    }
+    assert_eq!(rotations, vec![("slot-a".to_owned(), "slot-c".to_owned()), ("slot-c".to_owned(), "slot-b".to_owned())]);
+
+    let now_ms =
+        u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).unwrap();
+    let statuses = pool.status(now_ms);
+    let st_a = statuses.iter().find(|s| s.slot_id == "slot-a").unwrap();
+    let st_c = statuses.iter().find(|s| s.slot_id == "slot-c").unwrap();
+    let st_b = statuses.iter().find(|s| s.slot_id == "slot-b").unwrap();
+    assert!(!st_a.healthy && st_a.cooldown_until_ms.unwrap_or(0) >= now_ms + 65 * 3600 * 1_000);
+    assert!(!st_c.healthy && st_c.cooldown_until_ms.unwrap_or(0) >= now_ms + 170 * 60 * 1_000);
+    assert!(st_b.healthy);
+
+    // Second task goes straight to slot-b without touching cooling-down slots.
+    let res2 = orch.run(make_req("run cycle 2")).await.unwrap();
+    assert_eq!(res2.auth_slot.as_deref(), Some("slot-b"));
+    let calls: Vec<String> = std::fs::read_to_string(&log_file).unwrap().lines().map(str::to_owned).collect();
+    assert_eq!(calls, vec!["slot-a", "slot-c", "slot-b", "slot-b"]);
     orch.shutdown(Duration::from_secs(2)).await;
 }

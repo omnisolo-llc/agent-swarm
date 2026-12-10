@@ -71,6 +71,7 @@ pub struct ManagedChild {
     pgid: i32,
     guard: ZombieReaperGuard,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    stderr_seq: Arc<std::sync::atomic::AtomicU64>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -102,9 +103,11 @@ impl ManagedChild {
         let mut stdin = child.stdin.take().ok_or_else(|| SwarmError::Harness("missing stdin pipe".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| SwarmError::Harness("missing stdout pipe".into()))?;
         let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
+        let stderr_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut stderr_task = None;
         if let Some(stderr) = child.stderr.take() {
             let tail = Arc::clone(&stderr_tail);
+            let seq = Arc::clone(&stderr_seq);
             stderr_task = Some(tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr);
                 while let Ok(Some(line)) =
@@ -116,10 +119,11 @@ impl ManagedChild {
                         t.pop_front();
                     }
                     t.push_back(line);
+                    seq.fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
             }));
         }
-        let managed = Self { child, pgid, guard: ZombieReaperGuard::new(pgid), stderr_tail, stderr_task };
+        let managed = Self { child, pgid, guard: ZombieReaperGuard::new(pgid), stderr_tail, stderr_seq, stderr_task };
         if let Some(payload) = stdin_env_payload {
             let _ = stdin.write_all(&payload).await;
             let _ = stdin.flush().await;
@@ -140,6 +144,20 @@ impl ManagedChild {
     /// Last captured stderr lines.
     pub fn stderr_tail(&self) -> Vec<String> {
         self.stderr_tail.lock().iter().cloned().collect()
+    }
+
+    /// Monotonic count of stderr lines captured so far (pair with [`Self::stderr_since`]).
+    pub fn stderr_cursor(&self) -> u64 {
+        self.stderr_seq.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Stderr lines captured after `cursor` (bounded by the ring buffer length).
+    pub fn stderr_since(&self, cursor: u64) -> Vec<String> {
+        let t = self.stderr_tail.lock();
+        let total = self.stderr_seq.load(std::sync::atomic::Ordering::Acquire);
+        let added = usize::try_from(total.saturating_sub(cursor)).unwrap_or(t.len());
+        let take = added.min(t.len());
+        t.iter().skip(t.len() - take).cloned().collect()
     }
 
     /// Wait (up to `timeout`) for the stderr pipe to reach EOF, then return the tail.
