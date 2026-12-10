@@ -69,42 +69,90 @@ impl OAuthTokenMetadata {
     }
 }
 
-/// Inspect an OAuth JSON blob and return strictly non-secret [`OAuthTokenMetadata`].
-pub fn inspect_oauth_token_json(raw_json: &str) -> Result<OAuthTokenMetadata, serde_json::Error> {
-    let v: serde_json::Value = serde_json::from_str(raw_json)?;
-    let obj = v.as_object();
+/// Inspect a pre-parsed OAuth JSON [`serde_json::Value`] and return strictly
+/// non-secret [`OAuthTokenMetadata`].
+///
+/// Supports top-level fields as well as nested `"token"`, `"tokens"`, or
+/// `"claudeAiOauth"` credential containers, and normalizes `expiry`,
+/// `expires_at`, `expiry_date`, `expires_at_ms`, `expiresAtMs`, `expiresAt`,
+/// and `exp` across epoch s/ms/us/ns (numeric or string) and ISO-8601 UTC.
+#[must_use]
+pub fn inspect_oauth_token_value(value: &serde_json::Value) -> OAuthTokenMetadata {
+    let root = value.as_object();
+    let tok_obj = root
+        .and_then(|map| {
+            map.get("token")
+                .or_else(|| map.get("tokens"))
+                .or_else(|| map.get("claudeAiOauth"))
+                .and_then(serde_json::Value::as_object)
+        })
+        .or(root);
+
     let get_non_empty = |keys: &[&str]| -> Option<String> {
-        let map = obj?;
         for k in keys {
-            if let Some(s) = map.get(*k).and_then(|val| val.as_str()).map(str::trim) {
-                if !s.is_empty() {
-                    return Some(s.to_owned());
-                }
-            }
-        }
-        None
-    };
-    let has_access_token = get_non_empty(&["access_token", "accessToken", "token"]).is_some();
-    let has_refresh_token = get_non_empty(&["refresh_token", "refreshToken"]).is_some();
-    let account_hint = get_non_empty(&["email", "account", "user", "sub"]);
-    let scope = get_non_empty(&["scope"]);
-    let expires_at_ms = obj.and_then(|map| {
-        for k in ["expires_at_ms", "expiresAtMs", "expiry_date", "expires_at", "expiresAt", "exp"] {
-            if let Some(raw) = map.get(k) {
-                if let Some(n) = raw.as_u64() {
-                    return Some(crate::QuotaFrameParser::normalize_epoch_ms(n));
-                }
-                if let Some(s) = raw.as_str() {
-                    if let Some(secs) = crate::frames::parse_iso8601_utc_epoch_secs(s) {
-                        return Some(secs.saturating_mul(1_000));
+            for container in [tok_obj, root].into_iter().flatten() {
+                if let Some(s) = container.get(*k).and_then(|val| val.as_str()).map(str::trim) {
+                    if !s.is_empty() {
+                        return Some(s.to_owned());
                     }
                 }
             }
         }
         None
-    });
+    };
 
-    Ok(OAuthTokenMetadata { account_hint, expires_at_ms, has_access_token, has_refresh_token, scope })
+    let has_access_token = get_non_empty(&["access_token", "accessToken", "token"]).is_some();
+    let has_refresh_token = get_non_empty(&["refresh_token", "refreshToken"]).is_some();
+    let account_hint = get_non_empty(&["email", "account", "user", "sub"]);
+    let scope = get_non_empty(&["scope"]);
+
+    let expires_at_ms = ["expiry", "expires_at", "expiry_date", "expires_at_ms", "expiresAtMs", "expiresAt", "exp"]
+        .into_iter()
+        .find_map(|k| {
+            for container in [tok_obj, root].into_iter().flatten() {
+                if let Some(raw) = container.get(k) {
+                    if let Some(ms) = crate::acp_frames::parse_json_timestamp_epoch_ms(Some(raw)) {
+                        return Some(ms);
+                    }
+                }
+            }
+            None
+        });
+
+    OAuthTokenMetadata { account_hint, expires_at_ms, has_access_token, has_refresh_token, scope }
+}
+
+/// Inspect an OAuth JSON blob and return strictly non-secret [`OAuthTokenMetadata`].
+pub fn inspect_oauth_token_json(raw_json: &str) -> Result<OAuthTokenMetadata, serde_json::Error> {
+    let v: serde_json::Value = serde_json::from_str(raw_json)?;
+    Ok(inspect_oauth_token_value(&v))
+}
+
+/// Symlink-safe bounded inspection of an on-disk OAuth JSON credential file.
+///
+/// Refuses symlinks and non-regular files via [`token_file_fingerprint`], reads
+/// at most 1 MiB, and discards all raw token strings.
+pub fn inspect_oauth_token_file(path: &Path) -> io::Result<OAuthTokenMetadata> {
+    use std::io::Read;
+    const MAX_OAUTH_FILE_BYTES: u64 = 1024 * 1024;
+    let fp = token_file_fingerprint(path)?;
+    if fp.len > MAX_OAUTH_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("token file `{}` exceeds maximum bounded size", path.display()),
+        ));
+    }
+    let mut file = fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(fp.len).unwrap_or(0));
+    file.by_ref().take(MAX_OAUTH_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) > MAX_OAUTH_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("token file `{}` exceeds maximum bounded size", path.display()),
+        ));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    inspect_oauth_token_json(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Cached OAuth token-refresh failure entry.
@@ -250,8 +298,46 @@ mod tests {
         assert!(meta.has_access_token);
         assert!(meta.has_refresh_token);
         assert!(!format!("{meta:?}").contains("canary-secret"));
+        assert!(!serde_json::to_string(&meta).unwrap().contains("canary-secret"));
         assert!(meta.is_expired_at(1_764_000_050_000, 60_000));
         assert!(!meta.is_expired_at(1_764_000_000_000, 60_000));
+    }
+
+    #[test]
+    fn inspect_supports_all_expiry_keys_units_iso_and_nested_containers() {
+        let cases = [
+            (r#"{"token":{"access_token":"canary-a","expiry":1764000100}}"#, 1_764_000_100_000),
+            (r#"{"expires_at":"2025-11-24T16:01:40Z"}"#, 1_764_000_100_000),
+            (r#"{"expiry_date":1764000100000}"#, 1_764_000_100_000),
+            (r#"{"expires_at_ms":1764000100500}"#, 1_764_000_100_500),
+            (r#"{"expiresAtMs":"1764000100000"}"#, 1_764_000_100_000),
+            (r#"{"claudeAiOauth":{"accessToken":"canary-b","expiresAt":1764000100000000}}"#, 1_764_000_100_000),
+            (r#"{"tokens":{"access_token":"canary-c","exp":1764000100000000000}}"#, 1_764_000_100_000),
+        ];
+        for (raw, expected_ms) in cases {
+            let meta = inspect_oauth_token_json(raw).expect("valid oauth json");
+            assert_eq!(meta.expires_at_ms, Some(expected_ms), "payload: {raw}");
+            assert!(!format!("{meta:?}").contains("canary-"));
+            assert!(!serde_json::to_string(&meta).unwrap().contains("canary-"));
+        }
+    }
+
+    #[test]
+    fn inspect_oauth_token_file_rejects_symlinks_and_reads_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("oauth.json");
+        fs::write(&file, r#"{"access_token":"canary-file-tok","expiry":"2025-11-24T16:01:40Z"}"#).unwrap();
+        let meta = inspect_oauth_token_file(&file).unwrap();
+        assert!(meta.has_access_token);
+        assert_eq!(meta.expires_at_ms, Some(1_764_000_100_000));
+        assert!(!format!("{meta:?}").contains("canary-file-tok"));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(inspect_oauth_token_file(&link).is_err());
+        }
     }
 
     #[test]

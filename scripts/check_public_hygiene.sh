@@ -114,6 +114,8 @@ def walk_files(base: pathlib.Path):
     for dirpath, dirnames, filenames in os.walk(base):
         dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
         for fn in sorted(filenames):
+            if fn == ".git":
+                continue
             out.append(pathlib.Path(dirpath) / fn)
     return out
 

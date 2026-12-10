@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agent-swarm-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-swarm-core",
  "agent-swarm-harnesses",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "agent-swarm-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "agent-swarm-harnesses"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-swarm-core",
  "agent-swarm-quota",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "agent-swarm-orchestrator"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-swarm-core",
  "agent-swarm-harnesses",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "agent-swarm-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-swarm-core",
  "prost",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "agent-swarm-quota"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-swarm-core",
  "parking_lot",
@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "agent-swarm-sandbox"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-swarm-core",
  "async-trait",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "agent-swarm-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-swarm-core",
  "agent-swarm-harnesses",
