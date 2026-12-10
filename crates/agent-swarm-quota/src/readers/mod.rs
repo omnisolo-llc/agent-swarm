@@ -1,0 +1,289 @@
+//! Normalized local and upstream coding-agent quota readers.
+//!
+//! All readers in this module are synchronous, deterministic with respect to an
+//! explicit `now_epoch_secs` clock, symlink-safe (refusing symlinked config,
+//! credential, and transcript files), and secret-safe (never retaining or
+//! printing raw OAuth tokens).
+
+pub mod claude;
+pub mod codex;
+pub mod summary_models;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+pub use claude::{extract_claude_cached_quota, parse_claude_transcript_quota, read_claude_quota};
+pub use codex::{parse_codex_rate_limits_json, read_codex_quota};
+pub use summary_models::{
+    group_matches_model, normalize_quota_window_label, parse_summary_and_models_quota,
+    parse_summary_and_models_quota_for_agent,
+};
+
+pub(crate) const MAX_LOCAL_QUOTA_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_LOG_FILES_PER_AGENT: usize = 60;
+pub(crate) const MAX_DIR_DEPTH: usize = 10;
+
+/// Supported coding-agent harness families.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodingAgentKind {
+    /// Antigravity (`agy`) CLI / IDE agent.
+    Agy,
+    /// OpenAI Codex CLI.
+    Codex,
+    /// Anthropic Claude Code CLI.
+    Claude,
+    /// OpenCode CLI.
+    #[serde(rename = "opencode")]
+    OpenCode,
+    /// Caller-defined custom agent harness identifier.
+    Custom(String),
+}
+
+impl CodingAgentKind {
+    /// Stable lowercase identifier for this agent kind.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Agy => "agy",
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::OpenCode => "opencode",
+            Self::Custom(name) => name.as_str(),
+        }
+    }
+}
+
+/// High-level availability/authentication state of a coding-agent quota snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentQuotaDisposition {
+    /// Quota data is available and capacity remains.
+    Available,
+    /// Quota is present and exhausted (0% remaining or active rate-limit window).
+    Exhausted,
+    /// Local credential exists but is expired.
+    AuthExpired,
+    /// Credential refresh is pending or awaiting interactive completion.
+    AuthPending,
+    /// Credential refresh or upstream probe was explicitly rejected (e.g. HTTP 401 / invalid_grant).
+    AuthRejected,
+    /// Harness detected (or metered/BYOK) with no active quota window available.
+    Unavailable,
+}
+
+/// A single rate-limit or quota window (e.g. `5h`, `7d`, `24h`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentQuotaWindow {
+    /// Normalized window label (`"5h"`, `"7d"`, `"24h"`, `"20h"`, `"30d"`, etc.).
+    pub label: String,
+    /// Remaining capacity percentage in `0.0..=100.0`, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_pct: Option<f64>,
+    /// Used capacity percentage in `0.0..=100.0`, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_pct: Option<f64>,
+    /// ISO-8601 UTC timestamp when this window resets, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_iso: Option<String>,
+    /// Reset timestamp as Unix epoch seconds, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_epoch_secs: Option<u64>,
+    /// Window length in minutes, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_minutes: Option<u64>,
+}
+
+/// A model-pool or plan-level quota group containing one or more windows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentQuotaGroup {
+    /// Stable slug identifier for this quota group.
+    pub id: String,
+    /// Human-readable group or model label.
+    pub label: String,
+    /// Minimum remaining percentage across `windows`, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_pct: Option<f64>,
+    /// ISO-8601 UTC reset timestamp for the tightest window in this group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_iso: Option<String>,
+    /// Human-readable countdown (`"Refreshes in 2h 0m"`) for the tightest window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_in: Option<String>,
+    /// Model IDs covered by this group, when known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// Individual quota windows belonging to this group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<AgentQuotaWindow>,
+}
+
+/// Normalized quota snapshot for a coding agent or credential profile.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentQuotaSnapshot {
+    /// Agent family this snapshot belongs to.
+    pub agent: CodingAgentKind,
+    /// Plan or subscription label (e.g. `"Pro · gpt-5.4"`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_name: Option<String>,
+    /// Availability / authentication disposition.
+    pub disposition: AgentQuotaDisposition,
+    /// Headline remaining quota percentage in `0.0..=100.0`, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_quota_pct: Option<f64>,
+    /// Primary ISO-8601 UTC reset timestamp, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_reset_at_iso: Option<String>,
+    /// Primary human-readable reset countdown, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_reset_in: Option<String>,
+    /// Per-model or per-pool quota groups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<AgentQuotaGroup>,
+    /// Flattened primary/summary windows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<AgentQuotaWindow>,
+    /// Concise human-readable status summary, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+pub(crate) fn is_safe_regular_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o002 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn read_safe_regular_file_string(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !is_safe_regular_file(path) || meta.len() > max_bytes {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file).take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if (bytes.len() as u64) > max_bytes {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) fn read_safe_json_value(path: &Path) -> Option<Value> {
+    let text = read_safe_regular_file_string(path, MAX_LOCAL_QUOTA_FILE_BYTES)?;
+    serde_json::from_str::<Value>(&text).ok()
+}
+
+pub(crate) fn file_mtime_secs(meta: &fs::Metadata) -> u64 {
+    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub(crate) fn collect_recent_files_recursive(
+    root: &Path,
+    extension: &str,
+    max_depth: usize,
+    max_files: usize,
+) -> Vec<(u64, PathBuf)> {
+    let mut out = Vec::new();
+    visit_dir_bounded(root, extension, 0, max_depth, &mut out);
+    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    if out.len() > max_files {
+        out.truncate(max_files);
+    }
+    out
+}
+
+fn visit_dir_bounded(dir: &Path, extension: &str, depth: usize, max_depth: usize, out: &mut Vec<(u64, PathBuf)>) {
+    if depth > max_depth {
+        return;
+    }
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            visit_dir_bounded(&path, extension, depth + 1, max_depth, out);
+        } else if file_type.is_file() {
+            let ext_matches =
+                path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(extension));
+            if !ext_matches {
+                continue;
+            }
+            if !is_safe_regular_file(&path) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > MAX_LOCAL_QUOTA_FILE_BYTES {
+                continue;
+            }
+            out.push((file_mtime_secs(&meta), path));
+        }
+    }
+}
+
+pub(crate) fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() { "pool".to_owned() } else { out }
+}
+
+pub(crate) fn build_window(
+    label: String,
+    remaining_pct: Option<f64>,
+    reset_at_epoch_secs: Option<u64>,
+    window_minutes: Option<u64>,
+) -> AgentQuotaWindow {
+    let rem = remaining_pct.map(|p| p.clamp(0.0, 100.0));
+    let used = rem.map(|p| (100.0 - p).clamp(0.0, 100.0));
+    let reset_epoch = reset_at_epoch_secs.filter(|&t| t > 0);
+    let reset_at_iso = reset_epoch.map(crate::acp_frames::format_epoch_secs_iso_utc);
+    AgentQuotaWindow {
+        label,
+        remaining_pct: rem,
+        used_pct: used,
+        reset_at_iso,
+        reset_at_epoch_secs: reset_epoch,
+        window_minutes,
+    }
+}

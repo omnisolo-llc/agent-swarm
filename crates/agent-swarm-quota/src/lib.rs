@@ -16,6 +16,7 @@
 //!   (rendezvous hashing) and ordered harness fallback.
 //! * [`MetricsRegistry`] / [`render_prometheus`] — Prometheus text exposition.
 
+pub mod acp_frames;
 pub mod auto_retry;
 pub mod budget;
 pub mod congestion;
@@ -25,9 +26,18 @@ pub mod metrics;
 pub mod oauth_profiles;
 pub mod pool;
 pub mod pool_routing;
+pub mod readers;
 pub mod router;
+pub mod time_parse;
 pub mod tokenomics;
 pub mod warmer;
+
+pub use acp_frames::{
+    MAX_QUOTA_RESET_HORIZON_SECS, WEEKLY_QUOTA_WINDOW_SECS, extract_acp_quota_metadata, extract_acp_session_id,
+    extract_acp_usage_tokens, format_epoch_secs_iso_utc, format_reset_in, is_untrusted_acp_session_update,
+    minutes_until_iso_reset, normalize_reset_epoch_secs, parse_json_timestamp_epoch_ms,
+    parse_json_timestamp_epoch_secs, parse_quota_reset_duration_secs,
+};
 
 pub use auto_retry::{
     AutoRetryPlanState, AutoRetryTaskEntry, AutoRetryTaskStatus, ProbeEvaluation, evaluate_probe_text,
@@ -51,8 +61,8 @@ pub use frames::{
 pub use ledger::{BudgetScope, LedgerEntry, RateCard, Reservation, ScopeSnapshot, TokenCounts, UsageLedger};
 pub use metrics::{MetricsRegistry, render_prometheus};
 pub use oauth_profiles::{
-    CachedRefreshFailure, OAuthTokenMetadata, RefreshBackoffCache, TokenFileFingerprint, inspect_oauth_token_json,
-    token_file_fingerprint,
+    CachedRefreshFailure, OAuthTokenMetadata, RefreshBackoffCache, TokenFileFingerprint, inspect_oauth_token_file,
+    inspect_oauth_token_json, inspect_oauth_token_value, token_file_fingerprint,
 };
 pub use pool::{AuthPool, AuthSlot, PoolStrategy, SlotLease, SlotStatus, StickyAffinityConfig};
 pub use pool_routing::{
@@ -62,6 +72,12 @@ pub use pool_routing::{
     advance_variant_state_machine, compute_prompt_prefix_hash, default_reasoning_effort, evaluate_variant_filter,
     pre_reset_burst_score, schedule_auto_resume_on_reset, select_pool, select_pool_at, select_pool_with_quick_mode,
     select_pool_with_quick_mode_at,
+};
+pub use readers::{
+    AgentQuotaDisposition, AgentQuotaGroup, AgentQuotaSnapshot, AgentQuotaWindow, CodingAgentKind,
+    extract_claude_cached_quota, group_matches_model, normalize_quota_window_label, parse_claude_transcript_quota,
+    parse_codex_rate_limits_json, parse_summary_and_models_quota, parse_summary_and_models_quota_for_agent,
+    read_claude_quota, read_codex_quota,
 };
 pub use router::{FallbackChain, KvPrefixRouter};
 pub use tokenomics::{

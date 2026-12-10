@@ -639,15 +639,16 @@ fn parse_iso8601_prefix(s: &str) -> Option<(u64, usize)> {
         Some(b'Z' | b'z') => i += 1,
         Some(sign @ (b'+' | b'-')) if has_time => {
             let sign = if *sign == b'-' { -1 } else { 1 };
-            if let (Some(oh), Some(om)) = (digits(b, i + 1, 2), digits(b, i + 4, 2)) {
-                if b.get(i + 3) == Some(&b':') {
-                    offset_secs = sign * (oh * 3_600 + om * 60);
-                    i += 6;
-                }
-            } else if let (Some(oh), Some(om)) = (digits(b, i + 1, 2), digits(b, i + 3, 2)) {
-                offset_secs = sign * (oh * 3_600 + om * 60);
-                i += 5;
+            let (oh, om, adv) = if b.get(i + 3) == Some(&b':') {
+                (digits(b, i + 1, 2)?, digits(b, i + 4, 2)?, 6)
+            } else {
+                (digits(b, i + 1, 2)?, digits(b, i + 3, 2)?, 5)
+            };
+            if oh > 23 || om > 59 {
+                return None;
             }
+            offset_secs = sign * (oh * 3_600 + om * 60);
+            i += adv;
         }
         _ => {}
     }
@@ -697,16 +698,28 @@ fn parse_http_date_ms(s: &str) -> Option<u64> {
 }
 
 /// Strictly parse an ISO-8601 / RFC-3339 timestamp string into Unix epoch
-/// seconds, rejecting invalid calendar dates such as `2025-02-29` or trailing
-/// non-timestamp junk.
-#[must_use]
-pub fn parse_iso8601_utc_epoch_secs(s: &str) -> Option<u64> {
+/// milliseconds, rejecting invalid calendar dates and trailing non-timestamp junk.
+pub(crate) fn parse_iso8601_utc_epoch_ms(s: &str) -> Option<u64> {
     let trimmed = s.trim();
     let (ms, consumed) = parse_iso8601_prefix(trimmed)?;
     if consumed != trimmed.len() {
         return None;
     }
+    Some(ms)
+}
+
+/// Parse a leading ISO-8601 / RFC-3339 timestamp prefix into Unix epoch seconds.
+pub(crate) fn parse_iso8601_utc_epoch_secs_prefix(s: &str) -> Option<u64> {
+    let (ms, _) = parse_iso8601_prefix(s.trim_start())?;
     Some(ms / 1_000)
+}
+
+/// Strictly parse an ISO-8601 / RFC-3339 timestamp string into Unix epoch
+/// seconds, rejecting invalid calendar dates such as `2025-02-29` or trailing
+/// non-timestamp junk.
+#[must_use]
+pub fn parse_iso8601_utc_epoch_secs(s: &str) -> Option<u64> {
+    parse_iso8601_utc_epoch_ms(s).map(|ms| ms / 1_000)
 }
 
 /// Return `true` when an error or quota reason references a 5-hour rolling
@@ -721,6 +734,9 @@ pub fn reason_mentions_five_hour_limit(text: &str) -> bool {
         b"5h limit",
         b"5h window",
         b"5h rolling",
+        b"5h quota",
+        b"rolling_5h",
+        b"(5h",
         b"5_hour",
         b"five_hour",
     ];
