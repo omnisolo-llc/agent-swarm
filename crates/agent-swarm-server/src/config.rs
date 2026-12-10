@@ -103,6 +103,10 @@ pub struct AuthSlotEntry {
     /// Agent env var -> daemon env var holding the secret.
     #[serde(default)]
     pub env_from: BTreeMap<String, String>,
+    /// Non-secret static per-slot env vars (e.g. an isolated profile dir path).
+    /// Merged before `env_from` so daemon secrets always win.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     /// Weight.
     #[serde(default = "one")]
     pub weight: u32,
@@ -257,6 +261,7 @@ impl DaemonConfig {
                 account: s.account.clone(),
                 payer: s.payer,
                 env,
+                config_env: s.env.clone(),
                 weight: s.weight,
             });
         }
@@ -398,5 +403,23 @@ mod tests {
         assert!(docker.deny_host_bind_mounts);
         assert!(docker.env_policy.ai_keys_only);
         assert_eq!(docker.proxy_network.as_deref(), Some("agent-llm-net"));
+    }
+
+    #[test]
+    fn parses_auth_slot_non_secret_config_env() {
+        let raw = r#"{
+            "strategy": { "type": "exhaust_first", "switch_at_pct": 98.0 },
+            "harnesses": [{ "type": "acp_v1", "program": "/usr/local/bin/agent", "args": ["acp", "--profile-dir", "${AGENT_PROFILE_DIR}"] }],
+            "auth_slots": [
+                { "id": "acct-a", "provider": "acp_v1", "account": "acct-a", "env": { "AGENT_PROFILE_DIR": "/var/tmp/slots/acct-a" } },
+                { "id": "acct-b", "provider": "acp_v1", "account": "acct-b", "env": { "AGENT_PROFILE_DIR": "/var/tmp/slots/acct-b" } }
+            ]
+        }"#;
+        let cfg: DaemonConfig = serde_json::from_str(raw).expect("valid config with slot env");
+        let pool = cfg.auth_pool().expect("non-secret env requires no daemon secret var");
+        assert!(pool.secret_values().is_empty(), "non-secret config_env must stay out of secret redaction list");
+        let lease = pool.acquire("acp_v1", 1_000).expect("acquire first slot");
+        assert_eq!(lease.slot_id, "acct-a");
+        assert_eq!(lease.config_env.get("AGENT_PROFILE_DIR").map(String::as_str), Some("/var/tmp/slots/acct-a"));
     }
 }

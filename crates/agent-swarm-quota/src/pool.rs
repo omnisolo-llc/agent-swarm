@@ -47,6 +47,12 @@ pub struct AuthSlot {
     /// are redacted from `Debug` and never serialized.
     #[serde(default, skip_serializing)]
     pub env: BTreeMap<String, String>,
+    /// Non-secret per-slot configuration environment variables (for example,
+    /// an isolated profile directory path). Applied before [`Self::env`] so
+    /// secret entries always take precedence, and excluded from surrogate
+    /// secret substitution.
+    #[serde(default)]
+    pub config_env: BTreeMap<String, String>,
     /// Relative weight for [`PoolStrategy::RoundRobin`] and a tie-breaker
     /// elsewhere (`0` is treated as `1`).
     #[serde(default = "default_weight")]
@@ -67,6 +73,7 @@ impl AuthSlot {
             account: account.into(),
             payer,
             env: BTreeMap::new(),
+            config_env: BTreeMap::new(),
             weight: 1,
         }
     }
@@ -75,6 +82,13 @@ impl AuthSlot {
     #[must_use]
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.insert(key.into(), value.into());
+        self
+    }
+
+    /// Add one non-secret configuration env var (e.g. a per-slot profile directory).
+    #[must_use]
+    pub fn with_config_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.config_env.insert(key.into(), value.into());
         self
     }
 
@@ -140,6 +154,8 @@ pub struct SlotLease {
     pub payer: PayerMode,
     /// Env to inject into the agent process (secret values).
     pub env: BTreeMap<String, String>,
+    /// Non-secret configuration env vars injected before [`Self::env`].
+    pub config_env: BTreeMap<String, String>,
 }
 
 impl fmt::Debug for SlotLease {
@@ -256,6 +272,7 @@ impl SlotState {
             account: self.slot.account.clone(),
             payer: self.slot.payer,
             env: self.slot.env.clone(),
+            config_env: self.slot.config_env.clone(),
         }
     }
 }

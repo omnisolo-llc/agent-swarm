@@ -45,7 +45,8 @@ pub use congestion::{
 pub use frames::{
     DEFAULT_BACKOFF_MS, MAX_HORIZON_MS, MIN_BACKOFF_MS, MultiWindowQuotaMetadata, QuotaFrame, QuotaFrameParser,
     QuotaWindowMetadata, acp_frame_indicates_quota_exhausted, extract_multi_window_quota_from_json,
-    line_indicates_quota_exhausted, parse_iso8601_utc_epoch_secs, reason_mentions_five_hour_limit,
+    line_indicates_quota_exhausted, parse_iso8601_utc_epoch_secs, parse_terminal_quota_banner,
+    reason_mentions_five_hour_limit,
 };
 pub use ledger::{BudgetScope, LedgerEntry, RateCard, Reservation, ScopeSnapshot, TokenCounts, UsageLedger};
 pub use metrics::{MetricsRegistry, render_prometheus};

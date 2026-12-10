@@ -2490,6 +2490,9 @@ impl SwarmOrchestrator {
             .with_redactor(redactor.clone());
         ctx.env = req.env.clone();
         if let Some(lease) = lease {
+            for (k, v) in &lease.config_env {
+                ctx.env.insert(k.clone(), v.clone());
+            }
             for (k, v) in &lease.env {
                 if let Some(surrogate) = self.surrogates.get(&(lease.slot_id.clone(), k.clone())) {
                     ctx.env.insert(k.clone(), surrogate.clone());

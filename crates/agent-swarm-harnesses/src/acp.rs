@@ -27,6 +27,9 @@ use crate::redact::{scrub_error, scrub_event_kind};
 use agent_swarm_core::{
     HarnessCapabilities, HarnessKind, ProcessSpec, RedactedMap, Result, SessionId, SwarmError, SwarmEventKind, Usage,
 };
+use agent_swarm_quota::{
+    QuotaFrame, QuotaFrameParser, acp_frame_indicates_quota_exhausted, parse_terminal_quota_banner,
+};
 use agent_swarm_sandbox::{LeakRedactor, StreamingLeakRedactor};
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -202,9 +205,10 @@ impl AcpV1Driver {
         let redactor = ctx.effective_redactor(Some(&self.cfg.env));
         let mut env = self.cfg.env.clone();
         env.extend(ctx.env.clone());
+        let args = expand_arg_placeholders(&self.cfg.args, &env)?;
         let spec = ctx.wrapper.wrap(ProcessSpec {
             program: self.cfg.program.clone(),
-            args: self.cfg.args.clone(),
+            args,
             env,
             guest_env_stdin: BTreeMap::new(),
             cwd: Some(ctx.workdir.clone()),
@@ -295,6 +299,8 @@ type RpcReply = std::result::Result<Value, RpcError>;
 struct TurnBuffer {
     active: bool,
     text: String,
+    saw_tool_call: bool,
+    quota_signal: Option<QuotaFrame>,
     tool_titles: HashMap<String, String>,
     msg_stream: StreamingLeakRedactor,
     thought_stream: StreamingLeakRedactor,
@@ -305,11 +311,19 @@ impl TurnBuffer {
         Self {
             active: false,
             text: String::new(),
+            saw_tool_call: false,
+            quota_signal: None,
             tool_titles: HashMap::new(),
             msg_stream: StreamingLeakRedactor::from_redactor(redactor.clone()),
             thought_stream: StreamingLeakRedactor::from_redactor(redactor.clone()),
         }
     }
+}
+
+struct FinishedTurn {
+    text: String,
+    saw_tool_call: bool,
+    quota_signal: Option<QuotaFrame>,
 }
 
 /// Shared JSON-RPC connection state (owned jointly by the session and reader task).
@@ -406,13 +420,22 @@ impl RpcPeer {
         let mut turn = self.turn.lock();
         turn.active = true;
         turn.text.clear();
+        turn.saw_tool_call = false;
+        turn.quota_signal = None;
         turn.tool_titles.clear();
         turn.msg_stream = StreamingLeakRedactor::from_redactor(self.redactor.clone());
         turn.thought_stream = StreamingLeakRedactor::from_redactor(self.redactor.clone());
     }
 
-    fn end_turn(&self) -> String {
-        let (text, msg_tail, thought_tail) = {
+    fn record_quota_line(&self, line: &str) {
+        let mut turn = self.turn.lock();
+        if turn.active && turn.quota_signal.is_none() {
+            turn.quota_signal = QuotaFrameParser::parse_text(line, now_unix_ms());
+        }
+    }
+
+    fn end_turn(&self) -> FinishedTurn {
+        let (text, saw_tool_call, quota_signal, msg_tail, thought_tail) = {
             let mut turn = self.turn.lock();
             turn.active = false;
             turn.tool_titles.clear();
@@ -421,7 +444,13 @@ impl RpcPeer {
             if !msg_tail.is_empty() {
                 turn.text.push_str(&msg_tail);
             }
-            (std::mem::take(&mut turn.text), msg_tail, thought_tail)
+            (
+                std::mem::take(&mut turn.text),
+                std::mem::take(&mut turn.saw_tool_call),
+                turn.quota_signal.take(),
+                msg_tail,
+                thought_tail,
+            )
         };
         if !msg_tail.is_empty() {
             self.emit(SwarmEventKind::AgentMessageChunk { text: msg_tail });
@@ -429,7 +458,7 @@ impl RpcPeer {
         if !thought_tail.is_empty() {
             self.emit(SwarmEventKind::AgentThoughtChunk { text: thought_tail });
         }
-        self.redactor.redact_owned(text)
+        FinishedTurn { text: self.redactor.redact_owned(text), saw_tool_call, quota_signal }
     }
 
     fn fail_all_pending(&self) {
@@ -482,6 +511,10 @@ impl RpcPeer {
             }
             (Some(method), None) => {
                 if method == "session/update" {
+                    let raw_line = serde_json::to_string(&message).unwrap_or_default();
+                    if acp_frame_indicates_quota_exhausted(&raw_line) {
+                        self.record_quota_line(&raw_line);
+                    }
                     self.apply_update(message.get("params").unwrap_or(&Value::Null));
                 }
             }
@@ -491,7 +524,7 @@ impl RpcPeer {
                 let reply = match message.get("error") {
                     Some(err) => Err(RpcError {
                         code: err.get("code").and_then(Value::as_i64).unwrap_or(-32603),
-                        message: err.get("message").and_then(Value::as_str).unwrap_or("unknown error").to_owned(),
+                        message: format_rpc_error_message(err),
                     }),
                     None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                 };
@@ -574,6 +607,7 @@ impl RpcPeer {
                 if clean.is_empty() { None } else { Some(SwarmEventKind::AgentThoughtChunk { text: clean }) }
             }),
             "tool_call" | "tool_call_update" => {
+                turn.saw_tool_call = true;
                 let id = update.get("toolCallId").and_then(Value::as_str).unwrap_or_default().to_owned();
                 let title = match update.get("title").and_then(Value::as_str) {
                     Some(title) => {
@@ -634,7 +668,10 @@ async fn reader_loop(rpc: Arc<RpcPeer>, mut stdout: BufReader<ChildStdout>) {
         }
         match serde_json::from_str::<Value>(trimmed) {
             Ok(message) if message.is_object() => rpc.dispatch(message).await,
-            _ => rpc.emit(SwarmEventKind::Log { level: "debug".into(), message: truncate(trimmed, LOG_LINE_LIMIT) }),
+            _ => {
+                rpc.record_quota_line(trimmed);
+                rpc.emit(SwarmEventKind::Log { level: "debug".into(), message: truncate(trimmed, LOG_LINE_LIMIT) });
+            }
         }
     }
     rpc.fail_all_pending();
@@ -652,21 +689,75 @@ pub(crate) fn truncate(text: &str, limit: usize) -> String {
     format!("{}…", &text[..end])
 }
 
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn format_rpc_error_message(err: &Value) -> String {
+    let base = err.get("message").and_then(Value::as_str).unwrap_or("unknown error");
+    let Some(data) = err.get("data").filter(|v| !v.is_null()) else {
+        return base.to_owned();
+    };
+    let extra = match data.as_str() {
+        Some(s) => s.trim().to_owned(),
+        None => data.to_string(),
+    };
+    if extra.is_empty() || base.contains(&extra) {
+        base.to_owned()
+    } else {
+        format!("{base}: {}", truncate(&extra, LOG_LINE_LIMIT))
+    }
+}
+
+/// Expand exact `${VAR_NAME}` placeholders (`[A-Z_][A-Z0-9_]*`) in configured
+/// ACP process arguments against `env` without invoking a shell.
+fn expand_arg_placeholders(args: &[String], env: &BTreeMap<String, String>) -> Result<Vec<String>> {
+    let mut expanded = Vec::with_capacity(args.len());
+    for raw in args {
+        let mut out = String::with_capacity(raw.len());
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                if let Some(rel_end) = raw[i + 2..].find('}') {
+                    let key = &raw[i + 2..i + 2 + rel_end];
+                    let valid_key = !key.is_empty()
+                        && key
+                            .bytes()
+                            .enumerate()
+                            .all(|(idx, b)| b == b'_' || b.is_ascii_uppercase() || (idx > 0 && b.is_ascii_digit()));
+                    if valid_key {
+                        let val = env.get(key).ok_or_else(|| {
+                            SwarmError::InvalidRequest(format!("unresolved ACP arg placeholder `${{{key}}}`"))
+                        })?;
+                        if val.contains('\0') {
+                            return Err(SwarmError::InvalidRequest(format!(
+                                "ACP arg placeholder `${{{key}}}` contains NUL byte"
+                            )));
+                        }
+                        out.push_str(val);
+                        i += rel_end + 3;
+                        continue;
+                    }
+                }
+            }
+            let ch = raw[i..].chars().next().unwrap_or_default();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        expanded.push(out);
+    }
+    Ok(expanded)
+}
+
 /// Map an agent-reported failure message to a typed error, recognising quota
-/// / rate-limit exhaustion so the orchestrator can rotate credential slots.
+/// / rate-limit exhaustion and preserving any advertised retry/reset window so
+/// the orchestrator can cool down the exhausted slot accurately.
 pub(crate) fn classify_agent_failure(message: &str) -> SwarmError {
-    let lower = message.to_ascii_lowercase();
-    const QUOTA_MARKERS: [&str; 7] = [
-        "rate limit",
-        "rate_limit",
-        "usage limit",
-        "quota",
-        "resource_exhausted",
-        "too many requests",
-        "credit balance is too low",
-    ];
-    if QUOTA_MARKERS.iter().any(|m| lower.contains(m)) {
-        SwarmError::QuotaExhausted { retry_after_ms: None }
+    if let Some(frame) = QuotaFrameParser::parse_text(message, now_unix_ms()) {
+        SwarmError::QuotaExhausted { retry_after_ms: Some(frame.retry_after_ms) }
     } else {
         SwarmError::Harness(message.to_owned())
     }
@@ -831,6 +922,7 @@ impl LiveSession for AcpSession {
             self.cancel = CancellationToken::new();
             return Err(SwarmError::Cancelled);
         }
+        let stderr_cursor = self.child.stderr_cursor();
         self.rpc.begin_turn();
         let params = json!({
             "sessionId": self.acp_session_id,
@@ -868,14 +960,41 @@ impl LiveSession for AcpSession {
         };
         match end {
             TurnEnd::Reply(Ok(Ok(result))) => {
-                let text = self.rpc.end_turn();
+                let finished = self.rpc.end_turn();
+                if let Some(frame) = finished.quota_signal {
+                    return Err(SwarmError::QuotaExhausted { retry_after_ms: Some(frame.retry_after_ms) });
+                }
+                let result_envelope = json!({ "result": &result }).to_string();
+                if acp_frame_indicates_quota_exhausted(&result_envelope) {
+                    let retry_after_ms =
+                        QuotaFrameParser::parse_text(&result_envelope, now_unix_ms()).map(|f| f.retry_after_ms);
+                    return Err(SwarmError::QuotaExhausted { retry_after_ms });
+                }
+                if !finished.saw_tool_call {
+                    if let Some(frame) = parse_terminal_quota_banner(&finished.text, now_unix_ms()) {
+                        return Err(SwarmError::QuotaExhausted { retry_after_ms: Some(frame.retry_after_ms) });
+                    }
+                }
+                if finished.text.trim().is_empty() {
+                    let mut turn_stderr = self.child.stderr_since(stderr_cursor);
+                    if turn_stderr.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        turn_stderr = self.child.stderr_since(stderr_cursor);
+                    }
+                    if !turn_stderr.is_empty() {
+                        let joined = turn_stderr.join(" | ");
+                        if let Some(frame) = QuotaFrameParser::parse_text(&joined, now_unix_ms()) {
+                            return Err(SwarmError::QuotaExhausted { retry_after_ms: Some(frame.retry_after_ms) });
+                        }
+                    }
+                }
                 let stop_reason =
                     self.redactor.redact(result.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn"));
                 let usage = parse_acp_usage(result.get("usage"));
                 if let Some(usage) = usage {
                     self.rpc.emit(SwarmEventKind::UsageUpdate { usage });
                 }
-                Ok(TurnOutcome { text, stop_reason, usage: usage.unwrap_or_default() })
+                Ok(TurnOutcome { text: finished.text, stop_reason, usage: usage.unwrap_or_default() })
             }
             TurnEnd::Reply(Ok(Err(err))) => {
                 self.rpc.end_turn();
@@ -1017,10 +1136,50 @@ mod tests {
     fn classifies_quota_failures() {
         assert!(matches!(
             classify_agent_failure("You've hit your usage limit, try later"),
-            SwarmError::QuotaExhausted { .. }
+            SwarmError::QuotaExhausted { retry_after_ms: Some(_) }
+        ));
+        assert!(matches!(
+            classify_agent_failure(
+                "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 65h27m58s."
+            ),
+            SwarmError::QuotaExhausted { retry_after_ms: Some(ms) } if ms == (65 * 3600 + 27 * 60 + 58) * 1_000
         ));
         assert!(matches!(classify_agent_failure("Rate limit reached"), SwarmError::QuotaExhausted { .. }));
         assert!(matches!(classify_agent_failure("boom"), SwarmError::Harness(m) if m == "boom"));
+    }
+
+    #[test]
+    fn expands_arg_placeholders_and_fails_closed_when_missing() {
+        let mut env = BTreeMap::new();
+        env.insert("SWARM_AUTH_SLOT".to_owned(), "slot-b".to_owned());
+        env.insert("AGENT_AUTH_DIR".to_owned(), "/var/tmp/slots/slot-b".to_owned());
+        let args = vec![
+            "acp".to_owned(),
+            "--profile-dir".to_owned(),
+            "${AGENT_AUTH_DIR}".to_owned(),
+            "--tag=${SWARM_AUTH_SLOT}".to_owned(),
+            "literal-${lowercase}".to_owned(),
+        ];
+        assert_eq!(
+            expand_arg_placeholders(&args, &env).unwrap(),
+            vec!["acp", "--profile-dir", "/var/tmp/slots/slot-b", "--tag=slot-b", "literal-${lowercase}"]
+        );
+        let missing = vec!["--profile-dir".to_owned(), "${UNSET_VAR}".to_owned()];
+        assert!(matches!(expand_arg_placeholders(&missing, &env), Err(SwarmError::InvalidRequest(_))));
+        env.insert("BAD".to_owned(), "a\0b".to_owned());
+        assert!(matches!(expand_arg_placeholders(&["${BAD}".to_owned()], &env), Err(SwarmError::InvalidRequest(_))));
+    }
+
+    #[test]
+    fn format_rpc_error_appends_structured_data() {
+        let err = json!({
+            "code": -32000,
+            "message": "prompt failed",
+            "data": "RESOURCE_EXHAUSTED: Resets in 45m"
+        });
+        let msg = format_rpc_error_message(&err);
+        assert!(msg.contains("prompt failed"));
+        assert!(msg.contains("Resets in 45m"));
     }
 
     #[test]

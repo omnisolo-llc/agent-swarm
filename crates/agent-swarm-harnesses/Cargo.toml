@@ -13,6 +13,7 @@ categories.workspace = true
 
 [dependencies]
 agent-swarm-core.workspace = true
+agent-swarm-quota.workspace = true
 agent-swarm-sandbox.workspace = true
 async-trait.workspace = true
 libc.workspace = true
