@@ -211,13 +211,94 @@ impl WarmPoolManager {
         Some(Pick { slot_id: chosen, needs_reset: slot.dirty || evict.is_some(), evict })
     }
 
+    /// Select a matching shared warm slot that has at least one evictable idle
+    /// session, returning `(slot_id, victim_session_id)` for the globally least-
+    /// recently-used idle session (`idle_session_last_used` returns `Some(ts)`
+    /// for evictable idle sessions — callers may return `Some(0)` for dead
+    /// sessions so they are evicted first — and `None` for busy/reserved ones).
+    pub fn pick_shared_for_session_eviction(
+        &self,
+        harness: &HarnessKind,
+        min_tier: SandboxTier,
+        tenant_id: Option<&str>,
+        workspace: &WorkspaceKey,
+        idle_session_last_used: impl Fn(&SessionId) -> Option<u64>,
+    ) -> Option<(SlotId, SessionId)> {
+        self.slots
+            .values()
+            .filter(|s| {
+                s.shared
+                    && !s.dedicated
+                    && s.state != SlotState::Draining
+                    && &s.harness == harness
+                    && s.tier >= min_tier
+                    && s.tenant_id.as_deref() == tenant_id
+                    && &s.workspace == workspace
+            })
+            .filter_map(|s| {
+                let (victim_sid, ts) = s
+                    .active_sessions
+                    .iter()
+                    .filter_map(|sid| idle_session_last_used(sid).map(|ts| (sid, ts)))
+                    .min_by_key(|(_, ts)| *ts)?;
+                Some((s.id.clone(), victim_sid.clone(), ts))
+            })
+            .min_by_key(|(_, _, ts)| *ts)
+            .map(|(slot_id, victim_sid, _)| (slot_id, victim_sid))
+    }
+
     /// Least-recently-used idle pooled slot for `harness` (eviction candidate).
+    ///
+    /// Includes both idle exclusive slots and idle empty shared slots,
+    /// preferring empty slots before occupied ones.
     pub fn lru_idle(&self, harness: &HarnessKind) -> Option<SlotId> {
         self.slots
             .values()
-            .filter(|s| !s.dedicated && !s.shared && s.state == SlotState::Idle && &s.harness == harness)
-            .min_by_key(|s| s.last_used_ms)
+            .filter(|s| {
+                !s.dedicated
+                    && s.state == SlotState::Idle
+                    && &s.harness == harness
+                    && (!s.shared || s.active_sessions.is_empty())
+            })
+            .min_by_key(|s| (u8::from(s.session.is_some()), s.last_used_ms))
             .map(|s| s.id.clone())
+    }
+
+    /// Least-recently-used evictable idle pooled slot for `harness`.
+    ///
+    /// Considers both non-shared `Idle` slots (whose bound session, if any, is
+    /// idle) and `shared` `Idle` slots whose `active_sessions` are all idle (or
+    /// empty). Completely empty slots are evicted before occupied idle slots.
+    /// `session_is_idle(session_id, is_shared)` reports whether `session_id` is
+    /// safe to evict (for shared slots, reserved-but-unstarted sessions absent
+    /// from the session table must return `false`).
+    pub fn lru_evictable_idle(
+        &self,
+        harness: &HarnessKind,
+        session_is_idle: impl Fn(&SessionId, bool) -> bool,
+    ) -> Option<SlotId> {
+        self.slots
+            .values()
+            .filter(|s| {
+                !s.dedicated
+                    && s.state == SlotState::Idle
+                    && &s.harness == harness
+                    && if s.shared {
+                        s.active_sessions.iter().all(|sid| session_is_idle(sid, true))
+                    } else {
+                        s.session.as_ref().is_none_or(|sid| session_is_idle(sid, false))
+                    }
+            })
+            .min_by_key(|s| {
+                let occupied = if s.shared { s.active_sessions.len() } else { usize::from(s.session.is_some()) };
+                (u8::from(occupied > 0), occupied, s.last_used_ms)
+            })
+            .map(|s| s.id.clone())
+    }
+
+    /// Iterate all slots mutably (used by maintenance sweeps).
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut SlotRecord> {
+        self.slots.values_mut()
     }
 
     /// Snapshot for status APIs.

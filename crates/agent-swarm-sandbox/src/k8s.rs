@@ -825,16 +825,22 @@ impl K8sAgentSandboxProvider {
             .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .kill_on_drop(true);
         let mut child =
             cmd.spawn().map_err(|e| SwarmError::Sandbox(format!("failed to spawn `{}`: {e}", self.cfg.kubectl)))?;
-        if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            pipe.write_all(&input).await?;
-            drop(pipe);
-        }
-        let out = tokio::time::timeout(timeout, child.wait_with_output())
+        let mut pg_guard = crate::provider::ProcessGroupGuard::new(child.id());
+        let io_and_wait = async {
+            if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
+                pipe.write_all(&input).await?;
+                drop(pipe);
+            }
+            child.wait_with_output().await
+        };
+        let out = tokio::time::timeout(timeout, io_and_wait)
             .await
             .map_err(|_| SwarmError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)))??;
+        pg_guard.disarm();
         Ok(ExecOutput {
             exit_code: out.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),

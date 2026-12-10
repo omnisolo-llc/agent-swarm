@@ -91,6 +91,9 @@ pub struct OrchestratorConfig {
     pub session_idle_ttl_ms: u64,
     /// How long a task waits for a free slot before `NO_CAPACITY`.
     pub slot_wait_timeout_ms: u64,
+    /// Grace window after sending cooperative cancel before force-closing a wedged session.
+    #[serde(default = "default_cancel_grace_ms")]
+    pub cancel_grace_ms: u64,
     /// Prefix length used for KV-cache affinity hashing.
     pub kv_prefix_bytes: usize,
     /// Embedded Sentinel egress proxy and surrogate-token injection settings.
@@ -104,6 +107,10 @@ pub struct OrchestratorConfig {
 
 fn default_max_sessions_per_shared_sandbox() -> usize {
     16
+}
+
+fn default_cancel_grace_ms() -> u64 {
+    5_000
 }
 
 impl Default for OrchestratorConfig {
@@ -122,6 +129,7 @@ impl Default for OrchestratorConfig {
             default_reservation_micro_usd: 10_000,
             session_idle_ttl_ms: 30 * 60 * 1000,
             slot_wait_timeout_ms: 30_000,
+            cancel_grace_ms: default_cancel_grace_ms(),
             kv_prefix_bytes: 2048,
             sentinel: OrchestratorSentinelConfig::default(),
             max_sessions_per_shared_sandbox: default_max_sessions_per_shared_sandbox(),

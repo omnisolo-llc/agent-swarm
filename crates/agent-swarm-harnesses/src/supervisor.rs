@@ -192,10 +192,17 @@ impl SessionSupervisor {
 
     /// Run one prompt turn. Returns `SessionBusy` if a turn is already running.
     pub async fn prompt(&self, text: &str) -> Result<TurnOutcome> {
+        struct CancelSlotGuard<'a>(&'a Mutex<Option<CancellationToken>>);
+        impl Drop for CancelSlotGuard<'_> {
+            fn drop(&mut self) {
+                *self.0.lock() = None;
+            }
+        }
         let mut guard = self.slot.try_lock().map_err(|_| SwarmError::SessionBusy(self.session_id.clone()))?;
         let Slot { session, rx } =
             guard.as_mut().ok_or_else(|| SwarmError::SessionNotFound(self.session_id.clone()))?;
         *self.current_cancel.lock() = Some(session.cancel_token());
+        let _cancel_guard = CancelSlotGuard(&self.current_cancel);
         let preamble_snapshot = self.preamble.lock().clone();
         let full = match &preamble_snapshot {
             Some(pre) => format!("{pre}\n{text}"),
@@ -207,6 +214,7 @@ impl SessionSupervisor {
             loop {
                 tokio::select! {
                     biased;
+                    res = &mut fut => break res,
                     ev = rx.recv() => match ev {
                         Ok(kind) => { self.record(kind); }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -214,7 +222,6 @@ impl SessionSupervisor {
                         }
                         Err(broadcast::error::RecvError::Closed) => break fut.await,
                     },
-                    res = &mut fut => break res,
                 }
             }
         };
@@ -222,7 +229,7 @@ impl SessionSupervisor {
         while let Ok(kind) = rx.try_recv() {
             self.record(kind);
         }
-        *self.current_cancel.lock() = None;
+        drop(_cancel_guard);
         match result {
             Ok(mut outcome) => {
                 if let Some(used) = preamble_snapshot {

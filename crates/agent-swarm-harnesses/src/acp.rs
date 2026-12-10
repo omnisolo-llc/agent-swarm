@@ -774,13 +774,29 @@ impl AcpSession {
     }
 
     async fn shutdown(&mut self) {
-        self.rpc.close_stdin().await;
-        let grace = self.grace();
-        if self.child.wait_timeout(grace).await.is_none() {
-            self.child.terminate(grace).await;
+        // Bound stdin closure so a blocked writer (e.g. a full pipe to a hung child)
+        // can never deadlock teardown before we terminate the process group.
+        let _ = tokio::time::timeout(Duration::from_millis(200), self.rpc.close_stdin()).await;
+        if self.cancel.is_cancelled() {
+            // Cooperative cancel was already requested and did not finish; escalate
+            // promptly so the process group is terminated and reaped within close budgets.
+            self.child.terminate(Duration::from_millis(100)).await;
         } else {
-            self.child.terminate(Duration::from_millis(10)).await;
+            let grace = self.grace();
+            let eof_wait = grace.min(Duration::from_millis(500));
+            if self.child.wait_timeout(eof_wait).await.is_none() {
+                self.child.terminate(grace).await;
+            } else {
+                self.child.terminate(Duration::from_millis(10)).await;
+            }
         }
+        self.reader.abort();
+        self.rpc.fail_all_pending();
+    }
+}
+
+impl Drop for AcpSession {
+    fn drop(&mut self) {
         self.reader.abort();
         self.rpc.fail_all_pending();
     }
@@ -820,17 +836,35 @@ impl LiveSession for AcpSession {
             "sessionId": self.acp_session_id,
             "prompt": [{ "type": "text", "text": text }],
         });
-        let mut rx = match self.rpc.request("session/prompt", params).await {
-            Ok(rx) => rx,
-            Err(err) => {
+        let turn_deadline = tokio::time::Instant::now() + Duration::from_millis(self.cfg.turn_timeout_ms);
+        let req_outcome = tokio::select! {
+            res = self.rpc.request("session/prompt", params) => Ok(res),
+            () = cancel.cancelled() => Err(true),
+            () = tokio::time::sleep_until(turn_deadline) => Err(false),
+        };
+        let mut rx = match req_outcome {
+            Ok(Ok(rx)) => rx,
+            Ok(Err(err)) => {
                 self.rpc.end_turn();
                 return Err(err);
+            }
+            Err(was_cancelled) => {
+                let _ = tokio::time::timeout(Duration::from_millis(200), self.rpc.close_stdin()).await;
+                self.child.terminate(self.grace()).await;
+                self.rpc.fail_all_pending();
+                self.rpc.end_turn();
+                self.cancel = CancellationToken::new();
+                return Err(if was_cancelled {
+                    SwarmError::Cancelled
+                } else {
+                    SwarmError::Timeout(self.cfg.turn_timeout_ms)
+                });
             }
         };
         let end = tokio::select! {
             reply = &mut rx => TurnEnd::Reply(reply),
             () = cancel.cancelled() => TurnEnd::Cancelled,
-            () = tokio::time::sleep(Duration::from_millis(self.cfg.turn_timeout_ms)) => TurnEnd::TimedOut,
+            () = tokio::time::sleep_until(turn_deadline) => TurnEnd::TimedOut,
         };
         match end {
             TurnEnd::Reply(Ok(Ok(result))) => {
@@ -853,20 +887,28 @@ impl LiveSession for AcpSession {
             }
             TurnEnd::Cancelled => {
                 let grace = self.grace();
-                let cooperative =
-                    match self.rpc.notify("session/cancel", json!({ "sessionId": self.acp_session_id })).await {
-                        Ok(()) => matches!(tokio::time::timeout(grace, &mut rx).await, Ok(Ok(Ok(_)))),
-                        Err(_) => false,
-                    };
+                let cooperative = match tokio::time::timeout(
+                    grace,
+                    self.rpc.notify("session/cancel", json!({ "sessionId": self.acp_session_id })),
+                )
+                .await
+                {
+                    Ok(Ok(())) => matches!(tokio::time::timeout(grace, &mut rx).await, Ok(Ok(Ok(_)))),
+                    _ => false,
+                };
                 if !cooperative {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), self.rpc.close_stdin()).await;
                     self.child.terminate(grace).await;
+                    self.rpc.fail_all_pending();
                 }
                 self.rpc.end_turn();
                 self.cancel = CancellationToken::new();
                 Err(SwarmError::Cancelled)
             }
             TurnEnd::TimedOut => {
+                let _ = tokio::time::timeout(Duration::from_millis(200), self.rpc.close_stdin()).await;
                 self.child.terminate(self.grace()).await;
+                self.rpc.fail_all_pending();
                 self.rpc.end_turn();
                 self.cancel = CancellationToken::new();
                 Err(SwarmError::Timeout(self.cfg.turn_timeout_ms))

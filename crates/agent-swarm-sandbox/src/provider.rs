@@ -21,6 +21,33 @@ pub struct ExecOutput {
     pub stderr: String,
 }
 
+/// Sends `SIGKILL` to a process group when dropped unless disarmed.
+pub(crate) struct ProcessGroupGuard {
+    pgid: Option<i32>,
+}
+
+impl ProcessGroupGuard {
+    pub(crate) fn new(pid: Option<u32>) -> Self {
+        let pgid = pid.and_then(|p| i32::try_from(p).ok()).filter(|&g| g > 1);
+        Self { pgid }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            // SAFETY: `pgid > 1` prevents signalling init or the caller's own (0) process group.
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 /// Run a host-side spec with a cleared environment and capture its output.
 pub async fn run_captured(spec: &ProcessSpec, timeout: Duration) -> Result<ExecOutput> {
     let stdin_payload =
@@ -38,13 +65,18 @@ pub async fn run_captured(spec: &ProcessSpec, timeout: Duration) -> Result<ExecO
         cmd.current_dir(cwd);
     }
     let mut child = cmd.spawn().map_err(|e| SwarmError::Sandbox(format!("failed to spawn `{}`: {e}", spec.program)))?;
-    if let (Some(payload), Some(mut pipe)) = (stdin_payload, child.stdin.take()) {
-        let _ = pipe.write_all(&payload).await;
-        let _ = pipe.shutdown().await;
-    }
-    let out = tokio::time::timeout(timeout, child.wait_with_output())
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
+    let io_and_wait = async {
+        if let (Some(payload), Some(mut pipe)) = (stdin_payload, child.stdin.take()) {
+            let _ = pipe.write_all(&payload).await;
+            let _ = pipe.shutdown().await;
+        }
+        child.wait_with_output().await
+    };
+    let out = tokio::time::timeout(timeout, io_and_wait)
         .await
         .map_err(|_| SwarmError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)))??;
+    pg_guard.disarm();
     Ok(ExecOutput {
         exit_code: out.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),

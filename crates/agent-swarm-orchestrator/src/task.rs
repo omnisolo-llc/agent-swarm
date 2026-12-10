@@ -208,7 +208,7 @@ impl TaskRecord {
             }
         };
         self.emit(SwarmEventKind::Finished { status, error: error_msg });
-        let _ = self.done_tx.send(true);
+        let _ = self.done_tx.send_replace(true);
     }
 
     pub fn snapshot(&self) -> TaskSnapshot {
@@ -307,5 +307,18 @@ mod tests {
         assert_eq!(rec.emit(SwarmEventKind::Log { level: "info".into(), message: "after-4".into() }), 4);
         let (replay2, _rx2) = rec.subscribe(2);
         assert_eq!(replay2.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![3, 4]);
+    }
+
+    #[tokio::test]
+    async fn wait_returns_immediately_when_task_finished_before_wait_subscribed() {
+        let rec = std::sync::Arc::new(TaskRecord::new(TaskId::new("t-pre-finish"), 16, LeakRedactor::default()));
+        // Finish BEFORE any TaskHandle::wait() subscribes (receiver_count == 0).
+        rec.finish(Err(SwarmError::Cancelled));
+        let handle = TaskHandle { task_id: TaskId::new("t-pre-finish"), record: rec };
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), handle.wait())
+            .await
+            .expect("wait() must not deadlock when finish() ran with zero watch receivers")
+            .unwrap_err();
+        assert_eq!(err.code, "CANCELLED");
     }
 }

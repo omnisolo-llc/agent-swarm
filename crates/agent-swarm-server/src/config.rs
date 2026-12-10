@@ -175,6 +175,9 @@ pub struct DaemonConfig {
     /// Maximum concurrent isolated sessions inside one shared warm sandbox.
     #[serde(default)]
     pub max_sessions_per_shared_sandbox: Option<usize>,
+    /// Grace window (ms) after sending cooperative cancel before force-closing a wedged session.
+    #[serde(default)]
+    pub cancel_grace_ms: Option<u64>,
 }
 
 fn default_harnesses() -> Vec<HarnessEntry> {
@@ -200,6 +203,7 @@ impl Default for DaemonConfig {
             tier_policy: None,
             enable_local_provider: None,
             max_sessions_per_shared_sandbox: None,
+            cancel_grace_ms: None,
         }
     }
 }
@@ -283,6 +287,9 @@ impl DaemonConfig {
         if let Some(max_shared) = self.max_sessions_per_shared_sandbox {
             cfg.max_sessions_per_shared_sandbox = max_shared;
         }
+        if let Some(grace_ms) = self.cancel_grace_ms {
+            cfg.cancel_grace_ms = grace_ms;
+        }
         let mut builder = SwarmOrchestrator::builder()
             .registry(self.registry(&state_dir)?)
             .auth_pool(Arc::new(self.auth_pool()?))
@@ -346,15 +353,18 @@ mod tests {
     fn parses_minimal_and_full_config() {
         let c: DaemonConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(c.harnesses, default_harnesses());
+        assert_eq!(c.cancel_grace_ms, None);
         let full = r#"{
             "harnesses": [{"type":"mock","name":"echo"}],
             "warm_pools": [{"harness":"custom:echo","tier":"local_process","min_warm":1,"max_slots":2}],
             "strategy": {"type":"exhaust_first","switch_at_pct":98.0},
             "auth_slots": [{"id":"a","provider":"codex","env_from":{"OPENAI_API_KEY":"AGENT_SWARM_TEST_UNSET_VAR"}}],
-            "budgets": [{"tenant":"t","payer":"managed_api","micro_usd":1000}]
+            "budgets": [{"tenant":"t","payer":"managed_api","micro_usd":1000}],
+            "cancel_grace_ms": 2500
         }"#;
         let c: DaemonConfig = serde_json::from_str(full).unwrap();
         assert_eq!(c.warm_pools.len(), 1);
+        assert_eq!(c.cancel_grace_ms, Some(2500));
         assert!(c.auth_pool().is_err(), "missing secret env var must fail closed");
     }
 
