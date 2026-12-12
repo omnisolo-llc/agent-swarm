@@ -10,9 +10,9 @@
  *                                  proxy address may be reached; everything
  *                                  else (including DNS on port 53) fails with
  *                                  EACCES.
- *   SWARM_EGRESS_PROXY=host:port   proxy address ("http://" prefix and a
- *                                  trailing path are accepted; "[v6]:port"
- *                                  for IPv6).
+ *   SWARM_EGRESS_PROXY=host:port   comma-separated proxy addresses ("http://"
+ *                                  or "https://" prefix and a trailing path are
+ *                                  accepted; "[v6]:port" for IPv6).
  *   SWARM_EGRESS_BLOCKED_DOMAINS   comma-separated domains; lookups of the
  *                                  domain or any subdomain fail (EAI_FAIL /
  *                                  HOST_NOT_FOUND).
@@ -135,22 +135,23 @@ static void eg_parse_domains(void)
     }
 }
 
-static void eg_parse_proxy(void)
+static void eg_parse_one_proxy(const char *start, size_t len)
 {
-    const char *raw = getenv("SWARM_EGRESS_PROXY");
     char buf[512];
     char *host;
     char *port;
+    const char *raw;
 
-    if (!raw || !*raw || !real_getaddrinfo)
+    if (len == 0 || len >= sizeof(buf) || !real_getaddrinfo)
         return;
+    memcpy(buf, start, len);
+    buf[len] = '\0';
+    raw = buf;
     if (strncasecmp(raw, "http://", 7) == 0)
         raw += 7;
     else if (strncasecmp(raw, "https://", 8) == 0)
         raw += 8;
-    if (strlen(raw) >= sizeof(buf))
-        return;
-    strcpy(buf, raw);
+    memmove(buf, raw, strlen(raw) + 1);
     buf[strcspn(buf, "/?#")] = '\0';
     {
         char *at = strrchr(buf, '@');
@@ -188,6 +189,26 @@ static void eg_parse_proxy(void)
     }
     if (res && real_freeaddrinfo)
         real_freeaddrinfo(res);
+}
+
+static void eg_parse_proxy(void)
+{
+    const char *list = getenv("SWARM_EGRESS_PROXY");
+    if (!list || !*list)
+        return;
+    const char *p = list;
+    while (*p && eg_proxy_count < EG_MAX_PROXY_ADDRS) {
+        while (*p == ',' || *p == ' ' || *p == '\t')
+            p++;
+        const char *start = p;
+        while (*p && *p != ',')
+            p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+            end--;
+        if (end > start)
+            eg_parse_one_proxy(start, (size_t)(end - start));
+    }
 }
 
 __attribute__((constructor)) static void eg_init(void)

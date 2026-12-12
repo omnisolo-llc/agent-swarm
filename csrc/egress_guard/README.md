@@ -25,7 +25,7 @@ SWARM_EGRESS_BLOCKED_DOMAINS=broker.example.com,metadata.internal \
 | Variable | Effect |
 | --- | --- |
 | `SWARM_EGRESS_REQUIRE_PROXY=1` | Only `AF_UNIX`/`AF_NETLINK` sockets and the proxy address are reachable; everything else (including DNS on port 53) fails with `EACCES`. |
-| `SWARM_EGRESS_PROXY` | Proxy as `host:port`, `http://host:port[/]` or `[v6]:port`. Host names are resolved once at load time. |
+| `SWARM_EGRESS_PROXY` | Comma-separated proxy endpoints as `host:port`, `http://host:port[/]`, `https://host:port[/]`, or `[v6]:port`. Host names are resolved once at load time. |
 | `SWARM_EGRESS_BLOCKED_DOMAINS` | Comma-separated domains; the domain and all subdomains fail to resolve (`EAI_FAIL` / `HOST_NOT_FOUND`). |
 | `SWARM_EGRESS_ALLOW_PRIVATE_DNS=1` | Outside proxy-required mode, allow port 53 to private resolvers (e.g. cluster DNS). Link-local is never allowed. |
 
