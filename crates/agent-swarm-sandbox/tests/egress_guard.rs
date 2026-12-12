@@ -153,12 +153,14 @@ fn egress_guard_blocks_private_metadata_and_domains() {
     assert_ne!(open.run(&["resolve", "notbroker.example.invalid"]), "EAI_FAIL");
 
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy2 = TcpListener::bind("127.0.0.1:0").unwrap();
     let other = TcpListener::bind("127.0.0.1:0").unwrap();
     let pport = proxy.local_addr().unwrap().port().to_string();
+    let p2port = proxy2.local_addr().unwrap().port().to_string();
     let oport = other.local_addr().unwrap().port().to_string();
     let strict = Guard {
-        so,
-        probe,
+        so: so.clone(),
+        probe: probe.clone(),
         env: vec![
             ("SWARM_EGRESS_REQUIRE_PROXY".into(), "1".into()),
             ("SWARM_EGRESS_PROXY".into(), format!("http://127.0.0.1:{pport}/")),
@@ -169,5 +171,18 @@ fn egress_guard_blocks_private_metadata_and_domains() {
     assert_eq!(strict.run(&["connect", "1.1.1.1", "443"]), "EACCES");
     assert_eq!(strict.run(&["udp", "1.1.1.1", "53"]), "EACCES");
     assert_eq!(strict.run(&["connect", "10.0.0.1", "80"]), "EACCES");
+
+    let multi = Guard {
+        so,
+        probe,
+        env: vec![
+            ("SWARM_EGRESS_REQUIRE_PROXY".into(), "1".into()),
+            ("SWARM_EGRESS_PROXY".into(), format!("https://127.0.0.1:{pport}, 127.0.0.1:{p2port}")),
+        ],
+    };
+    assert_eq!(multi.run(&["connect", "127.0.0.1", &pport]), "OK");
+    assert_eq!(multi.run(&["connect", "127.0.0.1", &p2port]), "OK");
+    assert_eq!(multi.run(&["connect", "127.0.0.1", &oport]), "EACCES");
+    assert_eq!(multi.run(&["connect", "169.254.169.254", "80"]), "EACCES");
     let _ = std::fs::remove_dir_all(&dir);
 }
