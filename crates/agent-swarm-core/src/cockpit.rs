@@ -1,0 +1,469 @@
+//! Cockpit primitives: digest-bound human-only permission gate, command
+//! pattern synthesis, attention states, priority inbox, and queued-message
+//! delivery modes.
+//!
+//! Permission approvals are cryptographically bound to the exact tool input
+//! via [`canonical_tool_input_digest`] and may only be granted by a human
+//! through the UI ([`ApprovalActor::HumanUi`]) presenting the nonce issued
+//! for that request. Background agents and coordinators are always rejected.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use subtle::ConstantTimeEq;
+use thiserror::Error;
+
+fn write_canonical(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_unstable();
+            out.push('{');
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(k.clone()).to_string());
+                out.push(':');
+                write_canonical(&map[k], out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, out);
+            }
+            out.push(']');
+        }
+        scalar => out.push_str(&scalar.to_string()),
+    }
+}
+
+/// Canonical compact JSON with object keys sorted recursively.
+#[must_use]
+pub fn canonical_tool_input_json(value: &Value) -> String {
+    let mut out = String::new();
+    write_canonical(value, &mut out);
+    out
+}
+
+/// Lowercase hex SHA-256 of [`canonical_tool_input_json`]. Key order and
+/// whitespace never change the digest; any value change always does.
+#[must_use]
+pub fn canonical_tool_input_digest(value: &Value) -> String {
+    hex::encode(Sha256::digest(canonical_tool_input_json(value).as_bytes()))
+}
+
+/// Who is attempting to resolve a permission request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ApprovalActor {
+    /// A human acting through the UI, echoing the nonce rendered with the prompt.
+    HumanUi { ui_nonce: String },
+    /// An autonomous background agent (never allowed to approve).
+    BackgroundAgent { agent_id: String },
+    /// A coordinating agent (never allowed to approve).
+    Coordinator { coordinator_id: String },
+}
+
+/// How broadly an approval applies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum PermissionScope {
+    /// Only this exact request.
+    Once,
+    /// This tool for the rest of the session.
+    ForThisSession,
+    /// Commands matching `pattern` (see [`command_matches_pattern`]) forever.
+    Always { pattern: String },
+}
+
+/// A permission prompt awaiting a human decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPermissionRequest {
+    pub request_id: String,
+    pub session_id: String,
+    pub tool_name: String,
+    /// [`canonical_tool_input_digest`] of the tool input shown to the human.
+    pub input_digest: String,
+    /// Shell command, when the tool executes one.
+    pub command: Option<String>,
+    /// Nonce rendered alongside the prompt in the UI.
+    pub ui_nonce: String,
+    pub created_at_ms: u64,
+}
+
+/// Approval submitted for a pending request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionApproval {
+    pub request_id: String,
+    pub actor: ApprovalActor,
+    pub input_digest: String,
+    pub scope: PermissionScope,
+}
+
+/// Grant produced by a successful approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionGrant {
+    pub request_id: String,
+    pub session_id: String,
+    pub tool_name: String,
+    pub input_digest: String,
+    pub scope: PermissionScope,
+}
+
+/// Fail-closed permission gate rejections.
+#[derive(Clone, Debug, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[serde(tag = "error", rename_all = "snake_case")]
+pub enum PermissionGateError {
+    #[error("only a human acting through the UI may resolve permission requests")]
+    NonHumanActor,
+    #[error("UI nonce is missing or empty")]
+    MissingUiNonce,
+    #[error("UI nonce does not match the nonce issued for this request")]
+    UiNonceMismatch,
+    #[error("unknown permission request {0}")]
+    UnknownRequest(String),
+    #[error("duplicate permission request {0}")]
+    DuplicateRequest(String),
+    #[error("approved input digest does not match the pending tool input")]
+    DigestMismatch,
+    #[error("invalid permission request: {0}")]
+    InvalidRequest(String),
+    #[error("refused command pattern: {0}")]
+    RefusedPattern(String),
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+/// Human-only, digest-bound permission gate.
+#[derive(Clone, Debug, Default)]
+pub struct PermissionGate {
+    pending: BTreeMap<String, PendingPermissionRequest>,
+    session_grants: BTreeSet<(String, String)>,
+    always_patterns: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl PermissionGate {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a new pending request.
+    pub fn register(&mut self, request: PendingPermissionRequest) -> Result<(), PermissionGateError> {
+        for (name, v) in [
+            ("request_id", &request.request_id),
+            ("session_id", &request.session_id),
+            ("tool_name", &request.tool_name),
+            ("ui_nonce", &request.ui_nonce),
+        ] {
+            if v.trim().is_empty() {
+                return Err(PermissionGateError::InvalidRequest(format!("{name} is empty")));
+            }
+        }
+        if request.input_digest.len() != 64
+            || !request.input_digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(PermissionGateError::InvalidRequest("input_digest must be lowercase hex sha-256".into()));
+        }
+        if self.pending.contains_key(&request.request_id) {
+            return Err(PermissionGateError::DuplicateRequest(request.request_id));
+        }
+        self.pending.insert(request.request_id.clone(), request);
+        Ok(())
+    }
+
+    /// Pending request lookup.
+    #[must_use]
+    pub fn pending(&self, request_id: &str) -> Option<&PendingPermissionRequest> {
+        self.pending.get(request_id)
+    }
+
+    /// Number of pending requests.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn authorize(
+        &self,
+        request_id: &str,
+        actor: &ApprovalActor,
+    ) -> Result<&PendingPermissionRequest, PermissionGateError> {
+        let ApprovalActor::HumanUi { ui_nonce } = actor else {
+            return Err(PermissionGateError::NonHumanActor);
+        };
+        if ui_nonce.trim().is_empty() {
+            return Err(PermissionGateError::MissingUiNonce);
+        }
+        let req =
+            self.pending.get(request_id).ok_or_else(|| PermissionGateError::UnknownRequest(request_id.to_owned()))?;
+        if !ct_eq(ui_nonce, &req.ui_nonce) {
+            return Err(PermissionGateError::UiNonceMismatch);
+        }
+        Ok(req)
+    }
+
+    /// Approve a pending request. On any error the request stays pending.
+    pub fn approve(&mut self, approval: PermissionApproval) -> Result<PermissionGrant, PermissionGateError> {
+        let req = self.authorize(&approval.request_id, &approval.actor)?;
+        if !ct_eq(&approval.input_digest, &req.input_digest) {
+            return Err(PermissionGateError::DigestMismatch);
+        }
+        if let PermissionScope::Always { pattern } = &approval.scope {
+            if is_dangerous_command_pattern(pattern) {
+                return Err(PermissionGateError::RefusedPattern(pattern.clone()));
+            }
+            if !req.command.as_deref().is_some_and(|c| command_matches_pattern(pattern, c)) {
+                return Err(PermissionGateError::RefusedPattern(format!("{pattern} does not cover the request")));
+            }
+        }
+        let req = self
+            .pending
+            .remove(&approval.request_id)
+            .ok_or(PermissionGateError::UnknownRequest(approval.request_id))?;
+        match &approval.scope {
+            PermissionScope::Once => {}
+            PermissionScope::ForThisSession => {
+                self.session_grants.insert((req.session_id.clone(), req.tool_name.clone()));
+            }
+            PermissionScope::Always { pattern } => {
+                self.always_patterns.entry(req.tool_name.clone()).or_default().insert(pattern.trim().to_owned());
+            }
+        }
+        Ok(PermissionGrant {
+            request_id: req.request_id,
+            session_id: req.session_id,
+            tool_name: req.tool_name,
+            input_digest: req.input_digest,
+            scope: approval.scope,
+        })
+    }
+
+    /// Deny a pending request (same human-only authorization as approval).
+    pub fn deny(
+        &mut self,
+        request_id: &str,
+        actor: &ApprovalActor,
+    ) -> Result<PendingPermissionRequest, PermissionGateError> {
+        self.authorize(request_id, actor)?;
+        self.pending.remove(request_id).ok_or_else(|| PermissionGateError::UnknownRequest(request_id.to_owned()))
+    }
+
+    /// Whether a future call is already covered by a session or pattern grant.
+    #[must_use]
+    pub fn is_preapproved(&self, session_id: &str, tool_name: &str, command: Option<&str>) -> bool {
+        if self.session_grants.contains(&(session_id.to_owned(), tool_name.to_owned())) {
+            return true;
+        }
+        match (command, self.always_patterns.get(tool_name)) {
+            (Some(cmd), Some(patterns)) => patterns.iter().any(|p| command_matches_pattern(p, cmd)),
+            _ => false,
+        }
+    }
+}
+
+const SHELL_METACHARS: &[&str] = &["|", ";", "&", ">", "<", "`", "$(", "${", "\n", "\\"];
+const DANGEROUS_PROGRAMS: &[&str] = &[
+    "rm", "sudo", "su", "doas", "dd", "shred", "mkfs", "chmod", "chown", "eval", "exec", "sh", "bash", "zsh", "fish",
+    "env", "xargs", "kill", "pkill", "killall", "reboot", "shutdown", "find",
+];
+
+/// Why a command could not be generalized into a safe pattern.
+#[derive(Clone, Debug, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandPatternError {
+    #[error("command is empty")]
+    Empty,
+    #[error("compound commands with shell operators cannot be generalized")]
+    ShellOperators,
+    #[error("program {0} is too dangerous to wildcard")]
+    DangerousProgram(String),
+}
+
+fn program_name(token: &str) -> &str {
+    token.rsplit('/').next().unwrap_or(token)
+}
+
+/// Returns `true` for patterns that must never be auto-approved: bare
+/// wildcards, shell operators, or privileged/destructive programs.
+#[must_use]
+pub fn is_dangerous_command_pattern(pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() || SHELL_METACHARS.iter().any(|m| trimmed.contains(m)) {
+        return true;
+    }
+    let Some(first) = trimmed.split_whitespace().next() else { return true };
+    let prog = program_name(first);
+    first.contains('*') || prog.starts_with("mkfs") || DANGEROUS_PROGRAMS.contains(&prog)
+}
+
+/// Generalize a concrete command into a reusable prefix pattern, e.g.
+/// `cargo test -p foo -- --nocapture` -> `cargo test *`.
+pub fn synthesize_command_pattern(command: &str) -> Result<String, CommandPatternError> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err(CommandPatternError::Empty);
+    }
+    if SHELL_METACHARS.iter().any(|m| trimmed.contains(m)) {
+        return Err(CommandPatternError::ShellOperators);
+    }
+    let mut tokens = trimmed.split_whitespace();
+    let program = tokens.next().unwrap_or_default();
+    let mut parts = vec![program];
+    if let Some(sub) = tokens.next() {
+        let is_subcommand = sub.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_uppercase())
+            && sub.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':');
+        if is_subcommand {
+            parts.push(sub);
+        }
+    }
+    parts.push("*");
+    let pattern = parts.join(" ");
+    if is_dangerous_command_pattern(&pattern) {
+        return Err(CommandPatternError::DangerousProgram(program_name(program).to_owned()));
+    }
+    Ok(pattern)
+}
+
+/// Token-prefix match: `cargo test *` matches `cargo test` plus any trailing
+/// arguments; a pattern without a trailing `*` must match exactly. Commands
+/// with shell operators never match a pattern.
+#[must_use]
+pub fn command_matches_pattern(pattern: &str, command: &str) -> bool {
+    if SHELL_METACHARS.iter().any(|m| command.contains(m)) || is_dangerous_command_pattern(pattern) {
+        return false;
+    }
+    let pat: Vec<&str> = pattern.split_whitespace().collect();
+    let cmd: Vec<&str> = command.split_whitespace().collect();
+    match pat.split_last() {
+        Some((&"*", prefix)) => !prefix.is_empty() && cmd.len() >= prefix.len() && cmd[..prefix.len()] == *prefix,
+        Some(_) => pat == cmd,
+        None => false,
+    }
+}
+
+/// Attention ring state rendered per session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionAttentionState {
+    Thinking,
+    RunningTool,
+    NeedsPermission,
+    WaitingForAnswer,
+    Stalled,
+    Completed,
+    Errored,
+}
+
+impl SessionAttentionState {
+    /// Session is blocked on a human.
+    #[must_use]
+    pub const fn needs_human(self) -> bool {
+        matches!(self, Self::NeedsPermission | Self::WaitingForAnswer)
+    }
+
+    /// A turn is in flight (including blocked or stalled turns).
+    #[must_use]
+    pub const fn is_turn_active(self) -> bool {
+        !matches!(self, Self::Completed | Self::Errored)
+    }
+
+    /// Inbox category for this state, if it warrants attention.
+    #[must_use]
+    pub const fn inbox_category(self) -> Option<PriorityInboxCategory> {
+        match self {
+            Self::NeedsPermission => Some(PriorityInboxCategory::PermissionRequest),
+            Self::WaitingForAnswer => Some(PriorityInboxCategory::Question),
+            Self::Stalled | Self::Errored => Some(PriorityInboxCategory::Failure),
+            Self::Completed => Some(PriorityInboxCategory::ReadyForReview),
+            Self::Thinking | Self::RunningTool => None,
+        }
+    }
+}
+
+/// Five priority inbox categories, most urgent first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriorityInboxCategory {
+    PermissionRequest,
+    Question,
+    Failure,
+    ReadyForReview,
+    Informational,
+}
+
+impl PriorityInboxCategory {
+    /// Urgency rank (0 = most urgent).
+    #[must_use]
+    pub const fn urgency_rank(self) -> u8 {
+        match self {
+            Self::PermissionRequest => 0,
+            Self::Question => 1,
+            Self::Failure => 2,
+            Self::ReadyForReview => 3,
+            Self::Informational => 4,
+        }
+    }
+}
+
+/// One inbox entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriorityInboxItem {
+    pub item_id: String,
+    pub session_id: String,
+    pub category: PriorityInboxCategory,
+    pub created_at_ms: u64,
+}
+
+/// Deterministic ranking: category urgency, then longest-waiting, then id.
+pub fn rank_priority_inbox(items: &mut [PriorityInboxItem]) {
+    items.sort_by(|a, b| {
+        a.category
+            .urgency_rank()
+            .cmp(&b.category.urgency_rank())
+            .then(a.created_at_ms.cmp(&b.created_at_ms))
+            .then_with(|| a.item_id.cmp(&b.item_id))
+    });
+}
+
+/// When a message queued by the user is delivered to a working session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedMessageDelivery {
+    /// Inject at the next step boundary (between tool calls) of the active turn.
+    #[default]
+    DeliverOnNextStep,
+    /// Hold until the session is idle.
+    DeliverWhenIdle,
+}
+
+/// Whether a queued message may be delivered now. Messages never satisfy a
+/// pending permission prompt or question; those require explicit UI answers.
+#[must_use]
+pub const fn should_deliver_queued_message(
+    mode: QueuedMessageDelivery,
+    state: SessionAttentionState,
+    at_step_boundary: bool,
+) -> bool {
+    if state.needs_human() {
+        return false;
+    }
+    if !state.is_turn_active() {
+        return true;
+    }
+    matches!(mode, QueuedMessageDelivery::DeliverOnNextStep)
+        && at_step_boundary
+        && matches!(state, SessionAttentionState::Thinking | SessionAttentionState::RunningTool)
+}
+
+#[cfg(test)]
+mod tests;

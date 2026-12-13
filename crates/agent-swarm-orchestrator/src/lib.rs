@@ -11,8 +11,11 @@
 //! * Quota-aware load balancing: sticky session -> capability/tier filter ->
 //!   quota-eligible credential slot + KV-prefix affinity -> least-loaded warm
 //!   slot -> queue, with ordered cross-harness fallback.
+//! * [`lifecycle`] — recovery guards, zero-loss failover, silent overload
+//!   retry, stall detection, warm-cache compaction, keep-alive and rollover.
 
 pub mod config;
+pub mod lifecycle;
 pub mod orchestrator;
 pub mod queue;
 pub mod router;
@@ -21,6 +24,14 @@ pub mod tiered_mode;
 pub mod warm_pool;
 
 pub use config::{OrchestratorConfig, OrchestratorSentinelConfig, WarmPoolSpec};
+pub use lifecycle::{
+    CompactionDecision, CompactionInput, CompactionPlanner, DEFAULT_FAILOVER_SAFETY_MARGIN_TOKENS,
+    DEFAULT_MIN_RETRY_COOLDOWN_MS, FailoverRefusal, FailoverTarget, FailoverTargetRejection, KeepAliveDecision,
+    KeepAliveInput, KeepAlivePauseReason, KeepAlivePolicy, MIN_RECOVERY_TARGET_QUOTA_PCT, OverloadRetryDecision,
+    OverloadRetryPolicy, RecoveryGuardContext, RecoveryGuardRefusal, RolloverDecision, RolloverPolicy, RolloverTrigger,
+    SessionRolloverHandoff, StallDetector, StallStatus, ZeroLossFailoverPlan, build_session_rollover_handoff,
+    check_recovery_guards, plan_zero_loss_failover,
+};
 pub use orchestrator::{MaintenanceReport, PoolStatus, QuotaStatusView, SwarmOrchestrator, SwarmOrchestratorBuilder};
 pub use queue::PriorityQueue;
 pub use router::{RouteDecision, SessionLookup, SessionPolicyRouter};
