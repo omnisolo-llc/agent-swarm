@@ -21,7 +21,7 @@ use agent_swarm_core::{
 use agent_swarm_sandbox::{LeakRedactor, StreamingLeakRedactor};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::time::Duration;
@@ -185,7 +185,7 @@ fn claude_mcp_config_with_env(values: &[Value]) -> Result<(Option<String>, BTree
     if values.is_empty() {
         return Ok((None, BTreeMap::new()));
     }
-    let mut servers = Map::new();
+    let mut servers = BTreeMap::new();
     let mut mcp_env = BTreeMap::new();
     for (srv_idx, server) in parse_mcp_servers(values)?.into_iter().enumerate() {
         let entry = match server.transport {

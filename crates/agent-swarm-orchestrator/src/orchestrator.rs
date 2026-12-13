@@ -1023,6 +1023,11 @@ impl SwarmOrchestrator {
         if !req.harness_chain().iter().any(|h| self.registry.get(h).is_some()) {
             return Err(SwarmError::InvalidRequest(format!("no registered driver for harness `{}`", req.harness)));
         }
+        agent_swarm_sandbox::check_task_delegation_metadata(
+            req.tenant_id.as_deref(),
+            req.task_id.as_str(),
+            &req.metadata,
+        )?;
         let record = Arc::new(TaskRecord::new(req.task_id.clone(), self.cfg.task_event_capacity, redactor.clone()));
         {
             let mut tasks = self.tasks.lock();

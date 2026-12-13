@@ -12,6 +12,7 @@
 //! * [`proxy::SentinelProxy`] — JIT surrogate-token swapping egress proxy.
 //! * [`redact::StreamingLeakRedactor`] — exact-secret + token-pattern redaction.
 
+pub mod cedar_guard;
 pub mod docker;
 pub mod env_guard;
 pub(crate) mod http_client;
@@ -23,6 +24,7 @@ pub mod provider;
 pub mod proxy;
 pub mod redact;
 
+pub use cedar_guard::{AgentGuardScope, DEFAULT_DENIED_PATHS, SandboxCedarGuard, check_task_delegation_metadata};
 pub use docker::{DockerConfig, DockerProvider, DockerResetMode, DockerTransport};
 pub use env_guard::{DEFAULT_AI_SECRET_ENV_KEYS, EnvPolicy, is_forbidden_env_key, validate_image_allowlist};
 pub use k8s::{K8sAgentSandboxProvider, K8sConfig, K8sProxyTarget, K8sSandboxMode, K8sTransport};
