@@ -4,6 +4,7 @@ use crate::config::OrchestratorConfig;
 use crate::queue::PriorityQueue;
 use crate::router::{RouteDecision, SessionLookup, SessionPolicyRouter};
 use crate::task::{TaskHandle, TaskRecord, TaskSnapshot};
+use crate::tiered_mode::{OrchestratorModeConfig, TieredTaskDispatcher};
 use crate::warm_pool::{SlotRecord, SlotSnapshot, SlotState, WarmPoolManager, WorkspaceKey};
 use agent_swarm_core::{
     FenceCounter, FenceToken, HarnessKind, IsolationMode, LossReport, NetworkMode, PayerMode, ProcessSpec, Result,
@@ -107,6 +108,7 @@ pub struct SwarmOrchestratorBuilder {
     providers: Vec<Arc<dyn SandboxProvider>>,
     auth_pool: Option<Arc<AuthPool>>,
     ledger: Option<Arc<UsageLedger>>,
+    tiered_dispatcher: Option<Arc<TieredTaskDispatcher>>,
     config: OrchestratorConfig,
 }
 
@@ -136,6 +138,13 @@ impl SwarmOrchestratorBuilder {
     #[must_use]
     pub fn ledger(mut self, ledger: Arc<UsageLedger>) -> Self {
         self.ledger = Some(ledger);
+        self
+    }
+
+    /// Tiered model & reset-scheduler dispatcher.
+    #[must_use]
+    pub fn tiered_dispatcher(mut self, dispatcher: Arc<TieredTaskDispatcher>) -> Self {
+        self.tiered_dispatcher = Some(dispatcher);
         self
     }
 
@@ -217,6 +226,13 @@ impl SwarmOrchestratorBuilder {
             providers,
             auth_pool,
             ledger: self.ledger.unwrap_or_else(|| Arc::new(UsageLedger::new())),
+            tiered_dispatcher: self.tiered_dispatcher.unwrap_or_else(|| {
+                Arc::new(TieredTaskDispatcher::new(
+                    agent_swarm_quota::ModelCatalog::default(),
+                    OrchestratorModeConfig::default(),
+                    Vec::new(),
+                ))
+            }),
             metrics: Arc::new(MetricsRegistry::default()),
             state: Arc::new(Mutex::new(State::default())),
             tasks: Mutex::new(Tasks::default()),
@@ -244,6 +260,7 @@ pub struct SwarmOrchestrator {
     providers: Vec<Arc<dyn SandboxProvider>>,
     auth_pool: Arc<AuthPool>,
     ledger: Arc<UsageLedger>,
+    tiered_dispatcher: Arc<TieredTaskDispatcher>,
     kv: KvPrefixRouter,
     metrics: Arc<MetricsRegistry>,
     state: Arc<Mutex<State>>,
@@ -2682,6 +2699,11 @@ impl SwarmOrchestrator {
     /// Quota status.
     pub fn quota_status(&self) -> QuotaStatusView {
         QuotaStatusView { auth_slots: self.auth_pool.status(now_ms()), ledger: self.ledger.snapshot() }
+    }
+
+    /// Tiered model selector, orchestrator-mode workflow planner, and reset scheduler.
+    pub fn tiered_dispatcher(&self) -> &Arc<TieredTaskDispatcher> {
+        &self.tiered_dispatcher
     }
 
     /// Prometheus text exposition.

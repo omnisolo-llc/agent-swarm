@@ -6,8 +6,11 @@ use agent_swarm_harnesses::{
     AcpV1Config, AcpV1Driver, ClaudeCodeConfig, ClaudeCodeDriver, CodexConfig, CodexDriver, HarnessRegistry,
     OpenCodeDriver,
 };
-use agent_swarm_orchestrator::{OrchestratorConfig, OrchestratorSentinelConfig, SwarmOrchestrator, WarmPoolSpec};
-use agent_swarm_quota::{AuthPool, AuthSlot, BudgetScope, PoolStrategy, UsageLedger};
+use agent_swarm_orchestrator::{
+    OrchestratorConfig, OrchestratorModeConfig, OrchestratorSentinelConfig, SwarmOrchestrator, TieredTaskDispatcher,
+    WarmPoolSpec,
+};
+use agent_swarm_quota::{AuthPool, AuthSlot, BudgetScope, ModelCatalog, PlanQuotaBucket, PoolStrategy, UsageLedger};
 use agent_swarm_sandbox::{
     DockerConfig, DockerProvider, K8sAgentSandboxProvider, K8sConfig, LocalProcessConfig, LocalProcessProvider,
     MicroVmConfig, MicroVmProvider, TierPolicy,
@@ -127,6 +130,20 @@ pub struct BudgetEntry {
     pub micro_usd: u64,
 }
 
+/// Model tiering (`L1`..`L4`), Orchestrator Mode, and multi-plan bucket config.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelTieringConfig {
+    /// Intelligence-indexed model catalog (defaults to Artificial Analysis Intelligence Index v5).
+    #[serde(default)]
+    pub catalog: ModelCatalog,
+    /// Role-to-tier orchestrator mode rules and reset scheduler settings.
+    #[serde(default)]
+    pub orchestrator_mode: OrchestratorModeConfig,
+    /// Initial subscription / API plan quota buckets.
+    #[serde(default)]
+    pub plan_buckets: Vec<PlanQuotaBucket>,
+}
+
 /// Whole daemon configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonConfig {
@@ -182,6 +199,9 @@ pub struct DaemonConfig {
     /// Grace window (ms) after sending cooperative cancel before force-closing a wedged session.
     #[serde(default)]
     pub cancel_grace_ms: Option<u64>,
+    /// Optional 4-tier model catalog, Orchestrator Mode, and multi-plan quota buckets.
+    #[serde(default)]
+    pub model_tiering: Option<ModelTieringConfig>,
 }
 
 fn default_harnesses() -> Vec<HarnessEntry> {
@@ -208,6 +228,7 @@ impl Default for DaemonConfig {
             enable_local_provider: None,
             max_sessions_per_shared_sandbox: None,
             cancel_grace_ms: None,
+            model_tiering: None,
         }
     }
 }
@@ -300,6 +321,13 @@ impl DaemonConfig {
             .auth_pool(Arc::new(self.auth_pool()?))
             .ledger(Arc::new(ledger))
             .config(cfg);
+        if let Some(mt) = &self.model_tiering {
+            builder = builder.tiered_dispatcher(Arc::new(TieredTaskDispatcher::new(
+                mt.catalog.clone(),
+                mt.orchestrator_mode.clone(),
+                mt.plan_buckets.clone(),
+            )));
+        }
 
         let has_remote = self.docker.is_some() || self.k8s.is_some() || self.microvm.is_some();
         if self.enable_local_provider.unwrap_or(!has_remote) {

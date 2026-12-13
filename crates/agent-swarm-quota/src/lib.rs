@@ -23,10 +23,12 @@ pub mod congestion;
 pub mod frames;
 pub mod ledger;
 pub mod metrics;
+pub mod model_tiers;
 pub mod oauth_profiles;
 pub mod pool;
 pub mod pool_routing;
 pub mod readers;
+pub mod reset_scheduler;
 pub mod router;
 pub mod time_parse;
 pub mod tokenomics;
@@ -60,6 +62,11 @@ pub use frames::{
 };
 pub use ledger::{BudgetScope, LedgerEntry, RateCard, Reservation, ScopeSnapshot, TokenCounts, UsageLedger};
 pub use metrics::{MetricsRegistry, render_prometheus};
+pub use model_tiers::{
+    BucketUtilizationReport, ModelCatalog, ModelCostBasis, ModelSpec, ModelTier, PlanQuotaBucket,
+    PlanUtilizationSummary, TierFallbackDirection, TierRoutingStrategy, TierScoreThresholds, TierSelectionDecision,
+    TierSelectionPolicy, TieredModelCandidate, compute_plan_utilization, select_tiered_model,
+};
 pub use oauth_profiles::{
     CachedRefreshFailure, OAuthTokenMetadata, RefreshBackoffCache, TokenFileFingerprint, inspect_oauth_token_file,
     inspect_oauth_token_json, inspect_oauth_token_value, token_file_fingerprint,
@@ -78,6 +85,10 @@ pub use readers::{
     extract_claude_cached_quota, group_matches_model, normalize_quota_window_label, parse_claude_transcript_quota,
     parse_codex_rate_limits_json, parse_summary_and_models_quota, parse_summary_and_models_quota_for_agent,
     read_claude_quota, read_codex_quota,
+};
+pub use reset_scheduler::{
+    BucketResetState, ExhaustionDisposition, ExhaustionEvent, QuotaResetScheduler, ResetPrewarmConfig,
+    ScheduledQuotaAction,
 };
 pub use router::{FallbackChain, KvPrefixRouter};
 pub use tokenomics::{
