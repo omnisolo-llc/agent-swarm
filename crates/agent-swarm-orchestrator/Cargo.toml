@@ -12,10 +12,12 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+agent-swarm-client.workspace = true
 agent-swarm-core.workspace = true
 agent-swarm-harnesses.workspace = true
 agent-swarm-quota.workspace = true
 agent-swarm-sandbox.workspace = true
+async-trait.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,8 +26,11 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
+agent-swarm-proto.workspace = true
+axum.workspace = true
+bytes.workspace = true
 libc.workspace = true
+prost.workspace = true
 tempfile.workspace = true
 
 [lints]

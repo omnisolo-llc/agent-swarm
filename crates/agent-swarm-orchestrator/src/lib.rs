@@ -14,6 +14,7 @@
 //! * [`lifecycle`] — recovery guards, zero-loss failover, silent overload
 //!   retry, stall detection, warm-cache compaction, keep-alive and rollover.
 
+pub mod burst;
 pub mod config;
 pub mod lifecycle;
 pub mod orchestrator;
@@ -23,6 +24,10 @@ pub mod task;
 pub mod tiered_mode;
 pub mod warm_pool;
 
+pub use burst::{
+    BurstDecision, BurstDispatchOutcome, BurstPolicy, BurstReason, BurstTarget, ElasticBurstController, LocalPressure,
+    RedactedBurstTask, RemoteSwarmBurstTarget, burst_redactor, redact_task_for_burst,
+};
 pub use config::{OrchestratorConfig, OrchestratorSentinelConfig, WarmPoolSpec};
 pub use lifecycle::{
     CompactionDecision, CompactionInput, CompactionPlanner, DEFAULT_FAILOVER_SAFETY_MARGIN_TOKENS,
