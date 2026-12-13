@@ -58,16 +58,40 @@ dependencies = [
 ]
 
 [[package]]
-name = "agent-swarm-orchestrator"
+name = "agent-swarm-memory"
 version = "0.3.0"
 dependencies = [
  "agent-swarm-core",
+ "agent-swarm-sandbox",
+ "async-trait",
+ "hex",
+ "parking_lot",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "agent-swarm-orchestrator"
+version = "0.3.0"
+dependencies = [
+ "agent-swarm-client",
+ "agent-swarm-core",
  "agent-swarm-harnesses",
+ "agent-swarm-proto",
  "agent-swarm-quota",
  "agent-swarm-sandbox",
  "async-trait",
+ "axum",
+ "bytes",
  "libc",
  "parking_lot",
+ "prost",
  "serde",
  "serde_json",
  "tempfile",

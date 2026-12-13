@@ -32,6 +32,7 @@ pub mod sandbox;
 pub mod task;
 pub mod time;
 pub mod worktree;
+pub mod worktree_batch;
 
 pub use capsule::{CapsuleTurn, ImportMode, LossReport, SessionCapsule, TurnRole};
 pub use checkpoint::{
@@ -80,4 +81,9 @@ pub use time::now_ms;
 pub use worktree::{
     ProvisionedWorktree, SparseCheckoutMode, WorktreeConfig, WorktreeLocationMode, is_sensitive_worktree_include,
     resolve_worktree_path, sanitize_worktree_component, validate_worktree_include_path,
+};
+pub use worktree_batch::{
+    DirtyStatus, MAX_SLOTS_PER_REPO, MAX_TOTAL_SLOTS, MIN_SLOTS_PER_REPO, MIN_TOTAL_SLOTS, ReleasePolicy,
+    WorktreeBackend, WorktreeBatchConfig, WorktreeBatchManager, WorktreeSlot, WorktreeSlotRequest,
+    parse_git_porcelain_dirty, parse_jj_status_dirty,
 };
