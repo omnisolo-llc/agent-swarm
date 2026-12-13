@@ -96,7 +96,8 @@ impl EnvPolicy {
 
     /// Whether `key` is permitted into a sandbox by this policy.
     pub fn permits(&self, key: &str) -> bool {
-        if self.is_forbidden(key) {
+        let forbidden = self.is_forbidden(key);
+        if !crate::cedar_guard::check_default_secret(key, forbidden) {
             return false;
         }
         if !self.ai_keys_only {
@@ -230,6 +231,8 @@ pub fn validate_read_only_mount(mount: &ReadOnlyMount) -> Result<()> {
     {
         return Err(SwarmError::InvalidRequest(format!("invalid read-only mount guest path `{guest}`")));
     }
+    crate::cedar_guard::check_default_mount_path(&host_str)?;
+    crate::cedar_guard::check_default_mount_path(guest)?;
     Ok(())
 }
 

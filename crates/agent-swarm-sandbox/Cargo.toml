@@ -17,6 +17,7 @@ async-trait.workspace = true
 base64.workspace = true
 httparse = "1"
 libc.workspace = true
+omni-policy.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
 serde.workspace = true

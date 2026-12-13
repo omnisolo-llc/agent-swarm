@@ -242,13 +242,19 @@ for path in repo_files:
 
 # 7. Cargo SPDX permissive license check via `cargo metadata`
 ALLOWED_LICENSES = {
-    "MIT",
+    "0BSD",
     "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
     "ISC",
-    "Zlib",
+    "MIT",
+    "MIT-0",
     "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
 }
 
 def tokenize_spdx(expr: str):

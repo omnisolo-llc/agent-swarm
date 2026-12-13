@@ -285,9 +285,8 @@ impl EgressPolicy {
             return Err(SwarmError::EgressBlocked(format!("host `{h}` matches blocked domain `{d}`")));
         }
         if let Some(allow) = &self.allowed_hosts {
-            if !allow.iter().any(|a| domain_matches(&h, a)) {
-                return Err(SwarmError::EgressBlocked(format!("host `{h}` is not in the egress allowlist")));
-            }
+            let matched = allow.iter().any(|a| domain_matches(&h, a));
+            crate::cedar_guard::check_default_egress(&h, matched)?;
         }
         Ok(())
     }
