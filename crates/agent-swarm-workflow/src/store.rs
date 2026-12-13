@@ -1,0 +1,480 @@
+//! Persistent, lease-locked shared task queue backed by SQLite (`rusqlite`).
+
+use std::path::Path;
+
+use parking_lot::Mutex;
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::dag::TaskDag;
+use crate::error::{Result, WorkflowError};
+
+/// Lifecycle state of a queued task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    /// Waiting for dependencies and/or an agent.
+    Pending,
+    /// Leased to an agent.
+    InProgress,
+    /// Finished successfully.
+    Completed,
+    /// Failed permanently.
+    Failed,
+    /// Cancelled because an upstream dependency failed.
+    Cancelled,
+}
+
+impl TaskStatus {
+    /// Stable string stored in SQLite.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "pending" => Self::Pending,
+            "in_progress" => Self::InProgress,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            _ => return None,
+        })
+    }
+}
+
+/// Full persisted state of one task.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskRecord {
+    /// Task id.
+    pub task_id: String,
+    /// Owning plan id.
+    pub plan_id: String,
+    /// Title.
+    pub title: String,
+    /// Description.
+    pub description: String,
+    /// Priority (higher first).
+    pub priority: u8,
+    /// Current status.
+    pub status: TaskStatus,
+    /// Dependency task ids.
+    pub dependencies: Vec<String>,
+    /// Opaque payload.
+    pub payload: Value,
+    /// Required agent role, if any.
+    pub required_role: Option<String>,
+    /// Current lease holder.
+    pub assigned_agent_id: Option<String>,
+    /// Lease expiry (epoch ms) while in progress.
+    pub lease_expires_at_ms: Option<i64>,
+    /// Number of claims made so far.
+    pub attempt: u32,
+    /// Maximum claims before the task fails permanently.
+    pub max_attempts: u32,
+    /// Result recorded on completion.
+    pub result: Option<Value>,
+    /// Last error text.
+    pub error_text: Option<String>,
+}
+
+/// A task returned from a successful claim (status is `InProgress`, lease fields set).
+pub type ClaimedTask = TaskRecord;
+
+/// Per-status task counts for a plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanProgress {
+    /// Plan id.
+    pub plan_id: String,
+    /// Total tasks.
+    pub total: u32,
+    /// Pending tasks.
+    pub pending: u32,
+    /// In-progress tasks.
+    pub in_progress: u32,
+    /// Completed tasks.
+    pub completed: u32,
+    /// Failed tasks.
+    pub failed: u32,
+    /// Cancelled tasks.
+    pub cancelled: u32,
+}
+
+impl PlanProgress {
+    /// True when no task is pending or in progress any more.
+    pub fn is_finished(&self) -> bool {
+        self.pending == 0 && self.in_progress == 0
+    }
+
+    /// True when every task completed successfully.
+    pub fn is_success(&self) -> bool {
+        self.total > 0 && self.completed == self.total
+    }
+}
+
+/// Storage-agnostic shared task queue contract. All timestamps are epoch milliseconds
+/// supplied by the caller so behaviour is deterministic and testable.
+pub trait TaskQueueStore: Send + Sync {
+    /// Atomically validates and persists every task of `dag`.
+    fn enqueue_plan(&self, dag: &TaskDag, now_ms: i64) -> Result<()>;
+    /// Claims the highest-priority ready task (any role), or reclaims an expired lease.
+    fn claim_next_ready(&self, agent_id: &str, lease_ttl_ms: i64, now_ms: i64) -> Result<Option<ClaimedTask>>;
+    /// Like `claim_next_ready` but only tasks with no required role or exactly `role`.
+    fn claim_next_ready_for_role(
+        &self,
+        agent_id: &str,
+        role: &str,
+        lease_ttl_ms: i64,
+        now_ms: i64,
+    ) -> Result<Option<ClaimedTask>>;
+    /// Extends the lease (never shortens it); returns the new expiry.
+    fn heartbeat_lease(&self, task_id: &str, agent_id: &str, extend_ms: i64, now_ms: i64) -> Result<i64>;
+    /// Marks the task completed with `result`.
+    fn complete_task(&self, task_id: &str, agent_id: &str, result: &Value, now_ms: i64) -> Result<()>;
+    /// Records a failure; retryable failures requeue until `max_attempts`. Returns the new status.
+    fn fail_task(&self, task_id: &str, agent_id: &str, err: &str, retryable: bool, now_ms: i64) -> Result<TaskStatus>;
+    /// Aggregated progress for a plan.
+    fn plan_progress(&self, plan_id: &str) -> Result<PlanProgress>;
+    /// Reads one task.
+    fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>>;
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS workflow_plans (
+    plan_id TEXT PRIMARY KEY,
+    task_count INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workflow_tasks (
+    task_id TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL REFERENCES workflow_plans(plan_id),
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    priority INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending','in_progress','completed','failed','cancelled')),
+    dependencies_json TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    required_role TEXT,
+    assigned_agent_id TEXT,
+    lease_expires_at_ms INTEGER,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL,
+    result_json TEXT,
+    error_text TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_tasks_claim ON workflow_tasks(status, priority DESC);
+CREATE INDEX IF NOT EXISTS idx_workflow_tasks_plan ON workflow_tasks(plan_id);
+";
+
+const COLS: &str = "task_id, plan_id, title, description, priority, status, dependencies_json, \
+    payload_json, required_role, assigned_agent_id, lease_expires_at_ms, attempt, max_attempts, \
+    result_json, error_text";
+
+const SELECT_CLAIMABLE: &str = "SELECT t.task_id FROM workflow_tasks t
+    WHERE (?2 IS NULL OR t.required_role IS NULL OR t.required_role = ?2)
+      AND ((t.status = 'pending' AND NOT EXISTS (
+              SELECT 1 FROM json_each(t.dependencies_json) d
+              JOIN workflow_tasks p ON p.task_id = d.value WHERE p.status <> 'completed'))
+           OR (t.status = 'in_progress' AND t.lease_expires_at_ms <= ?1))
+    ORDER BY t.priority DESC, t.created_at_ms ASC, t.rowid ASC LIMIT 1";
+
+fn conv_err<E: std::error::Error + Send + Sync + 'static>(idx: usize, e: E) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+}
+
+fn opt_json(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<Value>> {
+    let text: Option<String> = row.get(idx)?;
+    text.map(|t| serde_json::from_str(&t).map_err(|e| conv_err(idx, e))).transpose()
+}
+
+fn row_to_record(row: &Row<'_>) -> rusqlite::Result<TaskRecord> {
+    let status: String = row.get(5)?;
+    let deps: String = row.get(6)?;
+    let payload: String = row.get(7)?;
+    Ok(TaskRecord {
+        task_id: row.get(0)?,
+        plan_id: row.get(1)?,
+        title: row.get(2)?,
+        description: row.get(3)?,
+        priority: row.get(4)?,
+        status: TaskStatus::parse(&status)
+            .ok_or_else(|| conv_err(5, std::io::Error::new(std::io::ErrorKind::InvalidData, "unknown task status")))?,
+        dependencies: serde_json::from_str(&deps).map_err(|e| conv_err(6, e))?,
+        payload: serde_json::from_str(&payload).map_err(|e| conv_err(7, e))?,
+        required_role: row.get(8)?,
+        assigned_agent_id: row.get(9)?,
+        lease_expires_at_ms: row.get(10)?,
+        attempt: row.get(11)?,
+        max_attempts: row.get(12)?,
+        result: opt_json(row, 13)?,
+        error_text: row.get(14)?,
+    })
+}
+
+fn is_busy(err: &rusqlite::Error) -> bool {
+    matches!(err.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
+}
+
+/// Production [`TaskQueueStore`] on a real SQLite database (file or `:memory:`).
+///
+/// Every mutation runs in a `BEGIN IMMEDIATE` transaction, so claims are atomic both across
+/// threads sharing one store and across separate connections/processes on the same file.
+pub struct SqliteTaskQueueStore {
+    conn: Mutex<Connection>,
+    default_max_attempts: u32,
+}
+
+impl SqliteTaskQueueStore {
+    /// Opens (creating if needed) a database file in WAL mode.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::init(Connection::open(path)?)
+    }
+
+    /// Opens a private in-memory database.
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; \
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn: Mutex::new(conn), default_max_attempts: 3 })
+    }
+
+    /// Sets the `max_attempts` stamped on tasks enqueued from now on (minimum 1).
+    pub fn with_max_attempts(mut self, max_attempts: u32) -> Self {
+        self.default_max_attempts = max_attempts.max(1);
+        self
+    }
+
+    fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.conn.lock();
+        let tx = Transaction::new(&mut conn, TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    fn claim(&self, agent_id: &str, role: Option<&str>, lease_ttl_ms: i64, now_ms: i64) -> Result<Option<ClaimedTask>> {
+        if agent_id.trim().is_empty() || lease_ttl_ms <= 0 {
+            return Err(WorkflowError::InvalidArgument("agent_id must be non-empty and lease_ttl_ms positive".into()));
+        }
+        let outcome = self.write(|tx| {
+            tx.execute(
+                "UPDATE workflow_tasks SET status = 'failed', assigned_agent_id = NULL, \
+                 lease_expires_at_ms = NULL, error_text = 'lease expired on final attempt', \
+                 updated_at_ms = ?1 WHERE status = 'in_progress' AND lease_expires_at_ms <= ?1 \
+                 AND attempt >= max_attempts",
+                params![now_ms],
+            )?;
+            cascade_cancel(tx, now_ms)?;
+            let id: Option<String> = tx.query_row(SELECT_CLAIMABLE, params![now_ms, role], |r| r.get(0)).optional()?;
+            let Some(id) = id else { return Ok(None) };
+            tx.execute(
+                "UPDATE workflow_tasks SET status = 'in_progress', assigned_agent_id = ?1, \
+                 lease_expires_at_ms = ?2, attempt = attempt + 1, error_text = NULL, \
+                 updated_at_ms = ?3 WHERE task_id = ?4",
+                params![agent_id, now_ms.saturating_add(lease_ttl_ms), now_ms, id],
+            )?;
+            read_task(tx, &id)
+        });
+        match outcome {
+            Err(WorkflowError::Storage(e)) if is_busy(&e) => Ok(None),
+            other => other,
+        }
+    }
+}
+
+fn read_task(conn: &Connection, task_id: &str) -> Result<Option<TaskRecord>> {
+    Ok(conn
+        .query_row(&format!("SELECT {COLS} FROM workflow_tasks WHERE task_id = ?1"), params![task_id], row_to_record)
+        .optional()?)
+}
+
+/// Cancels pending tasks whose dependency failed or was cancelled, transitively.
+fn cascade_cancel(tx: &Transaction<'_>, now_ms: i64) -> Result<()> {
+    while tx.execute(
+        "UPDATE workflow_tasks SET status = 'cancelled', updated_at_ms = ?1, \
+         error_text = 'upstream dependency failed or was cancelled' WHERE status = 'pending' \
+         AND EXISTS (SELECT 1 FROM json_each(workflow_tasks.dependencies_json) d \
+         JOIN workflow_tasks p ON p.task_id = d.value WHERE p.status IN ('failed','cancelled'))",
+        params![now_ms],
+    )? > 0
+    {}
+    Ok(())
+}
+
+/// Verifies `agent_id` currently holds the lease on `task_id`; returns `(attempt, max_attempts)`.
+fn require_holder(tx: &Transaction<'_>, task_id: &str, agent_id: &str) -> Result<(u32, u32)> {
+    let row: Option<(String, Option<String>, u32, u32)> = tx
+        .query_row(
+            "SELECT status, assigned_agent_id, attempt, max_attempts FROM workflow_tasks \
+             WHERE task_id = ?1",
+            params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    match row {
+        None => Err(WorkflowError::NotFound(format!("task {task_id}"))),
+        Some((status, Some(holder), attempt, max)) if status == "in_progress" && holder == agent_id => {
+            Ok((attempt, max))
+        }
+        Some(_) => Err(WorkflowError::NotLeaseHolder { task_id: task_id.to_owned(), agent_id: agent_id.to_owned() }),
+    }
+}
+
+impl TaskQueueStore for SqliteTaskQueueStore {
+    fn enqueue_plan(&self, dag: &TaskDag, now_ms: i64) -> Result<()> {
+        dag.validate()?;
+        let max_attempts = self.default_max_attempts;
+        self.write(|tx| {
+            let plan_id = dag.plan_id();
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workflow_plans WHERE plan_id = ?1)",
+                params![plan_id],
+                |r| r.get(0),
+            )?;
+            if exists {
+                return Err(WorkflowError::DuplicatePlan(plan_id.to_owned()));
+            }
+            tx.execute(
+                "INSERT INTO workflow_plans (plan_id, task_count, created_at_ms) VALUES (?1, ?2, ?3)",
+                params![plan_id, dag.len() as i64, now_ms],
+            )?;
+            // Authoring order doubles as the deterministic tie-break between equal priorities.
+            for t in dag.tasks() {
+                let id = &t.task_id;
+                let taken: bool =
+                    tx.query_row("SELECT EXISTS(SELECT 1 FROM workflow_tasks WHERE task_id = ?1)", params![id], |r| {
+                        r.get(0)
+                    })?;
+                if taken {
+                    return Err(WorkflowError::DuplicateTask(id.clone()));
+                }
+                tx.execute(
+                    "INSERT INTO workflow_tasks (task_id, plan_id, title, description, priority, \
+                     status, dependencies_json, payload_json, required_role, max_attempts, \
+                     created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, \
+                     ?8, ?9, ?10, ?10)",
+                    params![
+                        t.task_id,
+                        plan_id,
+                        t.title,
+                        t.description,
+                        t.priority,
+                        serde_json::to_string(&t.dependencies)?,
+                        serde_json::to_string(&t.payload)?,
+                        t.required_role,
+                        max_attempts,
+                        now_ms
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn claim_next_ready(&self, agent_id: &str, lease_ttl_ms: i64, now_ms: i64) -> Result<Option<ClaimedTask>> {
+        self.claim(agent_id, None, lease_ttl_ms, now_ms)
+    }
+
+    fn claim_next_ready_for_role(
+        &self,
+        agent_id: &str,
+        role: &str,
+        lease_ttl_ms: i64,
+        now_ms: i64,
+    ) -> Result<Option<ClaimedTask>> {
+        self.claim(agent_id, Some(role), lease_ttl_ms, now_ms)
+    }
+
+    fn heartbeat_lease(&self, task_id: &str, agent_id: &str, extend_ms: i64, now_ms: i64) -> Result<i64> {
+        if extend_ms <= 0 {
+            return Err(WorkflowError::InvalidArgument("extend_ms must be positive".into()));
+        }
+        self.write(|tx| {
+            require_holder(tx, task_id, agent_id)?;
+            Ok(tx.query_row(
+                "UPDATE workflow_tasks SET lease_expires_at_ms = MAX(lease_expires_at_ms, ?1), \
+                 updated_at_ms = ?2 WHERE task_id = ?3 RETURNING lease_expires_at_ms",
+                params![now_ms.saturating_add(extend_ms), now_ms, task_id],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    fn complete_task(&self, task_id: &str, agent_id: &str, result: &Value, now_ms: i64) -> Result<()> {
+        let text = serde_json::to_string(result)?;
+        self.write(|tx| {
+            require_holder(tx, task_id, agent_id)?;
+            tx.execute(
+                "UPDATE workflow_tasks SET status = 'completed', result_json = ?1, \
+                 lease_expires_at_ms = NULL, error_text = NULL, updated_at_ms = ?2 \
+                 WHERE task_id = ?3",
+                params![text, now_ms, task_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn fail_task(&self, task_id: &str, agent_id: &str, err: &str, retryable: bool, now_ms: i64) -> Result<TaskStatus> {
+        self.write(|tx| {
+            let (attempt, max) = require_holder(tx, task_id, agent_id)?;
+            let status = if retryable && attempt < max { TaskStatus::Pending } else { TaskStatus::Failed };
+            tx.execute(
+                "UPDATE workflow_tasks SET status = ?1, assigned_agent_id = NULL, \
+                 lease_expires_at_ms = NULL, error_text = ?2, updated_at_ms = ?3 \
+                 WHERE task_id = ?4",
+                params![status.as_str(), err, now_ms, task_id],
+            )?;
+            if status == TaskStatus::Failed {
+                cascade_cancel(tx, now_ms)?;
+            }
+            Ok(status)
+        })
+    }
+
+    fn plan_progress(&self, plan_id: &str) -> Result<PlanProgress> {
+        let conn = self.conn.lock();
+        let exists: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM workflow_plans WHERE plan_id = ?1)", params![plan_id], |r| {
+                r.get(0)
+            })?;
+        if !exists {
+            return Err(WorkflowError::NotFound(format!("plan {plan_id}")));
+        }
+        let mut progress = PlanProgress { plan_id: plan_id.to_owned(), ..PlanProgress::default() };
+        let mut stmt =
+            conn.prepare("SELECT status, COUNT(*) FROM workflow_tasks WHERE plan_id = ?1 GROUP BY status")?;
+        let rows = stmt.query_map(params![plan_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?;
+        for row in rows {
+            let (status, n) = row?;
+            progress.total += n;
+            match TaskStatus::parse(&status) {
+                Some(TaskStatus::Pending) => progress.pending = n,
+                Some(TaskStatus::InProgress) => progress.in_progress = n,
+                Some(TaskStatus::Completed) => progress.completed = n,
+                Some(TaskStatus::Failed) => progress.failed = n,
+                Some(TaskStatus::Cancelled) => progress.cancelled = n,
+                None => {}
+            }
+        }
+        Ok(progress)
+    }
+
+    fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>> {
+        read_task(&self.conn.lock(), task_id)
+    }
+}

@@ -10,6 +10,7 @@ members = [
     "crates/agent-swarm-sandbox",
     "crates/agent-swarm-orchestrator",
     "crates/agent-swarm-server",
+    "crates/agent-swarm-workflow",
 ]
 exclude = []
 
@@ -35,6 +36,7 @@ agent-swarm-quota = { path = "crates/agent-swarm-quota", version = "0.3.0" }
 agent-swarm-room = { path = "crates/agent-swarm-room", version = "0.3.0" }
 agent-swarm-sandbox = { path = "crates/agent-swarm-sandbox", version = "0.3.0" }
 agent-swarm-orchestrator = { path = "crates/agent-swarm-orchestrator", version = "0.3.0" }
+agent-swarm-workflow = { path = "crates/agent-swarm-workflow", version = "0.3.0" }
 
 # Third-party (permissive licenses only; see deny.toml)
 async-trait = "0.1"
@@ -50,10 +52,12 @@ hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "client-legacy", "http1"] }
 libc = "0.2"
 parking_lot = "0.12"
+petgraph = { version = "0.8", default-features = false }
 prost = "0.14"
 prost-build = "0.14"
 protox = "0.10"
 regex = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
