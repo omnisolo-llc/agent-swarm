@@ -45,6 +45,7 @@ base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
+hdrhistogram = { version = "7.5", default-features = false }
 hex = "0.4"
 hmac = "0.12"
 http-body-util = "0.1"

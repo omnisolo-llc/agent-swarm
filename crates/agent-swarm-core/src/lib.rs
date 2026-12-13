@@ -13,9 +13,12 @@
 //! * [`SwarmEvent`] — monotonically sequenced streaming frames.
 //! * [`FenceToken`] — monotonic fencing for session ownership.
 //! * [`SwarmError`] — typed, fail-closed errors with stable wire codes.
+//! * [`PermissionGate`] — digest-bound, human-only permission approvals plus
+//!   attention states and priority inbox primitives.
 
 pub mod capsule;
 pub mod checkpoint;
+pub mod cockpit;
 pub mod error;
 pub mod event;
 pub mod harness;
@@ -34,6 +37,13 @@ pub use capsule::{CapsuleTurn, ImportMode, LossReport, SessionCapsule, TurnRole}
 pub use checkpoint::{
     CheckpointError, CheckpointState, DEFAULT_MAX_LINEAGE_DEPTH, ForkOptions, ForkPlan, MAX_SESSION_ID_LEN,
     SessionCheckpoint, SessionCheckpointStore, plan_fork_checkpoint, trace_ancestry, validate_session_id,
+};
+pub use cockpit::{
+    ApprovalActor, CommandPatternError, PendingPermissionRequest, PermissionApproval, PermissionGate,
+    PermissionGateError, PermissionGrant, PermissionScope, PriorityInboxCategory, PriorityInboxItem,
+    QueuedMessageDelivery, SessionAttentionState, canonical_tool_input_digest, canonical_tool_input_json,
+    command_matches_pattern, is_dangerous_command_pattern, rank_priority_inbox, should_deliver_queued_message,
+    synthesize_command_pattern,
 };
 pub use error::{Result, SwarmError};
 pub use event::{EventSequencer, SwarmEvent, SwarmEventKind};

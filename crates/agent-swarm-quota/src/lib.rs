@@ -15,6 +15,8 @@
 //! * [`KvPrefixRouter`] / [`FallbackChain`] — sticky prompt-prefix affinity
 //!   (rendezvous hashing) and ordered harness fallback.
 //! * [`MetricsRegistry`] / [`render_prometheus`] — Prometheus text exposition.
+//! * [`LatencyWindowTracker`] / [`evaluate_latency_switch`] — rolling HDR
+//!   latency triage and same-tier latency auto-switch.
 
 pub mod acp_frames;
 pub mod auto_retry;
@@ -32,6 +34,7 @@ pub mod reset_scheduler;
 pub mod router;
 pub mod time_parse;
 pub mod tokenomics;
+pub mod triage;
 pub mod warmer;
 
 pub use acp_frames::{
@@ -97,6 +100,12 @@ pub use tokenomics::{
     SkillAuditReport, SkillObservation, SkillScope, SkillUsageTier, TagDoctorDryRunReport, apply_tag_doctor_cleanup,
     audit_skills, build_hourly_burn_histogram, compute_cost_kpi_summary, compute_scoped_cost_kpi_summary,
     export_otel_metrics, export_otel_metrics_with_prefix, rank_sessions_by_spend, run_tag_doctor_dry_run,
+};
+pub use triage::{
+    COARSE_BUCKET_MS, DEFAULT_LATENCY_SWITCH_THRESHOLD_MS, FINE_BUCKET_MS, LatencyAutoSwitchPolicy, LatencyKey,
+    LatencyMetric, LatencyPercentiles, LatencyStayReason, LatencySwitchDecision, LatencySwitchInput, LatencySwitchPool,
+    LatencyTrackerConfig, LatencyWindowTracker, RollingWindow, SlownessReport, SlownessThresholds, SlownessVerdict,
+    classify_pool_slowness, evaluate_latency_switch,
 };
 pub use warmer::{
     DEFAULT_ROLLING_WINDOW_MINUTES, DEFAULT_WARMER_PING_COST_MICRO_USD, WarmerConfig, WarmerDecision,
