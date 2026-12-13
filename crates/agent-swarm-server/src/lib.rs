@@ -24,6 +24,7 @@
 
 pub mod config;
 pub mod proto;
+pub mod tiering_routes;
 
 pub use proto::{PROTOBUF_CONTENT_TYPE, pb};
 
@@ -297,6 +298,12 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/sessions/{id}", axum::routing::delete(close_session))
         .route("/v1/pool/status", get(pool_status))
         .route("/v1/quota/status", get(quota_status))
+        .route("/v1/models/tiers", get(tiering_routes::get_model_tiers))
+        .route("/v1/models/select", post(tiering_routes::select_model))
+        .route("/v1/models/plan-workflow", post(tiering_routes::plan_workflow))
+        .route("/v1/models/buckets", post(tiering_routes::update_buckets))
+        .route("/v1/quota/scheduler/tick", post(tiering_routes::scheduler_tick))
+        .route("/v1/quota/scheduler/probe-result", post(tiering_routes::record_probe_result))
         .route("/agent_swarm.v1.AgentSwarmService/SubmitTask", post(rpc_submit_task))
         .route("/agent_swarm.v1.AgentSwarmService/GetTask", post(rpc_get_task))
         .route("/agent_swarm.v1.AgentSwarmService/StreamEvents", post(rpc_stream_events))

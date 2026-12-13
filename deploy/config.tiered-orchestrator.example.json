@@ -1,0 +1,86 @@
+{
+  "harnesses": [
+    { "type": "codex" },
+    { "type": "acp_v1", "program": "/usr/local/bin/agent-acp", "args": ["acp"] }
+  ],
+  "model_tiering": {
+    "orchestrator_mode": {
+      "enabled": true,
+      "default_strategy": "maximize_plan_utilization",
+      "cost_basis": "blended_per_million_tokens",
+      "min_remaining_pct": 1.0,
+      "pre_reset_burst_window_ms": 7200000,
+      "prefer_subscription_over_payg": true,
+      "prefer_cross_family_review": true,
+      "roles": {
+        "planner": { "target_tier": "l4", "fallback": "down_only" },
+        "architect": { "target_tier": "l4", "fallback": "down_only" },
+        "reviewer": { "target_tier": "l3", "fallback": "up_then_down" },
+        "executor": { "target_tier": "l2", "fallback": "up_then_down" },
+        "verifier": { "target_tier": "l2", "fallback": "up_then_down" },
+        "triage": { "target_tier": "l1", "fallback": "up_only" }
+      },
+      "reset_scheduler": {
+        "prewarm_enabled": true,
+        "post_reset_prewarm_delay_ms": 5000,
+        "pre_reset_lead_ms": 0,
+        "probe_interval_ms": 60000,
+        "max_auto_retries": 8,
+        "max_jitter_ms": 3000,
+        "fallback_reset_backoff_ms": 300000
+      }
+    },
+    "plan_buckets": [
+      {
+        "plan_id": "acp-subscription",
+        "bucket_id": "opus",
+        "harness": "acp_v1",
+        "payer": "native_subscription",
+        "models": ["claude-opus-5.5-max", "claude-opus-5.5-medium"],
+        "remaining_pct": 100.0,
+        "window_duration_ms": 18000000,
+        "max_concurrent": 4,
+        "enabled": true
+      },
+      {
+        "plan_id": "acp-subscription",
+        "bucket_id": "neon",
+        "harness": "acp_v1",
+        "payer": "native_subscription",
+        "models": ["gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-4-neon-medium"],
+        "remaining_pct": 100.0,
+        "window_duration_ms": 18000000,
+        "max_concurrent": 4,
+        "enabled": true
+      },
+      {
+        "plan_id": "acp-subscription",
+        "bucket_id": "hydrogen",
+        "harness": "acp_v1",
+        "payer": "native_subscription",
+        "models": ["gemini-4-hydrogen-high", "gemini-4-hydrogen-low"],
+        "remaining_pct": 100.0,
+        "window_duration_ms": 18000000,
+        "max_concurrent": 8,
+        "enabled": true
+      },
+      {
+        "plan_id": "codex-subscription",
+        "bucket_id": "codex-shared",
+        "harness": "codex",
+        "payer": "native_subscription",
+        "models": [
+          "gpt-6.3-astra-xhigh",
+          "gpt-6.3-astra-high",
+          "gpt-6.2-sol-high",
+          "gpt-6.2-sol-medium",
+          "gpt-6-luna-max"
+        ],
+        "remaining_pct": 100.0,
+        "window_duration_ms": 18000000,
+        "max_concurrent": 6,
+        "enabled": true
+      }
+    ]
+  }
+}

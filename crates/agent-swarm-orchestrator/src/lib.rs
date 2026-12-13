@@ -17,6 +17,7 @@ pub mod orchestrator;
 pub mod queue;
 pub mod router;
 pub mod task;
+pub mod tiered_mode;
 pub mod warm_pool;
 
 pub use config::{OrchestratorConfig, OrchestratorSentinelConfig, WarmPoolSpec};
@@ -24,4 +25,8 @@ pub use orchestrator::{MaintenanceReport, PoolStatus, QuotaStatusView, SwarmOrch
 pub use queue::PriorityQueue;
 pub use router::{RouteDecision, SessionLookup, SessionPolicyRouter};
 pub use task::{TaskHandle, TaskSnapshot, TaskState};
+pub use tiered_mode::{
+    OrchestratorModeConfig, OrchestratorPipelinePlan, QuotaLifecycleDriver, QuotaProbeExecutor, RoleTierRule,
+    StageAssignment, TieredTaskDispatcher, WorkflowRole,
+};
 pub use warm_pool::{SlotSnapshot, SlotState, WarmPoolManager};
