@@ -10,6 +10,7 @@ import {
   decodeApiError,
   decodeCancelResponse,
   decodeCloseSessionResponse,
+  decodeMcpServerSpec,
   decodePoolStatus,
   decodeQuotaStatus,
   decodeSessionCapsule,
@@ -22,6 +23,7 @@ import {
   encodeCancelResponse,
   encodeCloseSessionResponse,
   encodeLengthDelimitedFrame,
+  encodeMcpServerSpec,
   encodePoolStatus,
   encodeQuotaStatus,
   encodeSessionCapsule,
@@ -31,7 +33,7 @@ import {
   encodeTaskResult,
   encodeTaskStatusResponse,
 } from "../src/proto.js";
-import type { PoolStatus, QuotaStatus, SessionCapsule, SwarmEvent, TaskResult, TaskStatusResponse } from "../src/types.js";
+import type { McpServerSpec, PoolStatus, QuotaStatus, SessionCapsule, SwarmEvent, TaskResult, TaskStatusResponse } from "../src/types.js";
 
 describe("TypeScript Proto3 Wire Codec", () => {
   it("round-trips TaskRequest with negative int32 priority, optional fields, and sorted maps", () => {
@@ -412,5 +414,90 @@ describe("TypeScript Proto3 Wire Codec", () => {
     const dec = new LengthDelimitedFrameDecoder();
     const decodedEvents = dec.push(new Uint8Array(Buffer.from(framedHex ?? "", "hex"))).map(decodeSwarmEvent);
     expect(decodedEvents).toEqual(events);
+  });
+
+  it("round-trips TaskRequest mcp_servers (http, sse, stdio) and TaskResult tool telemetry with empty-default compatibility", () => {
+    const mcpServers: McpServerSpec[] = [
+      {
+        name: "platform",
+        transport: {
+          type: "http",
+          url: "http://platform-api.example.svc.cluster.local:8501/api/v1/platform/mcp",
+          headers: {
+            Authorization: "Bearer mcp-canary-secret-1234",
+            "X-Tenant": "t1",
+          },
+        },
+      },
+      {
+        name: "events",
+        transport: {
+          type: "sse",
+          url: "https://mcp.example.com/sse",
+          headers: { "X-Api-Key": "sse-canary-secret" },
+        },
+      },
+      {
+        name: "local-tool",
+        transport: {
+          type: "stdio",
+          command: "/usr/local/bin/mcp-helper",
+          args: ["--stdio", "--read-only"],
+          env: { MCP_SECRET: "stdio-canary-secret" },
+        },
+      },
+    ];
+    const req = taskRequest("acp_v1", "inspect market", {
+      mcp_servers: mcpServers,
+    });
+    expect(decodeTaskRequest(encodeTaskRequest(req))).toEqual(req);
+
+    // Empty mcp_servers encodes identically to omitted mcp_servers
+    const reqEmptyMcp = taskRequest("acp_v1", "inspect market", { mcp_servers: [] });
+    const reqOmittedMcp = taskRequest("acp_v1", "inspect market");
+    expect(encodeTaskRequest(reqEmptyMcp)).toEqual(encodeTaskRequest(reqOmittedMcp));
+    expect(decodeTaskRequest(encodeTaskRequest(reqEmptyMcp)).mcp_servers).toBeUndefined();
+
+    // Missing transport rejects fail-closed; invalid transport.type never leaks secrets
+    expect(() => decodeMcpServerSpec(new Uint8Array([0x0a, 0x01, 0x61]))).toThrow(ProtoDecodeError);
+    expect(() =>
+      encodeMcpServerSpec({
+        name: "bad",
+        transport: { type: "grpc", headers: { Authorization: "Bearer never-leak-this" } } as unknown as McpServerSpec["transport"],
+      }),
+    ).toThrow(/unsupported mcp_server transport\.type/);
+
+    const baseRes: TaskResult = {
+      task_id: "tsk_tools",
+      session_id: "ses_tools",
+      slot_id: "slot_0",
+      harness: "acp_v1",
+      tier: "gvisor",
+      status: "completed",
+      output: "ok",
+      error: null,
+      fence: 2,
+      usage: { input_tokens: 10, output_tokens: 20, cached_input_tokens: 0, cost_micro_usd: 5 },
+      auth_slot: null,
+      loss_report: null,
+      last_event_seq: 9,
+    };
+    const resWithTools: TaskResult = {
+      ...baseRes,
+      tool_calls_count: 4,
+      tool_names: ["read_file", "ping_quote"],
+      web_searches_count: 2,
+    };
+    expect(decodeTaskResult(encodeTaskResult(resWithTools))).toEqual(resWithTools);
+
+    // Zero/empty tool telemetry fields preserve byte-for-byte compatibility with omitted defaults
+    const resZeroTools: TaskResult = {
+      ...baseRes,
+      tool_calls_count: 0,
+      tool_names: [],
+      web_searches_count: 0,
+    };
+    expect(encodeTaskResult(resZeroTools)).toEqual(encodeTaskResult(baseRes));
+    expect(decodeTaskResult(encodeTaskResult(resZeroTools))).toEqual(baseRes);
   });
 });

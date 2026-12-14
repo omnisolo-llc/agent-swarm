@@ -132,6 +132,9 @@ class AsyncSwarmClient:
     async def __aexit__(self, *exc: object) -> None:
         await self.aclose()
 
+    def __repr__(self) -> str:
+        return f"AsyncSwarmClient(base_url={str(self._http.base_url)!r}, wire_format={self._wire_format!r})"
+
     # -- plumbing ----------------------------------------------------------
 
     async def _request(

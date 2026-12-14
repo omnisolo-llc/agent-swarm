@@ -112,6 +112,32 @@ export interface Usage {
   cost_micro_usd: number;
 }
 
+export interface McpStdioTransport {
+  type: "stdio";
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+}
+
+export interface McpHttpTransport {
+  type: "http";
+  url: string;
+  headers?: Record<string, string>;
+}
+
+export interface McpSseTransport {
+  type: "sse";
+  url: string;
+  headers?: Record<string, string>;
+}
+
+export type McpTransportSpec = McpStdioTransport | McpHttpTransport | McpSseTransport;
+
+export interface McpServerSpec {
+  name: string;
+  transport: McpTransportSpec;
+}
+
 export interface TaskRequest {
   harness: HarnessKind;
   prompt: string;
@@ -133,6 +159,7 @@ export interface TaskRequest {
   metadata?: Record<string, string>;
   isolation_mode?: IsolationMode | null;
   sandbox_tier?: SandboxTier | null;
+  mcp_servers?: McpServerSpec[];
 }
 
 export interface TaskResult {
@@ -149,6 +176,9 @@ export interface TaskResult {
   auth_slot: string | null;
   loss_report: LossReport | null;
   last_event_seq: number;
+  tool_calls_count?: number;
+  tool_names?: string[];
+  web_searches_count?: number;
 }
 
 export interface ErrorBody {

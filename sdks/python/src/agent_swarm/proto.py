@@ -608,6 +608,75 @@ def decode_usage(buf: bytes) -> Dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
+def encode_mcp_server_spec(spec: Mapping[str, Any]) -> bytes:
+    out = bytearray()
+    _emit_string_field(out, 1, str(spec.get("name", "")))
+    transport = spec.get("transport")
+    if not isinstance(transport, Mapping):
+        raise ValueError("mcp_server transport is required")
+    kind = transport.get("type")
+    sub = bytearray()
+    if kind == "stdio":
+        _emit_string_field(sub, 1, str(transport.get("command", "")))
+        for arg in transport.get("args", ()):
+            _emit_string_field(sub, 2, str(arg), force=True)
+        _emit_map_string_string(sub, 3, transport.get("env"))
+        _emit_bytes_field(out, 2, bytes(sub), force=True)
+    elif kind == "http":
+        _emit_string_field(sub, 1, str(transport.get("url", "")))
+        _emit_map_string_string(sub, 2, transport.get("headers"))
+        _emit_bytes_field(out, 3, bytes(sub), force=True)
+    elif kind == "sse":
+        _emit_string_field(sub, 1, str(transport.get("url", "")))
+        _emit_map_string_string(sub, 2, transport.get("headers"))
+        _emit_bytes_field(out, 4, bytes(sub), force=True)
+    else:
+        raise ValueError(f"unsupported mcp_server transport.type {kind!r}")
+    return bytes(out)
+
+
+def decode_mcp_server_spec(buf: bytes) -> Dict[str, Any]:
+    name = ""
+    transport: Optional[Dict[str, Any]] = None
+    for fn, wt, val in _iter_fields(buf):
+        if fn == 1:
+            name = _decode_str(wt, val)
+        elif fn == 2:
+            command = ""
+            args: List[str] = []
+            env: Dict[str, str] = {}
+            for sfn, swt, sval in _iter_fields(_expect_bytes(wt, val)):
+                if sfn == 1:
+                    command = _decode_str(swt, sval)
+                elif sfn == 2:
+                    args.append(_decode_str(swt, sval))
+                elif sfn == 3:
+                    k, v = _decode_map_entry(_expect_bytes(swt, sval))
+                    env[k] = v
+            t_stdio: Dict[str, Any] = {"type": "stdio", "command": command}
+            if args:
+                t_stdio["args"] = args
+            if env:
+                t_stdio["env"] = env
+            transport = t_stdio
+        elif fn in (3, 4):
+            url = ""
+            headers: Dict[str, str] = {}
+            for sfn, swt, sval in _iter_fields(_expect_bytes(wt, val)):
+                if sfn == 1:
+                    url = _decode_str(swt, sval)
+                elif sfn == 2:
+                    k, v = _decode_map_entry(_expect_bytes(swt, sval))
+                    headers[k] = v
+            t_net: Dict[str, Any] = {"type": "http" if fn == 3 else "sse", "url": url}
+            if headers:
+                t_net["headers"] = headers
+            transport = t_net
+    if transport is None:
+        raise ProtoDecodeError("mcp_server missing transport")
+    return {"name": name, "transport": transport}
+
+
 def encode_task_request(req: Mapping[str, Any]) -> bytes:
     out = bytearray()
     if req.get("task_id"):
@@ -646,6 +715,8 @@ def encode_task_request(req: Mapping[str, Any]) -> bytes:
         _emit_varint_field(out, 19, _enum_lookup(_ISOLATION_TO_NUM, req["isolation_mode"], "isolation_mode"), force=True)
     if req.get("sandbox_tier") is not None:
         _emit_varint_field(out, 20, _enum_lookup(_TIER_TO_NUM, req["sandbox_tier"], "sandbox_tier"), force=True)
+    for srv in req.get("mcp_servers", ()):
+        _emit_bytes_field(out, 21, encode_mcp_server_spec(srv), force=True)
     return bytes(out)
 
 
@@ -654,6 +725,7 @@ def decode_task_request(buf: bytes) -> Dict[str, Any]:
     fallbacks: List[str] = []
     env: Dict[str, str] = {}
     metadata: Dict[str, str] = {}
+    mcp_servers: List[Dict[str, Any]] = []
     for fn, wt, val in _iter_fields(buf):
         if fn == 1:
             s = _decode_str(wt, val)
@@ -709,12 +781,16 @@ def decode_task_request(buf: bytes) -> Dict[str, Any]:
                 if t not in _NUM_TO_TIER:
                     raise ProtoDecodeError(f"unknown sandbox_tier enum value {t}")
                 out["sandbox_tier"] = _NUM_TO_TIER[t]
+        elif fn == 21:
+            mcp_servers.append(decode_mcp_server_spec(_expect_bytes(wt, val)))
     if fallbacks:
         out["fallback_harnesses"] = fallbacks
     if env:
         out["env"] = env
     if metadata:
         out["metadata"] = metadata
+    if mcp_servers:
+        out["mcp_servers"] = mcp_servers
     out.setdefault("prompt", "")
     return out
 
@@ -741,6 +817,12 @@ def encode_task_result(res: Mapping[str, Any]) -> bytes:
     if res.get("loss_report") is not None:
         _emit_bytes_field(out, 12, encode_loss_report(res["loss_report"]), force=True)
     _emit_varint_field(out, 13, int(res.get("last_event_seq", 0)))
+    if res.get("tool_calls_count"):
+        _emit_varint_field(out, 14, int(res["tool_calls_count"]))
+    for name in res.get("tool_names", ()):
+        _emit_string_field(out, 15, str(name), force=True)
+    if res.get("web_searches_count"):
+        _emit_varint_field(out, 16, int(res["web_searches_count"]))
     return bytes(out)
 
 
@@ -760,6 +842,7 @@ def decode_task_result(buf: bytes) -> Dict[str, Any]:
         "loss_report": None,
         "last_event_seq": 0,
     }
+    tool_names: List[str] = []
     for fn, wt, val in _iter_fields(buf):
         if fn == 1:
             out["task_id"] = _decode_str(wt, val)
@@ -787,6 +870,14 @@ def decode_task_result(buf: bytes) -> Dict[str, Any]:
             out["loss_report"] = decode_loss_report(_expect_bytes(wt, val))
         elif fn == 13:
             out["last_event_seq"] = _expect_varint(wt, val)
+        elif fn == 14:
+            out["tool_calls_count"] = _expect_varint(wt, val)
+        elif fn == 15:
+            tool_names.append(_decode_str(wt, val))
+        elif fn == 16:
+            out["web_searches_count"] = _expect_varint(wt, val)
+    if tool_names:
+        out["tool_names"] = tool_names
     return out
 
 

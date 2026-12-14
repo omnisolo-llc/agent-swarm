@@ -15,6 +15,8 @@ import type {
   ImportMode,
   IsolationMode,
   LossReport,
+  McpServerSpec,
+  McpTransportSpec,
   OnMissing,
   PayerMode,
   PoolStatus,
@@ -716,6 +718,83 @@ export function decodeUsage(buf: Uint8Array): Usage {
 // Primary API message codecs
 // ---------------------------------------------------------------------------
 
+export function encodeMcpServerSpec(spec: McpServerSpec): Uint8Array {
+  const w = new Writer();
+  w.stringField(1, spec.name);
+  const t = spec.transport;
+  if (!t || typeof t !== "object") {
+    throw new TypeError("mcp_server transport is required");
+  }
+  if (t.type === "stdio") {
+    const sub = new Writer();
+    sub.stringField(1, t.command);
+    if (t.args) {
+      for (const arg of t.args) sub.stringField(2, arg, true);
+    }
+    sub.mapStringString(3, t.env);
+    w.bytesField(2, sub.finish(), true);
+  } else if (t.type === "http") {
+    const sub = new Writer();
+    sub.stringField(1, t.url);
+    sub.mapStringString(2, t.headers);
+    w.bytesField(3, sub.finish(), true);
+  } else if (t.type === "sse") {
+    const sub = new Writer();
+    sub.stringField(1, t.url);
+    sub.mapStringString(2, t.headers);
+    w.bytesField(4, sub.finish(), true);
+  } else {
+    throw new TypeError(`unsupported mcp_server transport.type ${JSON.stringify((t as { type?: unknown }).type)}`);
+  }
+  return w.finish();
+}
+
+export function decodeMcpServerSpec(buf: Uint8Array): McpServerSpec {
+  let name = "";
+  let transport: McpTransportSpec | undefined;
+  for (const f of iterFields(buf)) {
+    if (f.fieldNo === 1) name = decodeStr(f);
+    else if (f.fieldNo === 2) {
+      let command = "";
+      const args: string[] = [];
+      const env: Record<string, string> = {};
+      for (const sf of iterFields(expectBytes(f))) {
+        if (sf.fieldNo === 1) command = decodeStr(sf);
+        else if (sf.fieldNo === 2) args.push(decodeStr(sf));
+        else if (sf.fieldNo === 3) {
+          const [k, v] = decodeMapEntry(expectBytes(sf));
+          env[k] = v;
+        }
+      }
+      transport = {
+        type: "stdio",
+        command,
+        ...(args.length > 0 ? { args } : {}),
+        ...(Object.keys(env).length > 0 ? { env } : {}),
+      };
+    } else if (f.fieldNo === 3 || f.fieldNo === 4) {
+      let url = "";
+      const headers: Record<string, string> = {};
+      for (const sf of iterFields(expectBytes(f))) {
+        if (sf.fieldNo === 1) url = decodeStr(sf);
+        else if (sf.fieldNo === 2) {
+          const [k, v] = decodeMapEntry(expectBytes(sf));
+          headers[k] = v;
+        }
+      }
+      transport = {
+        type: f.fieldNo === 3 ? "http" : "sse",
+        url,
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      };
+    }
+  }
+  if (!transport) {
+    throw new ProtoDecodeError("mcp_server missing transport");
+  }
+  return { name, transport };
+}
+
 export function encodeTaskRequest(req: TaskRequest): Uint8Array {
   const w = new Writer();
   if (req.task_id) w.stringField(1, req.task_id);
@@ -742,6 +821,9 @@ export function encodeTaskRequest(req: TaskRequest): Uint8Array {
   w.mapStringString(18, req.metadata);
   if (req.isolation_mode != null) w.uintField(19, ISOLATION_TO_NUM[req.isolation_mode], true);
   if (req.sandbox_tier != null) w.uintField(20, TIER_TO_NUM[req.sandbox_tier], true);
+  if (req.mcp_servers) {
+    for (const srv of req.mcp_servers) w.bytesField(21, encodeMcpServerSpec(srv), true);
+  }
   return w.finish();
 }
 
@@ -750,6 +832,7 @@ export function decodeTaskRequest(buf: Uint8Array): TaskRequest {
   const fallbacks: HarnessKind[] = [];
   const env: Record<string, string> = {};
   const metadata: Record<string, string> = {};
+  const mcpServers: McpServerSpec[] = [];
   for (const f of iterFields(buf)) {
     if (f.fieldNo === 1) {
       const s = decodeStr(f);
@@ -791,11 +874,14 @@ export function decodeTaskRequest(buf: Uint8Array): TaskRequest {
         if (!tier) throw new ProtoDecodeError(`unknown sandbox_tier enum value ${t}`);
         out["sandbox_tier"] = tier;
       }
+    } else if (f.fieldNo === 21) {
+      mcpServers.push(decodeMcpServerSpec(expectBytes(f)));
     }
   }
   if (fallbacks.length > 0) out["fallback_harnesses"] = fallbacks;
   if (Object.keys(env).length > 0) out["env"] = env;
   if (Object.keys(metadata).length > 0) out["metadata"] = metadata;
+  if (mcpServers.length > 0) out["mcp_servers"] = mcpServers;
   return out as unknown as TaskRequest;
 }
 
@@ -814,6 +900,11 @@ export function encodeTaskResult(res: TaskResult): Uint8Array {
   if (res.auth_slot != null) w.stringField(11, res.auth_slot, true);
   if (res.loss_report != null) w.bytesField(12, encodeLossReport(res.loss_report), true);
   w.uintField(13, res.last_event_seq);
+  if (res.tool_calls_count) w.uintField(14, res.tool_calls_count);
+  if (res.tool_names) {
+    for (const name of res.tool_names) w.stringField(15, name, true);
+  }
+  if (res.web_searches_count) w.uintField(16, res.web_searches_count);
   return w.finish();
 }
 
@@ -833,6 +924,7 @@ export function decodeTaskResult(buf: Uint8Array): TaskResult {
     loss_report: null,
     last_event_seq: 0,
   };
+  const toolNames: string[] = [];
   for (const f of iterFields(buf)) {
     if (f.fieldNo === 1) out.task_id = decodeStr(f);
     else if (f.fieldNo === 2) out.session_id = decodeStr(f);
@@ -847,7 +939,11 @@ export function decodeTaskResult(buf: Uint8Array): TaskResult {
     else if (f.fieldNo === 11) out.auth_slot = decodeStr(f);
     else if (f.fieldNo === 12) out.loss_report = decodeLossReport(expectBytes(f));
     else if (f.fieldNo === 13) out.last_event_seq = asSafeNumber(expectVarint(f));
+    else if (f.fieldNo === 14) out.tool_calls_count = asSafeNumber(expectVarint(f));
+    else if (f.fieldNo === 15) toolNames.push(decodeStr(f));
+    else if (f.fieldNo === 16) out.web_searches_count = asSafeNumber(expectVarint(f));
   }
+  if (toolNames.length > 0) out.tool_names = toolNames;
   return out;
 }
 

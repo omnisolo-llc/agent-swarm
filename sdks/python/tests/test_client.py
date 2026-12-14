@@ -611,3 +611,53 @@ async def test_stream_events_transport_error_reconnects() -> None:
         got = [e async for e in c.stream_events("tsk_1", reconnect_delay=0)]
     assert got[0]["status"] == "cancelled"
     assert state["n"] == 2
+
+
+async def test_run_with_mcp_servers_and_tool_telemetry() -> None:
+    seen: Dict[str, Any] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["req"] = decode_task_request(req.content)
+        return _pb_resp(
+            200,
+            encode_task_result(
+                _result(
+                    tool_calls_count=3,
+                    tool_names=["read_file", "platform_quote"],
+                    web_searches_count=1,
+                )
+            ),
+        )
+
+    async with _client(handler) as c:
+        assert TOKEN not in repr(c)
+        got = await c.run(
+            task_request(
+                "acp_v1",
+                "check quote",
+                mcp_servers=[
+                    {
+                        "name": "platform",
+                        "transport": {
+                            "type": "http",
+                            "url": "http://platform-api.example.svc.cluster.local:8501/api/v1/platform/mcp",
+                            "headers": {"Authorization": "Bearer mcp-py-client-canary"},
+                        },
+                    }
+                ],
+            )
+        )
+
+    assert got["tool_calls_count"] == 3
+    assert got["tool_names"] == ["read_file", "platform_quote"]
+    assert got["web_searches_count"] == 1
+    assert seen["req"]["mcp_servers"] == [
+        {
+            "name": "platform",
+            "transport": {
+                "type": "http",
+                "url": "http://platform-api.example.svc.cluster.local:8501/api/v1/platform/mcp",
+                "headers": {"Authorization": "Bearer mcp-py-client-canary"},
+            },
+        }
+    ]
