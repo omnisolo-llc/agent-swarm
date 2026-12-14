@@ -503,9 +503,15 @@ fn validates_ws_path_urls_and_redacts_tickets() {
 async fn decodes_error_frame_and_redacts_ticket_on_failed_connect() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().unwrap();
-    let unused_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_port = unused_listener.local_addr().unwrap().port();
-    drop(unused_listener);
+    // Hold an exclusive listener that resets/closes immediately on accept so there is
+    // no TOCTOU ephemeral-port race across parallel tests.
+    let abort_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let abort_addr = abort_listener.local_addr().unwrap();
+    let abort_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = abort_listener.accept().await {
+            drop(stream);
+        }
+    });
 
     tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
@@ -533,11 +539,12 @@ async fn decodes_error_frame_and_redacts_ticket_on_failed_connect() {
     assert!(!err.to_string().contains("tkt_expired_secret"));
 
     let err_closed = RoomWsClient::connect(RoomWsConfig::from_ticket(
-        format!("http://127.0.0.1:{closed_port}"),
+        format!("http://{abort_addr}"),
         "room_1",
         "tkt_refused_secret",
     ))
     .await
     .unwrap_err();
     assert!(!err_closed.to_string().contains("tkt_refused_secret"));
+    let _ = abort_task.await;
 }

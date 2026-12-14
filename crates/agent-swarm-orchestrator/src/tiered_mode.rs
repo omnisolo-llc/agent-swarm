@@ -436,6 +436,36 @@ impl TieredTaskDispatcher {
         self.inner.write().scheduler.tick(now_ms)
     }
 
+    /// Plan pre-workday quota-window warming across active buckets via `agent_swarm_quota::plan_warmer_schedule`.
+    #[must_use]
+    pub fn plan_quota_warmer(
+        &self,
+        cfg: &agent_swarm_quota::WarmerConfig,
+        current_minute_of_day: u16,
+        spent_today_micro_usd: u64,
+        now_ms: u64,
+    ) -> Vec<agent_swarm_quota::WarmerScheduleEntry> {
+        let g = self.inner.read();
+        let targets: Vec<agent_swarm_quota::WarmerTarget> = g
+            .buckets
+            .iter()
+            .filter_map(|b| {
+                let ping_model = b.models.first()?.clone();
+                let window_already_active = b.reset_at_epoch_ms.is_some_and(|t| t > now_ms);
+                let in_cooldown = b.cooldown_until_epoch_ms.is_some_and(|t| t > now_ms) || b.remaining_pct <= 0.0;
+                Some(agent_swarm_quota::WarmerTarget {
+                    pool_id: b.composite_key(),
+                    label: format!("{}:{}", b.plan_id, b.bucket_id),
+                    ping_model,
+                    window_already_active,
+                    in_cooldown,
+                    enabled: b.enabled,
+                })
+            })
+            .collect();
+        agent_swarm_quota::plan_warmer_schedule(&targets, cfg, current_minute_of_day, spent_today_micro_usd)
+    }
+
     /// Apply a completed recovery probe evaluation and update live bucket availability.
     #[must_use]
     pub fn record_probe_result(

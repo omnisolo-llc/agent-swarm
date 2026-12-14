@@ -159,8 +159,9 @@ impl WarmPoolManager {
 
     /// Select an existing shared warm slot (`IsolationMode::SharedSandbox`)
     /// matching `(harness, min_tier, tenant_id, workspace)` with room for
-    /// another concurrent isolated session, and atomically reserve `session_id`
-    /// inside `active_sessions`.
+    /// another concurrent isolated session, preferring lowest matching tier and
+    /// highest allocation (`MostAllocated` bin-packing), and atomically reserve
+    /// `session_id` inside `active_sessions`.
     pub fn pick_for_shared(
         &mut self,
         harness: &HarnessKind,
@@ -184,7 +185,14 @@ impl WarmPoolManager {
                     && &s.workspace == workspace
                     && s.active_sessions.len() < cap
             })
-            .min_by_key(|s| (s.active_sessions.len(), s.tasks_served))
+            .max_by(|a, b| {
+                a.tier
+                    .cmp(&b.tier)
+                    .reverse()
+                    .then_with(|| a.active_sessions.len().cmp(&b.active_sessions.len()))
+                    .then_with(|| a.tasks_served.cmp(&b.tasks_served))
+                    .then_with(|| a.id.as_str().cmp(b.id.as_str()).reverse())
+            })
             .map(|s| s.id.clone())?;
         if let Some(slot) = self.slots.get_mut(&chosen) {
             slot.active_sessions.insert(session_id.clone());
@@ -194,8 +202,9 @@ impl WarmPoolManager {
 
     /// Select (and mark busy) the best idle pooled slot for a fresh session.
     ///
-    /// Order: clean idle slots (KV-prefix affinity, then least-loaded), then
-    /// the least-recently-used idle slot whose session gets evicted.
+    /// Order: lowest matching tier first, then clean idle slots (KV-prefix
+    /// affinity), otherwise the least-recently-used idle slot whose session
+    /// gets evicted.
     pub fn pick_for_fresh(
         &mut self,
         harness: &HarnessKind,
@@ -212,20 +221,18 @@ impl WarmPoolManager {
                 && s.tier >= min_tier
                 && &s.workspace == workspace
         };
-        let clean: Vec<String> =
-            self.slots.values().filter(eligible).filter(|s| s.session.is_none()).map(|s| s.id.to_string()).collect();
-        let chosen = if clean.is_empty() {
-            self.slots.values().filter(eligible).min_by_key(|s| s.last_used_ms).map(|s| s.id.clone())
+        let min_clean_tier = self.slots.values().filter(eligible).filter(|s| s.session.is_none()).map(|s| s.tier).min();
+        let chosen = if let Some(target_tier) = min_clean_tier {
+            let clean: Vec<String> = self
+                .slots
+                .values()
+                .filter(eligible)
+                .filter(|s| s.session.is_none() && s.tier == target_tier)
+                .map(|s| s.id.to_string())
+                .collect();
+            kv.pick(prompt, &clean).map(|id| SlotId::new(id.as_str()))
         } else {
-            let affinity = kv.pick(prompt, &clean).cloned();
-            affinity.map(SlotId::new).or_else(|| {
-                self.slots
-                    .values()
-                    .filter(eligible)
-                    .filter(|s| s.session.is_none())
-                    .min_by_key(|s| s.tasks_served)
-                    .map(|s| s.id.clone())
-            })
+            self.slots.values().filter(eligible).min_by_key(|s| (s.tier, s.last_used_ms)).map(|s| s.id.clone())
         }?;
         let slot = self.slots.get_mut(&chosen)?;
         slot.state = SlotState::Busy;
@@ -337,5 +344,109 @@ impl WarmPoolManager {
                 dedicated: s.dedicated,
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_swarm_sandbox::{LocalProcessConfig, LocalProcessProvider};
+
+    fn slot_record(
+        id: &str,
+        tier: SandboxTier,
+        provider: Arc<dyn SandboxProvider>,
+        root: &std::path::Path,
+        shared: bool,
+        active_sessions: usize,
+        last_used_ms: u64,
+    ) -> SlotRecord {
+        let sessions = (0..active_sessions).map(|i| SessionId::new(format!("{id}-s{i}"))).collect();
+        SlotRecord {
+            id: SlotId::new(id),
+            harness: HarnessKind::Custom("worker".into()),
+            tier,
+            provider,
+            handle: agent_swarm_core::SandboxHandle {
+                id: id.into(),
+                tier,
+                provider: "local".into(),
+                root: root.to_path_buf(),
+                home: root.to_path_buf(),
+                tmp: root.to_path_buf(),
+                workdir: root.to_path_buf(),
+                env: BTreeMap::new(),
+                native_id: None,
+                created_at_ms: 1,
+            },
+            state: SlotState::Idle,
+            session: None,
+            tasks_served: active_sessions as u64,
+            dedicated: false,
+            tenant_id: Some("tenant-a".into()),
+            shared,
+            active_sessions: sessions,
+            dirty: false,
+            last_used_ms,
+            workspace: (WorkspaceIsolation::CleanScratch, None),
+        }
+    }
+
+    #[test]
+    fn pick_for_shared_prefers_lowest_matching_tier_and_most_allocated() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider: Arc<dyn SandboxProvider> =
+            Arc::new(LocalProcessProvider::new(LocalProcessConfig::new(dir.path())).unwrap());
+        let harness = HarnessKind::Custom("worker".into());
+        let ws = (WorkspaceIsolation::CleanScratch, None);
+
+        let mut pool = WarmPoolManager::new();
+        // Empty Container slot vs 1-session Container slot vs MicroVm slot.
+        pool.insert(slot_record("slot-vm", SandboxTier::MicroVm, Arc::clone(&provider), dir.path(), true, 3, 50));
+        pool.insert(slot_record(
+            "slot-c-empty",
+            SandboxTier::Container,
+            Arc::clone(&provider),
+            dir.path(),
+            true,
+            0,
+            10,
+        ));
+        pool.insert(slot_record(
+            "slot-c-packed",
+            SandboxTier::Container,
+            Arc::clone(&provider),
+            dir.path(),
+            true,
+            2,
+            20,
+        ));
+
+        let picked = pool
+            .pick_for_shared(&harness, SandboxTier::Container, Some("tenant-a"), &ws, 8, &SessionId::new("new-s"))
+            .expect("shared slot picked");
+        assert_eq!(
+            picked,
+            SlotId::new("slot-c-packed"),
+            "MostAllocated + lowest matching tier must pick the packed Container slot over MicroVm or empty Container"
+        );
+    }
+
+    #[test]
+    fn pick_for_fresh_prefers_lowest_matching_tier_before_higher_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider: Arc<dyn SandboxProvider> =
+            Arc::new(LocalProcessProvider::new(LocalProcessConfig::new(dir.path())).unwrap());
+        let harness = HarnessKind::Custom("worker".into());
+        let ws = (WorkspaceIsolation::CleanScratch, None);
+        let kv = KvPrefixRouter::new(256);
+
+        let mut pool = WarmPoolManager::new();
+        pool.insert(slot_record("slot-vm", SandboxTier::MicroVm, Arc::clone(&provider), dir.path(), false, 0, 10));
+        pool.insert(slot_record("slot-c", SandboxTier::Container, Arc::clone(&provider), dir.path(), false, 0, 20));
+
+        let pick =
+            pool.pick_for_fresh(&harness, SandboxTier::Container, &ws, "prompt", &kv).expect("fresh slot picked");
+        assert_eq!(pick.slot_id, SlotId::new("slot-c"), "lowest matching tier (Container) beats MicroVm");
     }
 }

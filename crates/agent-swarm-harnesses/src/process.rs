@@ -1,6 +1,7 @@
 //! Process-group managed child processes with graceful escalation and zombie reaping.
 
 use agent_swarm_core::{ProcessSpec, Result, SwarmError, encode_guest_env_stdin};
+use agent_swarm_sandbox::TrackedChildGuard;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::process::Stdio;
@@ -70,6 +71,7 @@ pub struct ManagedChild {
     child: Child,
     pgid: i32,
     guard: ZombieReaperGuard,
+    child_guard: TrackedChildGuard,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     stderr_seq: Arc<std::sync::atomic::AtomicU64>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
@@ -123,7 +125,15 @@ impl ManagedChild {
                 }
             }));
         }
-        let managed = Self { child, pgid, guard: ZombieReaperGuard::new(pgid), stderr_tail, stderr_seq, stderr_task };
+        let managed = Self {
+            child,
+            pgid,
+            guard: ZombieReaperGuard::new(pgid),
+            child_guard: TrackedChildGuard::new(Some(pid)),
+            stderr_tail,
+            stderr_seq,
+            stderr_task,
+        };
         if let Some(payload) = stdin_env_payload {
             let _ = stdin.write_all(&payload).await;
             let _ = stdin.flush().await;
@@ -174,7 +184,10 @@ impl ManagedChild {
     /// Wait for natural exit up to `timeout`; returns the exit code if it exited.
     pub async fn wait_timeout(&mut self, timeout: Duration) -> Option<i32> {
         match tokio::time::timeout(timeout, self.child.wait()).await {
-            Ok(Ok(status)) => Some(status.code().unwrap_or(-1)),
+            Ok(Ok(status)) => {
+                self.child_guard.disarm();
+                Some(status.code().unwrap_or(-1))
+            }
             _ => None,
         }
     }
@@ -195,6 +208,7 @@ impl ManagedChild {
             let _ = self.child.start_kill();
             let _ = self.wait_timeout(Duration::from_secs(1)).await;
         }
+        self.child_guard.disarm();
         self.guard.disarm();
     }
 }
@@ -249,5 +263,21 @@ mod tests {
         assert!(tail[0].ends_with("…[truncated]"));
         assert!(tail[0].len() <= crate::framing::DEFAULT_MAX_STDERR_LINE_BYTES + 32);
         assert_eq!(tail[1], "after-overflow");
+    }
+
+    #[tokio::test]
+    async fn spawn_registers_tracked_child_guard_and_terminate_disarms_it() {
+        let spec = ProcessSpec::new("/bin/sh").args(["-c", "sleep 30"]);
+        let (mut child, _io) = ManagedChild::spawn(&spec).await.unwrap();
+        let pid = u32::try_from(child.pid()).expect("positive pid");
+        assert!(
+            agent_swarm_sandbox::tracked_child_pids().contains(&pid),
+            "ManagedChild::spawn must register pid {pid} with TrackedChildGuard"
+        );
+        child.terminate(Duration::from_millis(200)).await;
+        assert!(
+            !agent_swarm_sandbox::tracked_child_pids().contains(&pid),
+            "ManagedChild::terminate must disarm TrackedChildGuard for pid {pid}"
+        );
     }
 }
