@@ -25,7 +25,8 @@ use crate::driver::{
 use crate::process::ManagedChild;
 use crate::redact::{scrub_error, scrub_event_kind};
 use agent_swarm_core::{
-    HarnessCapabilities, HarnessKind, ProcessSpec, RedactedMap, Result, SessionId, SwarmError, SwarmEventKind, Usage,
+    HarnessCapabilities, HarnessKind, MAX_RECORDED_TOOL_NAMES, ProcessSpec, RedactedMap, Result, SessionId, SwarmError,
+    SwarmEventKind, Usage,
 };
 use agent_swarm_quota::{
     QuotaFrame, QuotaFrameParser, acp_frame_indicates_quota_exhausted, parse_terminal_quota_banner,
@@ -35,7 +36,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -103,6 +104,9 @@ pub struct AcpV1Config {
     /// the static `native_resume` capability; verified at runtime).
     #[serde(default = "default_true")]
     pub load_session: bool,
+    /// Extra directories passed in ACP `session/new` and `session/load` params.
+    #[serde(default)]
+    pub additional_dirs: Vec<String>,
 }
 
 impl fmt::Debug for AcpV1Config {
@@ -116,6 +120,7 @@ impl fmt::Debug for AcpV1Config {
             .field("turn_timeout_ms", &self.turn_timeout_ms)
             .field("cancel_grace_ms", &self.cancel_grace_ms)
             .field("load_session", &self.load_session)
+            .field("additional_dirs", &self.additional_dirs)
             .finish()
     }
 }
@@ -136,6 +141,7 @@ impl AcpV1Config {
             turn_timeout_ms: default_turn_timeout_ms(),
             cancel_grace_ms: default_cancel_grace_ms(),
             load_session: true,
+            additional_dirs: Vec::new(),
         }
     }
 
@@ -302,6 +308,12 @@ struct TurnBuffer {
     saw_tool_call: bool,
     quota_signal: Option<QuotaFrame>,
     tool_titles: HashMap<String, String>,
+    seen_tool_ids: BTreeSet<String>,
+    tool_calls_count: u32,
+    tool_names: Vec<String>,
+    seen_tool_names: BTreeSet<String>,
+    counted_search_ids: BTreeSet<String>,
+    web_searches_count: u32,
     msg_stream: StreamingLeakRedactor,
     thought_stream: StreamingLeakRedactor,
 }
@@ -314,6 +326,12 @@ impl TurnBuffer {
             saw_tool_call: false,
             quota_signal: None,
             tool_titles: HashMap::new(),
+            seen_tool_ids: BTreeSet::new(),
+            tool_calls_count: 0,
+            tool_names: Vec::new(),
+            seen_tool_names: BTreeSet::new(),
+            counted_search_ids: BTreeSet::new(),
+            web_searches_count: 0,
             msg_stream: StreamingLeakRedactor::from_redactor(redactor.clone()),
             thought_stream: StreamingLeakRedactor::from_redactor(redactor.clone()),
         }
@@ -324,6 +342,9 @@ struct FinishedTurn {
     text: String,
     saw_tool_call: bool,
     quota_signal: Option<QuotaFrame>,
+    tool_calls_count: u32,
+    tool_names: Vec<String>,
+    web_searches_count: u32,
 }
 
 /// Shared JSON-RPC connection state (owned jointly by the session and reader task).
@@ -423,6 +444,12 @@ impl RpcPeer {
         turn.saw_tool_call = false;
         turn.quota_signal = None;
         turn.tool_titles.clear();
+        turn.seen_tool_ids.clear();
+        turn.tool_calls_count = 0;
+        turn.tool_names.clear();
+        turn.seen_tool_names.clear();
+        turn.counted_search_ids.clear();
+        turn.web_searches_count = 0;
         turn.msg_stream = StreamingLeakRedactor::from_redactor(self.redactor.clone());
         turn.thought_stream = StreamingLeakRedactor::from_redactor(self.redactor.clone());
     }
@@ -435,10 +462,22 @@ impl RpcPeer {
     }
 
     fn end_turn(&self) -> FinishedTurn {
-        let (text, saw_tool_call, quota_signal, msg_tail, thought_tail) = {
+        let (
+            text,
+            saw_tool_call,
+            quota_signal,
+            tool_calls_count,
+            tool_names,
+            web_searches_count,
+            msg_tail,
+            thought_tail,
+        ) = {
             let mut turn = self.turn.lock();
             turn.active = false;
             turn.tool_titles.clear();
+            turn.seen_tool_ids.clear();
+            turn.seen_tool_names.clear();
+            turn.counted_search_ids.clear();
             let msg_tail = turn.msg_stream.finish();
             let thought_tail = turn.thought_stream.finish();
             if !msg_tail.is_empty() {
@@ -448,6 +487,9 @@ impl RpcPeer {
                 std::mem::take(&mut turn.text),
                 std::mem::take(&mut turn.saw_tool_call),
                 turn.quota_signal.take(),
+                std::mem::take(&mut turn.tool_calls_count),
+                std::mem::take(&mut turn.tool_names),
+                std::mem::take(&mut turn.web_searches_count),
                 msg_tail,
                 thought_tail,
             )
@@ -458,7 +500,14 @@ impl RpcPeer {
         if !thought_tail.is_empty() {
             self.emit(SwarmEventKind::AgentThoughtChunk { text: thought_tail });
         }
-        FinishedTurn { text: self.redactor.redact_owned(text), saw_tool_call, quota_signal }
+        FinishedTurn {
+            text: self.redactor.redact_owned(text),
+            saw_tool_call,
+            quota_signal,
+            tool_calls_count,
+            tool_names,
+            web_searches_count,
+        }
     }
 
     fn fail_all_pending(&self) {
@@ -616,6 +665,26 @@ impl RpcPeer {
                     }
                     None => turn.tool_titles.get(&id).cloned().unwrap_or_default(),
                 };
+                let acp_kind = update.get("kind").and_then(Value::as_str);
+                let is_new_call =
+                    if id.is_empty() { kind == "tool_call" } else { turn.seen_tool_ids.insert(id.clone()) };
+                if is_new_call {
+                    turn.tool_calls_count = turn.tool_calls_count.saturating_add(1);
+                }
+                let raw_name = if title.trim().is_empty() { acp_kind.unwrap_or_default() } else { title.as_str() };
+                if !raw_name.trim().is_empty() && turn.tool_names.len() < MAX_RECORDED_TOOL_NAMES {
+                    let clean_name = self.redactor.redact(raw_name.trim());
+                    if turn.seen_tool_names.insert(clean_name.clone()) {
+                        turn.tool_names.push(clean_name);
+                    }
+                }
+                if is_web_search_tool(acp_kind, &title) {
+                    let counted =
+                        if id.is_empty() { kind == "tool_call" } else { turn.counted_search_ids.insert(id.clone()) };
+                    if counted {
+                        turn.web_searches_count = turn.web_searches_count.saturating_add(1);
+                    }
+                }
                 let default_status = if kind == "tool_call" { "pending" } else { "in_progress" };
                 let status = update.get("status").and_then(Value::as_str).unwrap_or(default_status).to_owned();
                 Some(SwarmEventKind::ToolCall { id, title, status })
@@ -627,6 +696,26 @@ impl RpcPeer {
             self.emit(event);
         }
     }
+}
+
+fn collect_additional_dirs(cfg_dirs: &[String], ctx_dirs: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for dir in cfg_dirs.iter().chain(ctx_dirs.iter()) {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+fn is_web_search_tool(acp_kind: Option<&str>, title: &str) -> bool {
+    if acp_kind.is_some_and(|k| k.trim().eq_ignore_ascii_case("search")) {
+        return true;
+    }
+    let lower = title.to_ascii_lowercase();
+    lower.contains("web_search") || lower.contains("search_web") || lower.contains("websearch")
 }
 
 fn content_text(update: &Value) -> Option<String> {
@@ -822,6 +911,7 @@ impl AcpSession {
         let load_session = init.pointer("/agentCapabilities/loadSession").and_then(Value::as_bool).unwrap_or(false);
         let cwd = self.ctx.workdir.to_string_lossy().into_owned();
         let mcp_servers = Value::Array(self.ctx.mcp_servers.clone());
+        let additional_dirs = collect_additional_dirs(&self.cfg.additional_dirs, &self.ctx.additional_dirs);
         match resume {
             Some(handle) => {
                 if !load_session {
@@ -831,13 +921,23 @@ impl AcpSession {
                     )));
                 }
                 *self.rpc.acp_session_id.lock() = Some(handle.to_owned());
-                self.rpc
-                    .call("session/load", json!({ "sessionId": handle, "cwd": cwd, "mcpServers": mcp_servers }))
-                    .await?;
+                let mut params = json!({ "sessionId": handle, "cwd": cwd, "mcpServers": mcp_servers });
+                if !additional_dirs.is_empty()
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("additionalDirectories".into(), json!(additional_dirs));
+                }
+                self.rpc.call("session/load", params).await?;
                 self.acp_session_id = handle.to_owned();
             }
             None => {
-                let created = self.rpc.call("session/new", json!({ "cwd": cwd, "mcpServers": mcp_servers })).await?;
+                let mut params = json!({ "cwd": cwd, "mcpServers": mcp_servers });
+                if !additional_dirs.is_empty()
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("additionalDirectories".into(), json!(additional_dirs));
+                }
+                let created = self.rpc.call("session/new", params).await?;
                 let id = created
                     .get("sessionId")
                     .and_then(Value::as_str)
@@ -994,7 +1094,14 @@ impl LiveSession for AcpSession {
                 if let Some(usage) = usage {
                     self.rpc.emit(SwarmEventKind::UsageUpdate { usage });
                 }
-                Ok(TurnOutcome { text: finished.text, stop_reason, usage: usage.unwrap_or_default() })
+                Ok(TurnOutcome {
+                    text: finished.text,
+                    stop_reason,
+                    usage: usage.unwrap_or_default(),
+                    tool_calls_count: finished.tool_calls_count,
+                    tool_names: finished.tool_names,
+                    web_searches_count: finished.web_searches_count,
+                })
             }
             TurnEnd::Reply(Ok(Err(err))) => {
                 self.rpc.end_turn();

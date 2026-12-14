@@ -29,8 +29,8 @@ pub use acp::{AcpV1Config, AcpV1Driver};
 pub use claude::{ClaudeCodeConfig, ClaudeCodeDriver};
 pub use codex::{CodexConfig, CodexDriver};
 pub use driver::{
-    AgentHarnessDriver, AllowOncePolicy, DEFAULT_ENVELOPE_BYTES, ImportedSession, LiveSession, PermissionHook,
-    PermissionOption, PermissionRequest, SessionContext, TurnOutcome,
+    AgentHarnessDriver, AllowOncePolicy, AllowReadOnlyAndMcpPolicy, DEFAULT_ENVELOPE_BYTES, ImportedSession,
+    LiveSession, PermissionHook, PermissionOption, PermissionRequest, SessionContext, TurnOutcome,
 };
 pub use framing::{
     DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_STDERR_LINE_BYTES, FramingError, read_bounded_json_line_into,

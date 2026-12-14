@@ -25,20 +25,34 @@ impl fmt::Debug for RedactedMcpList<'_> {
 /// Extract all credential/header/env values from ACP-shaped `mcp_servers` descriptors.
 pub fn collect_mcp_secrets(values: &[Value]) -> Vec<String> {
     let mut out = Vec::new();
+    let mut push_val = |v: &str| {
+        if v.is_empty() {
+            return;
+        }
+        out.push(v.to_owned());
+        if let Some((scheme, rest)) = v.split_once(' ')
+            && matches!(scheme.to_ascii_lowercase().as_str(), "bearer" | "basic" | "token")
+        {
+            let token = rest.trim();
+            if !token.is_empty() {
+                out.push(token.to_owned());
+            }
+        }
+    };
     for server in values {
         for key in ["env", "headers"] {
             match server.get(key) {
                 Some(Value::Array(items)) => {
                     for item in items {
                         if let Some(v) = item.get("value").and_then(Value::as_str) {
-                            out.push(v.to_owned());
+                            push_val(v);
                         }
                     }
                 }
                 Some(Value::Object(map)) => {
                     for v in map.values() {
                         if let Some(s) = v.as_str() {
-                            out.push(s.to_owned());
+                            push_val(s);
                         }
                     }
                 }

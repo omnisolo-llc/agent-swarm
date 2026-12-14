@@ -25,6 +25,7 @@ pub mod harness;
 pub mod hygiene;
 pub mod ids;
 pub mod lifecycle;
+pub mod mcp;
 pub mod policy;
 pub mod process;
 pub mod redact;
@@ -65,6 +66,10 @@ pub use lifecycle::{
     ZeroLossFailoverAction, build_rollover_handoff_packet, build_structured_rollover_packet, check_recovery_safety,
     extract_durable_memory_facts, is_session_stalled, plan_zero_loss_failover, record_compaction_savings,
     run_auto_memory_scribe_turn, should_offer_session_rollover, should_warm_cache_compact,
+};
+pub use mcp::{
+    MAX_RECORDED_TOOL_NAMES, McpServerSpec, McpTransportSpec, PermissionMode, expand_env_placeholders,
+    mcp_url_matches_prefix, validate_and_merge_mcp_servers, validate_mcp_server_name, validate_mcp_url,
 };
 pub use policy::{OnMissing, SessionPolicy};
 pub use process::{IdentityWrapper, ProcessSpec, ProcessWrapper};

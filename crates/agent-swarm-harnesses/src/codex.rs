@@ -16,13 +16,14 @@ use crate::driver::{AgentHarnessDriver, LiveSession, SessionContext, TurnOutcome
 use crate::process::ManagedChild;
 use crate::redact::{allocate_mcp_env_var, scrub_error, scrub_event_kind};
 use agent_swarm_core::{
-    HarnessCapabilities, HarnessKind, ProcessSpec, RedactedMap, Result, SessionId, SwarmError, SwarmEventKind, Usage,
+    HarnessCapabilities, HarnessKind, MAX_RECORDED_TOOL_NAMES, ProcessSpec, RedactedMap, Result, SessionId, SwarmError,
+    SwarmEventKind, Usage,
 };
 use agent_swarm_sandbox::LeakRedactor;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -380,6 +381,12 @@ struct CodexTurn {
     failure: Option<String>,
     completed: bool,
     redactor: LeakRedactor,
+    seen_item_ids: BTreeSet<String>,
+    tool_calls_count: u32,
+    tool_names: Vec<String>,
+    seen_tool_names: BTreeSet<String>,
+    counted_search_ids: BTreeSet<String>,
+    web_searches_count: u32,
 }
 
 impl CodexTurn {
@@ -468,17 +475,44 @@ impl CodexTurn {
                     }
                     _ => {
                         let id = item.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+                        let redacted_title = self.redactor.redact(&codex_item_title(item));
+                        let is_new_item = if id.is_empty() {
+                            kind == "item.started" || kind == "item.completed"
+                        } else {
+                            self.seen_item_ids.insert(id.clone())
+                        };
+                        if is_new_item {
+                            self.tool_calls_count = self.tool_calls_count.saturating_add(1);
+                        }
+                        let recorded_name = match item_type {
+                            "mcp_tool_call" => redacted_title.clone(),
+                            "web_search" => "web_search".to_owned(),
+                            other => self.redactor.redact(other),
+                        };
+                        if !recorded_name.trim().is_empty()
+                            && self.tool_names.len() < MAX_RECORDED_TOOL_NAMES
+                            && self.seen_tool_names.insert(recorded_name.clone())
+                        {
+                            self.tool_names.push(recorded_name);
+                        }
+                        if item_type == "web_search" {
+                            let counted = if id.is_empty() {
+                                kind == "item.started" || kind == "item.completed"
+                            } else {
+                                self.counted_search_ids.insert(id.clone())
+                            };
+                            if counted {
+                                self.web_searches_count = self.web_searches_count.saturating_add(1);
+                            }
+                        }
                         let status = match (kind, item.get("status").and_then(Value::as_str)) {
                             ("item.completed", Some("failed" | "declined")) => "failed",
                             ("item.completed", _) => "completed",
                             (_, Some("failed")) => "failed",
                             _ => "in_progress",
                         };
-                        let _ = events.send(SwarmEventKind::ToolCall {
-                            id,
-                            title: self.redactor.redact(&codex_item_title(item)),
-                            status: status.into(),
-                        });
+                        let _ =
+                            events.send(SwarmEventKind::ToolCall { id, title: redacted_title, status: status.into() });
                     }
                 }
             }
@@ -583,7 +617,14 @@ impl LiveSession for CodexSession {
         let usage = turn.usage.unwrap_or_default();
         let _ = self.events.send(scrub_event_kind(&self.redactor, SwarmEventKind::UsageUpdate { usage }));
         let text = self.redactor.redact(&turn.messages.join("\n"));
-        Ok(TurnOutcome { text, stop_reason: "end_turn".into(), usage })
+        Ok(TurnOutcome {
+            text,
+            stop_reason: "end_turn".into(),
+            usage,
+            tool_calls_count: turn.tool_calls_count,
+            tool_names: turn.tool_names,
+            web_searches_count: turn.web_searches_count,
+        })
     }
 
     fn cancel_token(&self) -> CancellationToken {

@@ -35,6 +35,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror",
+ "url",
  "uuid",
 ]
 
@@ -92,12 +93,15 @@ dependencies = [
  "libc",
  "parking_lot",
  "prost",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]

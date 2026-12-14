@@ -1,6 +1,6 @@
 //! `agent-swarmd` JSON configuration.
 
-use agent_swarm_core::{PayerMode, Result, SwarmError};
+use agent_swarm_core::{McpServerSpec, PayerMode, PermissionMode, Result, SwarmError};
 use agent_swarm_harnesses::custom::{CustomCliConfig, CustomCliDriver};
 use agent_swarm_harnesses::{
     AcpV1Config, AcpV1Driver, ClaudeCodeConfig, ClaudeCodeDriver, CodexConfig, CodexDriver, HarnessRegistry,
@@ -38,6 +38,9 @@ pub enum HarnessEntry {
         /// Arguments.
         #[serde(default)]
         args: Vec<String>,
+        /// Extra workspace directories passed in ACP `session/new`/`session/load`.
+        #[serde(default)]
+        additional_dirs: Vec<String>,
     },
     /// Codex CLI.
     Codex {
@@ -202,6 +205,18 @@ pub struct DaemonConfig {
     /// Optional 4-tier model catalog, Orchestrator Mode, and multi-plan quota buckets.
     #[serde(default)]
     pub model_tiering: Option<ModelTieringConfig>,
+    /// Default MCP servers injected into sessions.
+    #[serde(default)]
+    pub default_mcp_servers: Vec<McpServerSpec>,
+    /// Allowed URL prefixes for caller-supplied HTTP/SSE MCP servers.
+    #[serde(default)]
+    pub allowed_mcp_url_prefixes: Vec<String>,
+    /// Governance mode applied to ACP permission requests.
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
+    /// Default additional workspace directories passed to ACP drivers.
+    #[serde(default)]
+    pub additional_dirs: Vec<String>,
 }
 
 fn default_harnesses() -> Vec<HarnessEntry> {
@@ -229,6 +244,10 @@ impl Default for DaemonConfig {
             max_sessions_per_shared_sandbox: None,
             cancel_grace_ms: None,
             model_tiering: None,
+            default_mcp_servers: Vec::new(),
+            allowed_mcp_url_prefixes: Vec::new(),
+            permission_mode: None,
+            additional_dirs: Vec::new(),
         }
     }
 }
@@ -316,6 +335,12 @@ impl DaemonConfig {
         if let Some(grace_ms) = self.cancel_grace_ms {
             cfg.cancel_grace_ms = grace_ms;
         }
+        cfg.default_mcp_servers = self.default_mcp_servers.clone();
+        cfg.allowed_mcp_url_prefixes = self.allowed_mcp_url_prefixes.clone();
+        if let Some(mode) = self.permission_mode {
+            cfg.permission_mode = mode;
+        }
+        cfg.additional_dirs = self.additional_dirs.clone();
         let mut builder = SwarmOrchestrator::builder()
             .registry(self.registry(&state_dir)?)
             .auth_pool(Arc::new(self.auth_pool()?))
@@ -353,8 +378,10 @@ impl DaemonConfig {
 /// Register a real CLI harness driver (binaries are operator-supplied, never bundled).
 pub fn register_cli_driver(reg: &mut HarnessRegistry, entry: &HarnessEntry) -> Result<()> {
     match entry {
-        HarnessEntry::AcpV1 { program, args } => {
-            reg.register(Arc::new(AcpV1Driver::new(AcpV1Config::new(program.clone(), args.clone()))));
+        HarnessEntry::AcpV1 { program, args, additional_dirs } => {
+            let mut acp_cfg = AcpV1Config::new(program.clone(), args.clone());
+            acp_cfg.additional_dirs = additional_dirs.clone();
+            reg.register(Arc::new(AcpV1Driver::new(acp_cfg)));
         }
         HarnessEntry::Codex { program } => {
             let cfg = program.as_ref().map_or_else(CodexConfig::default, |p| CodexConfig::new(p.clone()));

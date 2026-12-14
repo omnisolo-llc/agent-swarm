@@ -3,6 +3,7 @@
 use crate::capsule::{LossReport, SessionCapsule};
 use crate::harness::{HarnessCapabilities, HarnessKind};
 use crate::ids::{FenceToken, SessionId, SlotId, TaskId};
+use crate::mcp::McpServerSpec;
 use crate::policy::SessionPolicy;
 use crate::sandbox::{IsolationMode, SandboxTier, WorkspaceIsolation};
 use serde::{Deserialize, Serialize};
@@ -88,6 +89,10 @@ pub struct TaskRequest {
     /// `k8s_sandbox`). Strictly fail-closed — never silently downgraded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_tier: Option<SandboxTier>,
+    /// Optional caller-supplied MCP servers (validated against daemon allowlist;
+    /// rejected at submit time when paired with `SessionPolicy::ReuseSession`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<McpServerSpec>,
 }
 
 impl std::fmt::Debug for TaskRequest {
@@ -113,6 +118,7 @@ impl std::fmt::Debug for TaskRequest {
             .field("metadata", &self.metadata)
             .field("isolation_mode", &self.isolation_mode)
             .field("sandbox_tier", &self.sandbox_tier)
+            .field("mcp_servers", &self.mcp_servers)
             .finish()
     }
 }
@@ -141,7 +147,15 @@ impl TaskRequest {
             metadata: BTreeMap::new(),
             isolation_mode: None,
             sandbox_tier: None,
+            mcp_servers: Vec::new(),
         }
+    }
+
+    /// Append caller-requested MCP servers.
+    #[must_use]
+    pub fn with_mcp_servers(mut self, servers: impl IntoIterator<Item = McpServerSpec>) -> Self {
+        self.mcp_servers.extend(servers);
+        self
     }
 
     /// Set the session policy.
@@ -304,6 +318,15 @@ pub struct TaskResult {
     pub loss_report: Option<LossReport>,
     /// Sequence number of the last event emitted for the task.
     pub last_event_seq: u64,
+    /// Total tool calls observed during execution.
+    #[serde(default)]
+    pub tool_calls_count: u32,
+    /// Distinct tool names/titles observed (ordered, deduplicated, capped at 64, redacted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_names: Vec<String>,
+    /// Number of web-search tool calls observed during execution.
+    #[serde(default)]
+    pub web_searches_count: u32,
 }
 
 #[cfg(test)]

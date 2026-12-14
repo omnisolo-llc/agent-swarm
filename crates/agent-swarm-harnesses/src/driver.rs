@@ -8,7 +8,7 @@ use agent_swarm_core::{
 use agent_swarm_sandbox::LeakRedactor;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -64,6 +64,175 @@ impl PermissionHook for AllowOncePolicy {
     }
 }
 
+/// Fail-closed governance permitting only read-only ACP operations (`read`,
+/// `search`, `fetch`, `think`) and MCP tools belonging to configured servers.
+/// Mutating or execution tools (`execute`, `shell`, `edit`, `write`, `delete`,
+/// `move`, `patch`, `remove`) and unrecognized tools are rejected.
+#[derive(Debug, Clone, Default)]
+pub struct AllowReadOnlyAndMcpPolicy {
+    mcp_servers: BTreeSet<String>,
+}
+
+impl AllowReadOnlyAndMcpPolicy {
+    /// Construct a policy allowing read-only tools plus MCP servers named in `mcp_servers`.
+    pub fn new<I, S>(mcp_servers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let normalized =
+            mcp_servers.into_iter().map(|s| s.into().trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+        Self { mcp_servers: normalized }
+    }
+
+    /// Returns `true` if `request` represents an allowed read-only or registered-MCP operation.
+    #[must_use]
+    pub fn is_allowed(&self, request: &PermissionRequest) -> bool {
+        let kind = request.raw.get("kind").and_then(serde_json::Value::as_str).map(|s| s.trim().to_ascii_lowercase());
+        if matches!(
+            kind.as_deref(),
+            Some(
+                "execute"
+                    | "shell"
+                    | "bash"
+                    | "terminal"
+                    | "command"
+                    | "edit"
+                    | "write"
+                    | "delete"
+                    | "move"
+                    | "patch"
+                    | "remove"
+            )
+        ) {
+            return false;
+        }
+
+        let candidates: Vec<&str> = [
+            Some(request.tool.as_str()),
+            request.raw.get("title").and_then(serde_json::Value::as_str),
+            request.raw.get("name").and_then(serde_json::Value::as_str),
+            request.raw.get("toolName").and_then(serde_json::Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        // Fail closed before any allow decision if any candidate contains shell
+        // metacharacters or explicit execution/mutation tool tokens. When `kind`
+        // is explicitly `search` or `fetch`, allow bare `&`, `<`, `>` in query
+        // strings / URLs while still blocking `&&`, `|`, `;`, backticks, `$(`,
+        // newlines, and unsafe tokens.
+        let allow_query_angle_chars = matches!(kind.as_deref(), Some("search" | "fetch"));
+        if candidates.iter().any(|c| contains_unsafe_shell_or_exec_token(c, allow_query_angle_chars)) {
+            return false;
+        }
+
+        if self.matches_configured_mcp(&request.raw, &candidates) {
+            return true;
+        }
+
+        matches!(kind.as_deref(), Some("read" | "search" | "fetch" | "think"))
+    }
+
+    fn matches_configured_mcp(&self, raw: &serde_json::Value, candidates: &[&str]) -> bool {
+        if self.mcp_servers.is_empty() {
+            return false;
+        }
+        if let Some(server) = raw.get("serverName").and_then(serde_json::Value::as_str)
+            && self.mcp_servers.contains(&server.trim().to_ascii_lowercase())
+        {
+            return true;
+        }
+        for candidate in candidates {
+            let trimmed = candidate.trim();
+            let Some(after_prefix) = trimmed.strip_prefix("mcp__") else {
+                continue;
+            };
+            let Some((server, tool)) = after_prefix.split_once("__") else {
+                continue;
+            };
+            if self.mcp_servers.contains(&server.to_ascii_lowercase())
+                && !tool.is_empty()
+                && tool.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn contains_unsafe_shell_or_exec_token(raw: &str, allow_query_angle_chars: bool) -> bool {
+    if raw.contains(['|', ';', '`', '\n', '\r']) || raw.contains("$(") || raw.contains("&&") {
+        return true;
+    }
+    if !allow_query_angle_chars && raw.contains(['&', '>', '<']) {
+        return true;
+    }
+    raw.split(|c: char| c.is_whitespace() || matches!(c, ':' | '(' | ')' | '/' | ',' | '='))
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| is_explicit_unsafe_tool_token(&tok.to_ascii_lowercase()))
+}
+
+fn is_explicit_unsafe_tool_token(token: &str) -> bool {
+    matches!(
+        token,
+        "bash"
+            | "sh"
+            | "zsh"
+            | "ksh"
+            | "dash"
+            | "fish"
+            | "shell"
+            | "terminal"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "execute"
+            | "exec"
+            | "execute_command"
+            | "run_command"
+            | "command_execution"
+            | "write"
+            | "write_file"
+            | "write_to_file"
+            | "edit"
+            | "edit_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "patch"
+            | "apply_patch"
+            | "delete"
+            | "delete_file"
+            | "remove"
+            | "move"
+            | "rm"
+            | "mv"
+            | "chmod"
+            | "chown"
+            | "curl"
+            | "wget"
+    )
+}
+
+impl PermissionHook for AllowReadOnlyAndMcpPolicy {
+    fn decide(&self, request: &PermissionRequest) -> Option<String> {
+        let preferred_kinds: &[&str] = if self.is_allowed(request) {
+            &["allow_once", "reject_once", "reject_always"]
+        } else {
+            &["reject_once", "reject_always"]
+        };
+        for kind in preferred_kinds {
+            if let Some(opt) = request.options.iter().find(|o| o.kind == *kind) {
+                return Some(opt.option_id.clone());
+            }
+        }
+        None
+    }
+}
+
 /// Everything a driver needs to launch a session inside a sandbox.
 #[derive(Clone)]
 pub struct SessionContext {
@@ -81,6 +250,8 @@ pub struct SessionContext {
     pub permission_hook: Arc<dyn PermissionHook>,
     /// MCP server descriptors forwarded to agents that accept them.
     pub mcp_servers: Vec<serde_json::Value>,
+    /// Additional workspace directories passed to ACP `session/new`/`session/load`.
+    pub additional_dirs: Vec<String>,
     /// Outbound leak redactor seeded by the orchestrator (plus harness-local secrets).
     pub redactor: Option<LeakRedactor>,
 }
@@ -95,6 +266,7 @@ impl fmt::Debug for SessionContext {
             .field("wrapper", &self.wrapper)
             .field("permission_hook", &self.permission_hook)
             .field("mcp_servers", &RedactedMcpList(&self.mcp_servers))
+            .field("additional_dirs", &self.additional_dirs)
             .field("has_redactor", &self.redactor.is_some())
             .finish()
     }
@@ -111,8 +283,16 @@ impl SessionContext {
             wrapper: Arc::new(IdentityWrapper),
             permission_hook: Arc::new(AllowOncePolicy),
             mcp_servers: Vec::new(),
+            additional_dirs: Vec::new(),
             redactor: None,
         }
+    }
+
+    /// Set additional directories passed to ACP sessions.
+    #[must_use]
+    pub fn with_additional_dirs(mut self, dirs: Vec<String>) -> Self {
+        self.additional_dirs = dirs;
+        self
     }
 
     /// Set the wrapper.
@@ -153,6 +333,15 @@ pub struct TurnOutcome {
     pub stop_reason: String,
     /// Usage for the turn.
     pub usage: Usage,
+    /// Total distinct tool calls observed during the turn.
+    #[serde(default)]
+    pub tool_calls_count: u32,
+    /// Redacted, deduplicated tool names observed during the turn (capped at 64).
+    #[serde(default)]
+    pub tool_names: Vec<String>,
+    /// Distinct web-search tool invocations observed during the turn.
+    #[serde(default)]
+    pub web_searches_count: u32,
 }
 
 /// A live agent session (one agent process / protocol session).

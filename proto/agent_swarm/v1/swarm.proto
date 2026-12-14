@@ -306,6 +306,32 @@ message TaskRequest {
   map<string, string> metadata = 18;
   optional IsolationMode isolation_mode = 19;
   optional SandboxTier sandbox_tier = 20;
+  repeated McpServerSpec mcp_servers = 21;
+}
+
+message McpStdioTransport {
+  string command = 1;
+  repeated string args = 2;
+  map<string, string> env = 3;
+}
+
+message McpHttpTransport {
+  string url = 1;
+  map<string, string> headers = 2;
+}
+
+message McpSseTransport {
+  string url = 1;
+  map<string, string> headers = 2;
+}
+
+message McpServerSpec {
+  string name = 1;
+  oneof transport {
+    McpStdioTransport stdio = 2;
+    McpHttpTransport http = 3;
+    McpSseTransport sse = 4;
+  }
 }
 
 message TaskResult {
@@ -326,6 +352,9 @@ message TaskResult {
   optional string auth_slot = 11;
   LossReport loss_report = 12;
   uint64 last_event_seq = 13;
+  uint32 tool_calls_count = 14;
+  repeated string tool_names = 15;
+  uint32 web_searches_count = 16;
 }
 
 message ApiError {

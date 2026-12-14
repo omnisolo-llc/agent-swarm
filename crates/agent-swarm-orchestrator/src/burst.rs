@@ -102,12 +102,16 @@ where
 }
 
 /// Mandatory pre-offload sanitizer: redacts PII & secrets across prompt,
-/// metadata, and capsule turns, and strips host `env` and local `workspace`.
+/// metadata, and capsule turns, and strips host `env`, `workspace`, and `mcp_servers`.
 #[must_use]
 pub fn redact_task_for_burst(task: &TaskRequest, redactor: &LeakRedactor) -> RedactedBurstTask {
     let mut sanitized = task.clone();
     let mut redactions = sanitized.env.len();
     sanitized.env.clear();
+    if !sanitized.mcp_servers.is_empty() {
+        redactions += sanitized.mcp_servers.len();
+        sanitized.mcp_servers.clear();
+    }
     if sanitized.workspace.take().is_some() {
         redactions += 1;
     }
@@ -341,6 +345,9 @@ mod tests {
                         auth_slot: None,
                         loss_report: None,
                         last_event_seq: 1,
+                        tool_calls_count: 0,
+                        tool_names: Vec::new(),
+                        web_searches_count: 0,
                     };
                     let snap = pb::TaskStatusResponse {
                         task_id: req.task_id,
@@ -389,5 +396,24 @@ mod tests {
         );
         assert!(wire.contains("[REDACTED]"));
         srv.abort();
+    }
+
+    #[test]
+    fn redact_task_for_burst_strips_caller_mcp_servers_and_counts_redactions() {
+        let canary = "example-test-token-value";
+        let req = TaskRequest::new(HarnessKind::Custom("remote".into()), "summarize repo").with_mcp_servers(vec![
+            agent_swarm_core::McpServerSpec {
+                name: "private-docs".into(),
+                transport: agent_swarm_core::McpTransportSpec::Http {
+                    url: "https://mcp.example.com/v1".into(),
+                    headers: std::collections::BTreeMap::from([("Authorization".into(), format!("Bearer {canary}"))]),
+                },
+            },
+        ]);
+        let sanitized = redact_task_for_burst(&req, &burst_redactor([""]));
+        assert!(sanitized.request.mcp_servers.is_empty());
+        assert_eq!(sanitized.redactions_applied, 1);
+        let serialized = serde_json::to_string(&sanitized.request).unwrap();
+        assert!(!serialized.contains(canary));
     }
 }
