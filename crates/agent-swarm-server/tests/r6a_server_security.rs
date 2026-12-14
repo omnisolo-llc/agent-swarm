@@ -2,7 +2,7 @@
 
 use agent_swarm_harnesses::custom::DEFAULT_DONE_MARKER;
 use agent_swarm_server::config::{DaemonConfig, HarnessEntry};
-use agent_swarm_server::{AppState, router, token_matches};
+use agent_swarm_server::{AppState, router, token_matches, validate_bind};
 use axum::http::HeaderValue;
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -106,6 +106,14 @@ fn token_matches_rejects_padding_control_chars_and_blank_expected_tokens() {
     assert!(!token_matches("   ", Some(&HeaderValue::from_static("Bearer    "))));
     assert!(!token_matches(" secret", Some(&HeaderValue::from_static("Bearer  secret"))));
     assert!(!token_matches("sec\nret", Some(&HeaderValue::from_static("Bearer secret"))));
+
+    // `validate_bind` also rejects whitespace-only, padded, and control-char tokens.
+    let lo: std::net::SocketAddr = "127.0.0.1:7878".parse().unwrap();
+    let any: std::net::SocketAddr = "0.0.0.0:7878".parse().unwrap();
+    assert!(validate_bind(&lo, Some("                "), false).is_err());
+    assert!(validate_bind(&lo, Some(" 0123456789abcdef"), false).is_err());
+    assert!(validate_bind(&any, Some("0123456789abcdef\n"), true).is_err());
+    assert!(validate_bind(&any, Some("0123456789abcdef"), true).is_ok());
 }
 
 #[tokio::test]

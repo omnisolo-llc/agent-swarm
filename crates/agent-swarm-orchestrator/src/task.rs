@@ -135,9 +135,8 @@ impl TaskRecord {
         }
     }
 
-    pub fn emit(&self, kind: SwarmEventKind) -> u64 {
+    fn push_event_locked(&self, inner: &mut Inner, kind: SwarmEventKind) -> u64 {
         let kind = scrub_event_kind(&self.redactor, kind);
-        let mut inner = self.inner.lock();
         let ev = self.seq.stamp(&self.id, inner.session_id.as_ref(), kind);
         let seq = ev.seq;
         let ev_bytes = estimate_event_bytes(&ev);
@@ -158,6 +157,14 @@ impl TaskRecord {
             }
         }
         seq
+    }
+
+    pub fn emit(&self, kind: SwarmEventKind) -> u64 {
+        let mut inner = self.inner.lock();
+        if inner.state.is_terminal() {
+            return self.seq.last();
+        }
+        self.push_event_locked(&mut inner, kind)
     }
 
     pub fn subscribe(&self, after_seq: u64) -> (Vec<SwarmEvent>, broadcast::Receiver<SwarmEvent>) {
@@ -191,14 +198,14 @@ impl TaskRecord {
         self.seq.last()
     }
 
-    /// Record the terminal outcome exactly once and emit `Finished`.
+    /// Record the terminal outcome exactly once and atomically emit `Finished`.
     pub fn finish(&self, outcome: Result<TaskResult, SwarmError>) {
-        let (status, error_msg) = {
+        {
             let mut inner = self.inner.lock();
             if inner.state.is_terminal() {
                 return;
             }
-            match outcome {
+            let (status, error_msg) = match outcome {
                 Ok(mut result) => {
                     result.output = self.redactor.redact_owned(result.output);
                     result.error = result.error.map(|m| self.redactor.redact_owned(m));
@@ -231,11 +238,11 @@ impl TaskRecord {
                     inner.error = Some(te);
                     (if cancelled { TaskStatus::Cancelled } else { TaskStatus::Failed }, Some(msg))
                 }
-            }
-        };
-        self.emit(SwarmEventKind::Finished { status, error: error_msg });
+            };
+            self.push_event_locked(&mut inner, SwarmEventKind::Finished { status, error: error_msg });
+            inner.tx = None;
+        }
         let _ = self.done_tx.send_replace(true);
-        self.inner.lock().tx = None;
     }
 
     pub fn snapshot(&self) -> TaskSnapshot {
@@ -366,5 +373,40 @@ mod tests {
             .expect("wait() must not deadlock when finish() ran with zero watch receivers")
             .unwrap_err();
         assert_eq!(err.code, "CANCELLED");
+    }
+
+    #[tokio::test]
+    async fn concurrent_finish_and_subscribe_never_drops_finished_event() {
+        for iter in 0..200u64 {
+            let rec = std::sync::Arc::new(TaskRecord::new(
+                TaskId::new(format!("t-race-{iter}")),
+                16,
+                LeakRedactor::default(),
+            ));
+            rec.emit(SwarmEventKind::Queued { position: 0 });
+            let rec_finish = std::sync::Arc::clone(&rec);
+            let rec_sub = std::sync::Arc::clone(&rec);
+
+            let finish_task = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                rec_finish.finish(Err(SwarmError::Cancelled));
+            });
+            let sub_task = tokio::spawn(async move {
+                let (replay, mut rx) = rec_sub.subscribe(0);
+                if replay.iter().any(|e| matches!(e.kind, SwarmEventKind::Finished { .. })) {
+                    return true;
+                }
+                while let Ok(ev) = rx.recv().await {
+                    if matches!(ev.kind, SwarmEventKind::Finished { .. }) {
+                        return true;
+                    }
+                }
+                false
+            });
+
+            let (f_res, seen_finished) = tokio::join!(finish_task, sub_task);
+            f_res.unwrap();
+            assert!(seen_finished.unwrap(), "iteration {iter}: subscriber missed terminal Finished event");
+        }
     }
 }

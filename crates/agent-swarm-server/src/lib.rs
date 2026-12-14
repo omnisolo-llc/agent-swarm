@@ -255,9 +255,16 @@ fn decode_pb<M: prost::Message + Default>(body: &[u8], fmt: WireFormat, what: &s
     })
 }
 
+/// Validate a configured bearer token (rejects empty/whitespace-only,
+/// leading/trailing whitespace padding, or ASCII control characters).
+#[must_use]
+pub fn is_valid_configured_token(token: &str) -> bool {
+    !token.is_empty() && token.trim() == token && !token.bytes().any(|b| b.is_ascii_control())
+}
+
 /// Constant-time bearer token check (rejects control characters and pre-trim whitespace padding).
 pub fn token_matches(expected: &str, header_value: Option<&HeaderValue>) -> bool {
-    if expected.is_empty() || expected.trim() != expected || expected.bytes().any(|b| b.is_ascii_control()) {
+    if !is_valid_configured_token(expected) {
         return false;
     }
     let Some(raw) = header_value.and_then(|v| v.to_str().ok()) else { return false };
@@ -340,8 +347,16 @@ pub fn validate_bind(addr: &SocketAddr, token: Option<&str>, allow_remote: bool)
     if !loopback && token.is_none_or(str::is_empty) {
         return Err(format!("refusing to bind non-loopback address {addr} without a bearer token"));
     }
-    if token.is_some_and(|t| !t.is_empty() && t.len() < 16) {
-        return Err("bearer token must be at least 16 characters".into());
+    if let Some(t) = token.filter(|t| !t.is_empty()) {
+        if !is_valid_configured_token(t) {
+            return Err(
+                "bearer token must not be whitespace-only, padded with whitespace, or contain control characters"
+                    .into(),
+            );
+        }
+        if t.len() < 16 {
+            return Err("bearer token must be at least 16 characters".into());
+        }
     }
     Ok(())
 }

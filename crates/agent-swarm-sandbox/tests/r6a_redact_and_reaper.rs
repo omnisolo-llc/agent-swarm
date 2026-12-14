@@ -1,11 +1,18 @@
 //! Regression tests for leak-redaction overflow safety and orphan zombie reaping.
 
-use agent_swarm_sandbox::{LeakRedactor, REDACTED, is_pid1_or_subreaper, reap_orphan_zombies};
+use agent_swarm_sandbox::{
+    LeakRedactor, REDACTED, TrackedChildGuard, is_pid1_or_subreaper, reap_orphan_zombies, tracked_child_pids,
+};
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
+
+#[cfg(target_os = "linux")]
+static REAPER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn with_secrets_handles_regex_size_overflow_without_panic_and_still_redacts() {
-    // Generate enough distinct secrets to blow past regex's 10 MiB compiled-size
-    // ceiling so `build_exact` falls back to exact `match_indices` scanning.
+    // Generate enough distinct secrets to blow past the 64 MiB compiled-size
+    // ceiling in `build_exact` so `LeakRedactor` falls back to exact `match_indices`.
     let count = 65_000usize;
     let mut secrets = Vec::with_capacity(count);
     for i in 0..count {
@@ -35,6 +42,7 @@ fn reap_orphan_zombies_is_safe_and_reaps_untracked_zombies() {
 
     #[cfg(target_os = "linux")]
     {
+        let _reaper_lock = REAPER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Spawn a real child via `fork` + `_exit(0)` that is NOT wrapped in
         // `tokio::process::Child`, let it enter zombie state ('Z'), verify
         // `exclude_pids` shields it, and then verify `reap_orphan_zombies` reaps it.
@@ -75,4 +83,42 @@ fn reap_orphan_zombies_is_safe_and_reaps_untracked_zombies() {
         let rc = unsafe { libc::waitpid(child_pid, &mut status, libc::WNOHANG) };
         assert_eq!(rc, -1, "reaped child should no longer be waitable");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tracked_child_guard_protects_live_zombie_exit_status_from_orphan_reaper() {
+    let _reaper_lock = REAPER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Spawn a child exiting with code 42, register it with TrackedChildGuard,
+    // verify `reap_orphan_zombies(&[])` leaves it intact for its real owner,
+    // and verify `waitpid` still observes exit code 42.
+    // SAFETY: child immediately calls `_exit(42)`.
+    let child_pid = unsafe { libc::fork() };
+    assert!(child_pid >= 0, "fork failed");
+    if child_pid == 0 {
+        // SAFETY: async-signal-safe immediate exit.
+        unsafe { libc::_exit(42) };
+    }
+    let pid_u32 = child_pid as u32;
+    let mut guard = TrackedChildGuard::new(Some(pid_u32));
+    assert!(tracked_child_pids().contains(&pid_u32));
+
+    let stat_path = format!("/proc/{pid_u32}/stat");
+    for _ in 0..100 {
+        if let Ok(stat) = std::fs::read_to_string(&stat_path) {
+            if stat.rfind(')').is_some_and(|i| stat.get(i + 2..i + 3) == Some("Z")) {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let _ = reap_orphan_zombies(&[]);
+    let mut status: libc::c_int = 0;
+    // SAFETY: `child_pid` is still owned and waitable because `TrackedChildGuard` protected it.
+    let rc = unsafe { libc::waitpid(child_pid, &mut status, libc::WNOHANG) };
+    assert_eq!(rc, child_pid, "tracked zombie child must remain waitable by owner");
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 42);
+    guard.disarm();
+    assert!(!tracked_child_pids().contains(&pid_u32));
 }

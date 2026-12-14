@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let token = match std::env::var(&args.token_env) {
         Ok(raw) if raw.is_empty() => None,
         Ok(raw) => {
-            if raw.trim().is_empty() || raw.bytes().any(|b| b.is_ascii_control()) || raw != raw.trim() {
+            if !agent_swarm_server::is_valid_configured_token(&raw) {
                 return Err(format!(
                     "{} must not be whitespace-only, padded with whitespace, or contain control characters",
                     args.token_env
@@ -77,9 +77,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             };
             while sigchld.recv().await.is_some() {
-                // Brief yield so tokio::process::Child can claim direct children before reaping orphans.
+                // Brief yield so direct children can claim exit status before orphan reaping.
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                let reaped = agent_swarm_sandbox::reap_orphan_zombies(&[]);
+                let tracked = agent_swarm_sandbox::tracked_child_pids();
+                let reaped = agent_swarm_sandbox::reap_orphan_zombies(&tracked);
                 if reaped > 0 {
                     tracing::debug!(reaped, "reaped orphan zombie children");
                 }
@@ -100,7 +101,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => tracing::warn!(error = %e, "maintenance failed"),
             }
             if agent_swarm_sandbox::is_pid1_or_subreaper() {
-                let _ = agent_swarm_sandbox::reap_orphan_zombies(&[]);
+                let tracked = agent_swarm_sandbox::tracked_child_pids();
+                let _ = agent_swarm_sandbox::reap_orphan_zombies(&tracked);
             }
         }
     });

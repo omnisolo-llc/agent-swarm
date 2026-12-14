@@ -1,7 +1,7 @@
 //! Zero-mock integration regression tests for PR A resource limits,
 //! lifecycle bounds, task-trimming HoL fairness, and session-spawn serialization.
 
-use agent_swarm_core::{HarnessKind, OnMissing, SandboxTier, SessionPolicy, TaskRequest};
+use agent_swarm_core::{HarnessKind, IsolationMode, OnMissing, SandboxTier, SessionPolicy, TaskRequest};
 use agent_swarm_harnesses::HarnessRegistry;
 use agent_swarm_harnesses::custom::{CustomCliConfig, CustomCliDriver, DEFAULT_DONE_MARKER};
 use agent_swarm_orchestrator::{OrchestratorConfig, SlotState, SwarmOrchestrator, WarmPoolSpec};
@@ -294,5 +294,36 @@ async fn concurrent_reuse_session_initial_spawn_rejects_race_with_session_busy()
         }
         other => panic!("expected exactly 1 success and 1 SESSION_BUSY race rejection, got: {other:?}"),
     }
+    orch.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn stale_shared_slot_eviction_preserves_min_warm_exclusive_slot() {
+    let (_dir, orch) = setup(|cfg| {
+        cfg.warm_pools =
+            vec![WarmPoolSpec { harness: worker_kind(), tier: SandboxTier::LocalProcess, min_warm: 1, max_slots: 4 }];
+        cfg.session_idle_ttl_ms = 40;
+    });
+    orch.warm_up().await.unwrap();
+    let initial = orch.pool_status().slots;
+    assert_eq!(initial.len(), 1);
+    let excl_id = initial[0].slot_id.clone();
+
+    let mut req = TaskRequest::new(worker_kind(), "echo shared");
+    req.isolation_mode = Some(IsolationMode::SharedSandbox);
+    let res = orch.run(req).await.unwrap();
+    assert_eq!(res.output, "shared");
+    assert_ne!(res.slot_id, excl_id);
+    assert_eq!(orch.pool_status().slots.len(), 2);
+
+    // Close the shared session now so BOTH the empty shared slot and the warm
+    // exclusive slot age past `session_idle_ttl_ms` together.
+    assert!(orch.close_session(&res.session_id).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    orch.run_maintenance().await.unwrap();
+
+    let after = orch.pool_status().slots;
+    assert_eq!(after.len(), 1, "min_warm=1 exclusive slot must be preserved");
+    assert_eq!(after[0].slot_id, excl_id, "exclusive min_warm slot must not be evicted below min_warm");
     orch.shutdown(Duration::from_secs(2)).await;
 }

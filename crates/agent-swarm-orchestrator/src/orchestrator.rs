@@ -3086,6 +3086,9 @@ impl SwarmOrchestrator {
                         && now.saturating_sub(s.last_used_ms) > self.cfg.session_idle_ttl_ms
                     {
                         stale_ids.push(s.id.clone());
+                        if let Some(c) = pooled_counts.get_mut(&s.harness) {
+                            *c = c.saturating_sub(1);
+                        }
                     }
                 } else if s.state == SlotState::Busy {
                     if let Some(ref sid) = s.session {
