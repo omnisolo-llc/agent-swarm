@@ -378,3 +378,132 @@ impl DiscussionOutcome {
         matches!(self, Self::Resolved { .. })
     }
 }
+
+/// Handshake metadata received in the server's `room.connected` frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomConnectedInfo {
+    pub room_id: String,
+    pub tenant_id: String,
+    pub agent_id: Option<String>,
+    pub open_threads: u64,
+}
+
+/// Events emitted by an `agent-room` WebSocket connection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum RoomWsEvent {
+    #[serde(rename = "room.connected")]
+    RoomConnected {
+        room_id: String,
+        tenant_id: String,
+        #[serde(default)]
+        agent_id: Option<String>,
+        open_threads: u64,
+    },
+    #[serde(rename = "thread.opened")]
+    ThreadOpened { thread: Box<ThreadRecord> },
+    #[serde(rename = "participants_added")]
+    ParticipantsAdded {
+        thread_id: String,
+        room_id: String,
+        #[serde(default)]
+        added_agent_ids: Vec<String>,
+        #[serde(default)]
+        invited_agent_ids: Vec<String>,
+    },
+    #[serde(rename = "thread.message")]
+    ThreadMessage { thread_id: String, message: Box<ThreadMessageRecord> },
+    #[serde(rename = "thread.resolved")]
+    ThreadResolved { thread: Box<ThreadRecord>, verdict: Box<ConsensusVerdict> },
+    #[serde(rename = "ack")]
+    Ack { thread_id: String, message_id: String, thread_status: ThreadStatus },
+    #[serde(rename = "error")]
+    Error {
+        #[serde(default)]
+        status: Option<u16>,
+        code: String,
+        message: String,
+        #[serde(default)]
+        details: Option<Value>,
+    },
+    #[serde(rename = "pong")]
+    Pong,
+}
+
+/// Outbound `thread.message` payload sent over an authenticated WebSocket.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoomWsPostMessage {
+    pub thread_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub role: ThreadMessageRole,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<ThreadVerdictVote>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risks: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_qty_pct: Option<f64>,
+}
+
+impl RoomWsPostMessage {
+    /// Build a structured vote frame.
+    #[must_use]
+    pub fn vote(
+        thread_id: impl Into<String>,
+        verdict: ThreadVerdictVote,
+        summary: impl Into<String>,
+        confidence: Option<f64>,
+        risks: Vec<String>,
+        suggested_qty_pct: Option<f64>,
+    ) -> Self {
+        Self {
+            thread_id: thread_id.into(),
+            agent_id: None,
+            role: ThreadMessageRole::Vote,
+            verdict: Some(verdict),
+            confidence,
+            summary: summary.into(),
+            risks,
+            suggested_qty_pct,
+        }
+    }
+
+    /// Build a non-vote opinion, challenge, or evidence frame.
+    #[must_use]
+    pub fn comment(
+        thread_id: impl Into<String>,
+        role: ThreadMessageRole,
+        summary: impl Into<String>,
+        risks: Vec<String>,
+    ) -> Self {
+        Self {
+            thread_id: thread_id.into(),
+            agent_id: None,
+            role,
+            verdict: None,
+            confidence: None,
+            summary: summary.into(),
+            risks,
+            suggested_qty_pct: None,
+        }
+    }
+
+    /// Attach an explicit `agent_id` (must match the WebSocket's authenticated `agent_id`).
+    #[must_use]
+    pub fn with_agent_id(mut self, agent_id: impl Into<String>) -> Self {
+        self.agent_id = Some(agent_id.into());
+        self
+    }
+}
+
+/// Outbound WebSocket commands supported by `agent-room`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RoomWsCommand {
+    /// Heartbeat `"ping"` frame answered by server `"pong"`.
+    Ping,
+    /// Structured `"thread.message"` frame.
+    ThreadMessage(RoomWsPostMessage),
+}

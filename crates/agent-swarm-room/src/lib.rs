@@ -10,21 +10,25 @@
 //!   [`ThreadState`] and return an optional structured [`PostMessageRequest`].
 //! - Constant-time HMAC-SHA256 callback verification helpers
 //!   ([`verify_callback_signature`] and [`verify_timestamped_callback_signature`]).
+//! - [`RoomWsClient`] for ticket-authenticated real-time WebSocket event streaming
+//!   and participant message submission.
 
 pub mod client;
 pub mod error;
 pub mod models;
 pub mod signature;
+pub mod ws;
 
 pub use client::{AgentRoomClient, AgentRoomClientConfig, DiscussionParticipant};
 pub use error::RoomError;
 pub use models::{
     AgentConsentConfig, AgentConsentRecord, CloseThreadRequest, ConsensusVerdict, ConsensusVerdictKind,
     DiscussionOutcome, ExcludedAgent, ExcludedAgentReason, OpenThreadRequest, PostMessageRequest, PostMessageResponse,
-    ThreadMessageRecord, ThreadMessageRole, ThreadRecord, ThreadState, ThreadStatus, ThreadVerdictVote,
-    WsTicketRequest, WsTicketResponse,
+    RoomConnectedInfo, RoomWsCommand, RoomWsEvent, RoomWsPostMessage, ThreadMessageRecord, ThreadMessageRole,
+    ThreadRecord, ThreadState, ThreadStatus, ThreadVerdictVote, WsTicketRequest, WsTicketResponse,
 };
 pub use signature::{
     sign_callback_payload, sign_timestamped_callback_payload, verify_callback_signature,
     verify_timestamped_callback_signature,
 };
+pub use ws::{RoomWsClient, RoomWsConfig, RoomWsTarget, build_ws_url, validate_ws_path};
