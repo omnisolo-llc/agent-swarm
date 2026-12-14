@@ -76,8 +76,8 @@ class AsyncSwarmClient:
         base_url: Server root, e.g. ``http://127.0.0.1:7878``.
         token: Bearer token (sent as ``Authorization: Bearer <token>``). ``None``
             sends no credentials (only ``/healthz`` is unauthenticated).
-        transport: Optional ``httpx.AsyncBaseTransport`` (e.g.
-            ``httpx.MockTransport`` in tests, or a Unix-socket transport).
+        transport: Optional ``httpx.AsyncBaseTransport`` (e.g. a custom
+            ``httpx.AsyncHTTPTransport`` or Unix-socket transport).
         timeout: Default request timeout in seconds.
         headers: Extra headers added to every request.
         client: Bring your own ``httpx.AsyncClient`` (``base_url``/``transport``
