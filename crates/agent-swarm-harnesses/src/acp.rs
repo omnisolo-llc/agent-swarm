@@ -619,13 +619,15 @@ impl RpcPeer {
             Some(option) => {
                 let decision = if option.kind.is_empty() { option.option_id.clone() } else { option.kind.clone() };
                 if matches!(decision.as_str(), "reject_once" | "reject_always") {
-                    let req_kind = tool_call.get("kind").and_then(Value::as_str).unwrap_or("");
-                    let req_name = tool_call.get("name").and_then(Value::as_str).unwrap_or("");
+                    let req_kind = self.redactor.redact(tool_call.get("kind").and_then(Value::as_str).unwrap_or(""));
+                    let req_name = self.redactor.redact(tool_call.get("name").and_then(Value::as_str).unwrap_or(""));
+                    let redacted_tool = self.redactor.redact(&tool);
+                    let redacted_decision = self.redactor.redact(&decision);
                     tracing::warn!(
-                        tool = %tool,
+                        tool = %redacted_tool,
                         kind = %req_kind,
                         name = %req_name,
-                        decision = %decision,
+                        decision = %redacted_decision,
                         "ACP permission request rejected"
                     );
                 }
@@ -633,10 +635,11 @@ impl RpcPeer {
                 json!({ "outcome": { "outcome": "selected", "optionId": option.option_id } })
             }
             None => {
-                let req_kind = tool_call.get("kind").and_then(Value::as_str).unwrap_or("");
-                let req_name = tool_call.get("name").and_then(Value::as_str).unwrap_or("");
+                let req_kind = self.redactor.redact(tool_call.get("kind").and_then(Value::as_str).unwrap_or(""));
+                let req_name = self.redactor.redact(tool_call.get("name").and_then(Value::as_str).unwrap_or(""));
+                let redacted_tool = self.redactor.redact(&tool);
                 tracing::warn!(
-                    tool = %tool,
+                    tool = %redacted_tool,
                     kind = %req_kind,
                     name = %req_name,
                     "ACP permission request cancelled"
@@ -1419,5 +1422,91 @@ mod tests {
         }
         assert_eq!(peer.pending_permission_count(), 0);
         child.terminate(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn decide_permission_redacts_secrets_in_warning_logs() {
+        use std::fmt::Write as _;
+
+        struct CaptureSubscriber {
+            logs: Arc<parking_lot::Mutex<Vec<String>>>,
+        }
+
+        struct LineVisitor(String);
+        impl tracing::field::Visit for LineVisitor {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                let _ = write!(self.0, "{}={value} ", field.name());
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                let _ = write!(self.0, "{}={value:?} ", field.name());
+            }
+        }
+
+        impl tracing::Subscriber for CaptureSubscriber {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() <= tracing::Level::WARN
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut visitor = LineVisitor(String::new());
+                event.record(&mut visitor);
+                self.logs.lock().push(visitor.0);
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        #[derive(Debug)]
+        struct RejectFirstHook;
+        impl PermissionHook for RejectFirstHook {
+            fn decide(&self, request: &PermissionRequest) -> Option<String> {
+                request.options.first().map(|o| o.option_id.clone())
+            }
+        }
+
+        let canary = "canary-secret-xyz987";
+        let (mut child, io) = ManagedChild::spawn(&ProcessSpec::new("/bin/cat")).await.unwrap();
+        let (events, _) = broadcast::channel(16);
+        let peer = RpcPeer::new(
+            io.stdin,
+            events,
+            Arc::new(RejectFirstHook),
+            SessionId::new("s-redact"),
+            LeakRedactor::new([canary]),
+        );
+
+        let logs = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let subscriber = CaptureSubscriber { logs: Arc::clone(&logs) };
+
+        tracing::subscriber::with_default(subscriber, || {
+            peer.decide_permission(&json!({
+                "toolCall": {
+                    "title": format!("curl -H {canary}"),
+                    "kind": format!("kind-{canary}"),
+                    "name": format!("name-{canary}")
+                },
+                "options": [{ "optionId": "reject-1", "kind": "reject_once", "name": "Reject" }]
+            }));
+            peer.decide_permission(&json!({
+                "toolCall": {
+                    "title": format!("cancel {canary}"),
+                    "kind": format!("cancel-kind-{canary}"),
+                    "name": format!("cancel-name-{canary}")
+                },
+                "options": []
+            }));
+        });
+
+        child.terminate(Duration::from_millis(100)).await;
+        let captured = logs.lock();
+        assert_eq!(captured.len(), 2, "expected rejected and cancelled warn logs: {:?}", *captured);
+        for line in captured.iter() {
+            assert!(!line.contains(canary), "unredacted secret leaked into tracing log: {line}");
+            assert!(line.contains("[REDACTED]"), "expected redaction marker in tracing log: {line}");
+        }
     }
 }

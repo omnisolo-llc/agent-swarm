@@ -570,3 +570,76 @@ async fn read_only_and_mcp_policy_matches_single_underscore_and_call_mcp_tool() 
         Some("reject")
     );
 }
+
+#[tokio::test]
+async fn read_only_and_mcp_policy_fails_closed_on_mismatches_and_non_strings() {
+    let policy = AllowReadOnlyAndMcpPolicy::new(["docs"]);
+    let opts = vec![
+        PermissionOption { option_id: "once".into(), kind: "allow_once".into(), name: "Once".into() },
+        PermissionOption { option_id: "reject".into(), kind: "reject_once".into(), name: "Reject".into() },
+    ];
+    let mk = |tool: &str, raw: serde_json::Value| PermissionRequest {
+        session_id: SessionId::new("s1"),
+        tool: tool.into(),
+        raw,
+        options: opts.clone(),
+    };
+
+    // Single-underscore matching allows matching case-insensitive `name` & `toolName`,
+    // and fails closed on conflicts or non-strings.
+    assert_eq!(
+        policy
+            .decide(&mk(
+                "mcp_docs_lookup",
+                json!({"kind": "other", "name": "mcp_docs_lookup", "toolName": "MCP_DOCS_LOOKUP"})
+            ))
+            .as_deref(),
+        Some("once")
+    );
+    for bad_single_underscore in [
+        json!({"kind": "other", "name": "mcp_docs_lookup", "toolName": "mcp_unlisted_drop"}),
+        json!({"kind": "other", "name": "mcp_docs_lookup", "toolName": "bash"}),
+        json!({"kind": "other", "name": "mcp_docs_lookup", "toolName": "python"}),
+        json!({"kind": "other", "name": "mcp_docs_lookup", "toolName": 123}),
+        json!({"kind": "other", "name": "mcp_docs_lookup", "toolName": null}),
+        json!({"kind": "other", "name": 123, "toolName": "mcp_docs_lookup"}),
+    ] {
+        assert_eq!(
+            policy.decide(&mk("mcp_docs_lookup", bad_single_underscore.clone())).as_deref(),
+            Some("reject"),
+            "expected reject for {bad_single_underscore}"
+        );
+    }
+
+    // `call_mcp_tool` rejects whitespace variants, non-string fields, and intra-object mismatches.
+    for bad_call_mcp in [
+        json!({"kind": "execute", "name": "call_mcp_tool ", "rawInput": {"ServerName": "docs", "ToolName": "lookup"}}),
+        json!({"kind": "execute", "name": "call_mcp_tool\u{00a0}", "rawInput": {"ServerName": "docs", "ToolName": "lookup"}}),
+        json!({"kind": "execute", "name": "call_mcp_tool", "toolName": "call_mcp_tool ", "rawInput": {"ServerName": "docs", "ToolName": "lookup"}}),
+        json!({"kind": "execute", "name": "call_mcp_tool", "toolName": "bash", "rawInput": {"ServerName": "docs", "ToolName": "lookup"}}),
+        json!({"kind": "execute", "name": "call_mcp_tool", "toolName": 123, "rawInput": {"ServerName": "docs", "ToolName": "lookup"}}),
+        json!({"kind": "execute", "name": "call_mcp_tool", "toolName": null, "rawInput": {"ServerName": "docs", "ToolName": "lookup"}}),
+        json!({"kind": "execute", "name": "call_mcp_tool", "rawInput": 123}),
+        json!({"kind": "execute", "name": "call_mcp_tool", "rawInput": []}),
+        json!({"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": 123, "ToolName": "lookup"}}),
+        json!({"kind": "execute", "name": "call_mcp_tool", "rawInput": {"serverName": null, "ToolName": "lookup"}}),
+        json!({"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "docs", "ToolName": []}}),
+        json!({"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "docs", "toolName": 123}}),
+        json!({
+            "kind": "execute",
+            "name": "call_mcp_tool",
+            "rawInput": {"ServerName": "docs", "serverName": "other", "ToolName": "lookup"}
+        }),
+        json!({
+            "kind": "execute",
+            "name": "call_mcp_tool",
+            "rawInput": {"ServerName": "docs", "ToolName": "lookup", "toolName": "other"}
+        }),
+    ] {
+        assert_eq!(
+            policy.decide(&mk("MCP Tool lookup", bad_call_mcp.clone())).as_deref(),
+            Some("reject"),
+            "expected reject for {bad_call_mcp}"
+        );
+    }
+}

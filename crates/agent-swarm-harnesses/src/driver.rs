@@ -142,14 +142,14 @@ impl AllowReadOnlyAndMcpPolicy {
         if !matches!(kind, None | Some("other" | "execute" | "read" | "search" | "fetch" | "think")) {
             return false;
         }
-        let Some(name) = raw.get("name").and_then(serde_json::Value::as_str).map(str::trim) else {
+        let Some(name) = raw.get("name").and_then(serde_json::Value::as_str) else {
             return false;
         };
         if name != "call_mcp_tool" {
             return false;
         }
         if let Some(tool_name) = raw.get("toolName")
-            && tool_name.as_str().map(str::trim) != Some("call_mcp_tool")
+            && tool_name.as_str() != Some("call_mcp_tool")
         {
             return false;
         }
@@ -210,13 +210,17 @@ impl AllowReadOnlyAndMcpPolicy {
         }
         // Single-underscore structured MCP names (`mcp_<server>_<tool>`) are matched strictly
         // on structured `raw.name` / `raw.toolName`, never on free-form `title` / `request.tool`.
-        for candidate in [
-            raw.get("name").and_then(serde_json::Value::as_str),
-            raw.get("toolName").and_then(serde_json::Value::as_str),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        // When both fields are present, both must be strings and agree case-insensitively.
+        let structured_name = match (raw.get("name"), raw.get("toolName")) {
+            (Some(a), Some(b)) => match (a.as_str(), b.as_str()) {
+                (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => Some(a),
+                _ => None,
+            },
+            (Some(a), None) => a.as_str(),
+            (None, Some(b)) => b.as_str(),
+            (None, None) => None,
+        };
+        if let Some(candidate) = structured_name {
             let lower = candidate.trim().to_ascii_lowercase();
             for server in &self.mcp_servers {
                 let prefix = format!("mcp_{server}_");
