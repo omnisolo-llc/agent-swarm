@@ -565,4 +565,41 @@ describe("SwarmClient.streamEvents", () => {
     expect(err).toBeInstanceOf(Error);
     expect(recorded).toHaveLength(1);
   });
+
+  it("submits TaskRequest.mcp_servers over Protobuf and decodes TaskResult tool telemetry", async () => {
+    const outRes = result({
+      tool_calls_count: 3,
+      tool_names: ["read_file", "platform_quote"],
+      web_searches_count: 1,
+    });
+    handler = (_req, res) => pb(res, 200, encodeTaskResult(outRes));
+    const got = await client().run(
+      taskRequest("acp_v1", "check quote", {
+        mcp_servers: [
+          {
+            name: "platform",
+            transport: {
+              type: "http",
+              url: "http://platform-api.example.svc.cluster.local:8501/api/v1/platform/mcp",
+              headers: { Authorization: "Bearer mcp-client-canary" },
+            },
+          },
+        ],
+      }),
+    );
+    expect(got.tool_calls_count).toBe(3);
+    expect(got.tool_names).toEqual(["read_file", "platform_quote"]);
+    expect(got.web_searches_count).toBe(1);
+    const decodedReq = decodeTaskRequest(new Uint8Array(recorded[0]!.body));
+    expect(decodedReq.mcp_servers).toEqual([
+      {
+        name: "platform",
+        transport: {
+          type: "http",
+          url: "http://platform-api.example.svc.cluster.local:8501/api/v1/platform/mcp",
+          headers: { Authorization: "Bearer mcp-client-canary" },
+        },
+      },
+    ]);
+  });
 });

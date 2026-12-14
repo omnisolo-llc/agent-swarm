@@ -143,8 +143,8 @@ def task_request(
 
     Extra keyword arguments (``tenant_id``, ``multi_tenant``, ``priority``,
     ``model``, ``workspace``, ``env``, ``timeout_ms``, ``budget_micro_usd``,
-    ``capsule``, ``metadata``, ``task_id``, ``required_capabilities``) are
-    copied through verbatim.
+    ``capsule``, ``metadata``, ``task_id``, ``required_capabilities``,
+    ``mcp_servers``) are copied through verbatim.
     """
     req: Dict[str, Any] = {"harness": validate_harness(harness), "prompt": prompt}
     if policy is not None:

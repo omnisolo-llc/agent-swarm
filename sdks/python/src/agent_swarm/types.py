@@ -32,6 +32,11 @@ __all__ = [
     "LossReport",
     "Usage",
     "TaskRequest",
+    "McpStdioTransport",
+    "McpHttpTransport",
+    "McpSseTransport",
+    "McpTransportSpec",
+    "McpServerSpec",
     "TaskResult",
     "ErrorBody",
     "TaskStatusResponse",
@@ -174,6 +179,42 @@ class Usage(TypedDict):
     cost_micro_usd: int
 
 
+class _McpStdioTransportBase(TypedDict):
+    type: Literal["stdio"]
+    command: str
+
+
+class McpStdioTransport(_McpStdioTransportBase, total=False):
+    args: List[str]
+    env: Dict[str, str]
+
+
+class _McpHttpTransportBase(TypedDict):
+    type: Literal["http"]
+    url: str
+
+
+class McpHttpTransport(_McpHttpTransportBase, total=False):
+    headers: Dict[str, str]
+
+
+class _McpSseTransportBase(TypedDict):
+    type: Literal["sse"]
+    url: str
+
+
+class McpSseTransport(_McpSseTransportBase, total=False):
+    headers: Dict[str, str]
+
+
+McpTransportSpec = Union[McpStdioTransport, McpHttpTransport, McpSseTransport]
+
+
+class McpServerSpec(TypedDict):
+    name: str
+    transport: McpTransportSpec
+
+
 class _TaskRequestBase(TypedDict):
     harness: HarnessKind
     prompt: str
@@ -198,9 +239,10 @@ class TaskRequest(_TaskRequestBase, total=False):
     metadata: Dict[str, str]
     isolation_mode: Optional[IsolationMode]
     sandbox_tier: Optional[SandboxTier]
+    mcp_servers: List[McpServerSpec]
 
 
-class TaskResult(TypedDict):
+class _TaskResultBase(TypedDict):
     task_id: str
     session_id: str
     slot_id: str
@@ -214,6 +256,12 @@ class TaskResult(TypedDict):
     auth_slot: Optional[str]
     loss_report: Optional[LossReport]
     last_event_seq: int
+
+
+class TaskResult(_TaskResultBase, total=False):
+    tool_calls_count: int
+    tool_names: List[str]
+    web_searches_count: int
 
 
 class ErrorBody(TypedDict):

@@ -14,6 +14,7 @@ from agent_swarm.proto import (
     decode_cancel_response,
     decode_close_session_response,
     decode_length_delimited_frames,
+    decode_mcp_server_spec,
     decode_pool_status,
     decode_quota_status,
     decode_session_capsule,
@@ -26,6 +27,7 @@ from agent_swarm.proto import (
     encode_cancel_response,
     encode_close_session_response,
     encode_length_delimited_frame,
+    encode_mcp_server_spec,
     encode_pool_status,
     encode_quota_status,
     encode_session_capsule,
@@ -461,3 +463,78 @@ def test_unknown_isolation_mode_and_sandbox_tier_raise_decode_error() -> None:
         decode_task_request(bytes([0x98, 0x01, 99]))
     with pytest.raises(ProtoDecodeError, match="sandbox_tier"):
         decode_task_request(bytes([0xA0, 0x01, 99]))
+
+
+def test_mcp_servers_and_tool_telemetry_roundtrip_and_empty_defaults() -> None:
+    mcp_servers = [
+        {
+            "name": "platform",
+            "transport": {
+                "type": "http",
+                "url": "http://platform-api.example.svc.cluster.local:8501/api/v1/platform/mcp",
+                "headers": {
+                    "Authorization": "Bearer mcp-py-canary-secret",
+                    "X-Tenant": "t1",
+                },
+            },
+        },
+        {
+            "name": "events",
+            "transport": {
+                "type": "sse",
+                "url": "https://mcp.example.com/sse",
+                "headers": {"X-Api-Key": "sse-py-canary"},
+            },
+        },
+        {
+            "name": "local-tool",
+            "transport": {
+                "type": "stdio",
+                "command": "/usr/local/bin/mcp-helper",
+                "args": ["--stdio", "--read-only"],
+                "env": {"MCP_SECRET": "stdio-py-canary"},
+            },
+        },
+    ]
+    req = task_request("acp_v1", "inspect market", mcp_servers=mcp_servers)
+    assert decode_task_request(encode_task_request(req)) == req
+
+    req_empty = task_request("acp_v1", "inspect market", mcp_servers=[])
+    req_omitted = task_request("acp_v1", "inspect market")
+    assert encode_task_request(req_empty) == encode_task_request(req_omitted)
+    assert "mcp_servers" not in decode_task_request(encode_task_request(req_empty))
+
+    with pytest.raises(ProtoDecodeError, match="missing transport"):
+        decode_mcp_server_spec(b"\x0a\x01a")
+    with pytest.raises(ValueError, match="unsupported mcp_server transport.type") as exc_info:
+        encode_mcp_server_spec(
+            {"name": "bad", "transport": {"type": "grpc", "headers": {"Authorization": "Bearer never-leak-this"}}}
+        )
+    assert "never-leak-this" not in str(exc_info.value)
+
+    base_res = {
+        "task_id": "tsk_tools",
+        "session_id": "ses_tools",
+        "slot_id": "slot_0",
+        "harness": "acp_v1",
+        "tier": "gvisor",
+        "status": "completed",
+        "output": "ok",
+        "error": None,
+        "fence": 2,
+        "usage": {"input_tokens": 10, "output_tokens": 20, "cached_input_tokens": 0, "cost_micro_usd": 5},
+        "auth_slot": None,
+        "loss_report": None,
+        "last_event_seq": 9,
+    }
+    res_tools = {
+        **base_res,
+        "tool_calls_count": 4,
+        "tool_names": ["read_file", "ping_quote"],
+        "web_searches_count": 2,
+    }
+    assert decode_task_result(encode_task_result(res_tools)) == res_tools
+
+    res_zero = {**base_res, "tool_calls_count": 0, "tool_names": [], "web_searches_count": 0}
+    assert encode_task_result(res_zero) == encode_task_result(base_res)
+    assert decode_task_result(encode_task_result(res_zero)) == base_res
