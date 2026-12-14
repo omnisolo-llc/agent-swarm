@@ -10,8 +10,8 @@ use crate::warm_pool::{SlotRecord, SlotSnapshot, SlotState, WarmPoolManager, Wor
 use agent_swarm_core::{
     FenceCounter, FenceToken, HarnessKind, IsolationMode, LossReport, McpServerSpec, McpTransportSpec, NetworkMode,
     PayerMode, PermissionMode, ProcessSpec, Result, SandboxHandle, SandboxSpec, SandboxTier, SessionCapsule, SessionId,
-    SlotId, SwarmError, SwarmEvent, SwarmEventKind, TaskId, TaskRequest, TaskResult, TaskStatus, WorkspaceIsolation,
-    collect_env_secrets, now_ms, validate_and_merge_mcp_servers,
+    SessionPolicy, SlotId, SwarmError, SwarmEvent, SwarmEventKind, TaskId, TaskRequest, TaskResult, TaskStatus,
+    WorkspaceIsolation, collect_env_secrets, now_ms, validate_and_merge_mcp_servers,
 };
 use agent_swarm_harnesses::redact::{scrub_capsule, scrub_error};
 use agent_swarm_harnesses::{
@@ -1021,7 +1021,13 @@ impl SwarmOrchestrator {
     fn redactor_for(&self, req: Option<&TaskRequest>) -> LeakRedactor {
         let base = self.base_redactor();
         let mut extra = Vec::new();
-        for spec in &self.cfg.default_mcp_servers {
+        let expanded_defaults = validate_and_merge_mcp_servers(
+            &self.cfg.default_mcp_servers,
+            &[],
+            &self.cfg.allowed_mcp_url_prefixes,
+            &|k| std::env::var(k).ok(),
+        );
+        for spec in expanded_defaults.as_deref().unwrap_or(&self.cfg.default_mcp_servers) {
             extra.extend(spec.secret_values());
         }
         if let Some(req) = req {
@@ -1045,6 +1051,12 @@ impl SwarmOrchestrator {
         }
         if !req.harness_chain().iter().any(|h| self.registry.get(h).is_some()) {
             return Err(SwarmError::InvalidRequest(format!("no registered driver for harness `{}`", req.harness)));
+        }
+        if matches!(req.policy, SessionPolicy::ReuseSession { .. }) && !req.mcp_servers.is_empty() {
+            return Err(SwarmError::InvalidRequest(
+                "TaskRequest.mcp_servers cannot be combined with reuse_session; start a fresh_session or fresh_sandbox"
+                    .into(),
+            ));
         }
         let resolved_mcp = validate_and_merge_mcp_servers(
             &self.cfg.default_mcp_servers,
@@ -2578,6 +2590,7 @@ impl SwarmOrchestrator {
             (BTreeMap::new(), None)
         } else {
             let (urls, guard) = self.mcp_proxy.register_routes(session_id, &proxied_inputs)?;
+            mcp_secrets.extend(guard.tokens().iter().cloned());
             (urls, Some(guard))
         };
         let sanitized_mcp_json: Vec<serde_json::Value> = resolved_mcp

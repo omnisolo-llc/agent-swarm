@@ -118,15 +118,17 @@ impl AllowReadOnlyAndMcpPolicy {
         .flatten()
         .collect();
 
+        // Fail closed before any allow decision if any candidate contains shell
+        // metacharacters or explicit execution/mutation tool tokens.
+        if candidates.iter().any(|c| contains_unsafe_shell_or_exec_token(c)) {
+            return false;
+        }
+
         if self.matches_configured_mcp(&request.raw, &candidates) {
             return true;
         }
 
-        if matches!(kind.as_deref(), Some("read" | "search" | "fetch" | "think")) {
-            return !candidates.iter().any(|c| is_explicit_unsafe_tool_token(c));
-        }
-
-        candidates.iter().any(|c| is_known_readonly_tool_token(c))
+        matches!(kind.as_deref(), Some("read" | "search" | "fetch" | "think"))
     }
 
     fn matches_configured_mcp(&self, raw: &serde_json::Value, candidates: &[&str]) -> bool {
@@ -139,32 +141,51 @@ impl AllowReadOnlyAndMcpPolicy {
             return true;
         }
         for candidate in candidates {
-            let trimmed = candidate.trim().to_ascii_lowercase();
-            for server in &self.mcp_servers {
-                if trimmed.starts_with(&format!("mcp__{server}__"))
-                    || trimmed.starts_with(&format!("mcp:{server}:"))
-                    || trimmed.starts_with(&format!("{server}/"))
-                    || trimmed.starts_with(&format!("{server}:"))
-                {
-                    return true;
-                }
+            let trimmed = candidate.trim();
+            let Some(after_prefix) = trimmed.strip_prefix("mcp__") else {
+                continue;
+            };
+            let Some((server, tool)) = after_prefix.split_once("__") else {
+                continue;
+            };
+            if self.mcp_servers.contains(&server.to_ascii_lowercase())
+                && !tool.is_empty()
+                && tool.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return true;
             }
         }
         false
     }
 }
 
-fn is_explicit_unsafe_tool_token(raw: &str) -> bool {
-    let token = primary_tool_token(raw);
+fn contains_unsafe_shell_or_exec_token(raw: &str) -> bool {
+    if raw.contains(['|', '&', ';', '`', '>', '<', '\n', '\r']) || raw.contains("$(") {
+        return true;
+    }
+    raw.split(|c: char| c.is_whitespace() || matches!(c, ':' | '(' | ')' | '/' | ',' | '='))
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| is_explicit_unsafe_tool_token(&tok.to_ascii_lowercase()))
+}
+
+fn is_explicit_unsafe_tool_token(token: &str) -> bool {
     matches!(
-        token.as_str(),
+        token,
         "bash"
             | "sh"
             | "zsh"
+            | "ksh"
+            | "dash"
+            | "fish"
             | "shell"
             | "terminal"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
             | "execute"
             | "exec"
+            | "execute_command"
             | "run_command"
             | "command_execution"
             | "write"
@@ -180,42 +201,13 @@ fn is_explicit_unsafe_tool_token(raw: &str) -> bool {
             | "delete_file"
             | "remove"
             | "move"
+            | "rm"
+            | "mv"
+            | "chmod"
+            | "chown"
+            | "curl"
+            | "wget"
     )
-}
-
-fn is_known_readonly_tool_token(raw: &str) -> bool {
-    let token = primary_tool_token(raw);
-    matches!(
-        token.as_str(),
-        "read"
-            | "read_file"
-            | "view"
-            | "view_file"
-            | "view_file_outline"
-            | "view_code_item"
-            | "list_dir"
-            | "find_by_name"
-            | "find_files"
-            | "glob"
-            | "grep"
-            | "grep_search"
-            | "search"
-            | "search_files"
-            | "web_search"
-            | "search_web"
-            | "fetch"
-            | "web_fetch"
-            | "fetch_url"
-            | "think"
-    )
-}
-
-fn primary_tool_token(raw: &str) -> String {
-    raw.trim()
-        .split(|c: char| c.is_whitespace() || c == ':' || c == '(')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase()
 }
 
 impl PermissionHook for AllowReadOnlyAndMcpPolicy {

@@ -89,7 +89,8 @@ pub struct TaskRequest {
     /// `k8s_sandbox`). Strictly fail-closed — never silently downgraded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_tier: Option<SandboxTier>,
-    /// Optional caller-supplied MCP servers (validated against daemon allowlist).
+    /// Optional caller-supplied MCP servers (validated against daemon allowlist;
+    /// rejected at submit time when paired with `SessionPolicy::ReuseSession`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<McpServerSpec>,
 }

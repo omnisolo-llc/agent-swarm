@@ -171,6 +171,27 @@ fn validate_header_kv(server_name: &str, key: &str, val: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_caller_header_name(server_name: &str, key: &str) -> Result<()> {
+    if matches!(
+        key.to_ascii_lowercase().as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "accept-encoding"
+    ) {
+        return Err(SwarmError::InvalidRequest(format!(
+            "caller MCP server `{server_name}` cannot set restricted HTTP header `{key}`"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate an HTTP(S) MCP server URL or allowlist prefix, failing closed against
 /// non-HTTP schemes, embedded userinfo, fragments, control chars, and `..` traversal.
 pub fn validate_mcp_url(raw: &str) -> Result<Url> {
@@ -346,6 +367,7 @@ pub fn validate_and_merge_mcp_servers(
                 }
                 for (k, v) in headers {
                     validate_header_kv(&spec.name, k, v)?;
+                    validate_caller_header_name(&spec.name, k)?;
                 }
                 merged.push(spec.clone());
             }

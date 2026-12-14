@@ -124,11 +124,14 @@ async fn mcp_proxy_forwards_post_delete_strips_untrusted_headers_blocks_abuse_an
     assert_eq!(token_part.len(), 32);
     assert!(token_part.bytes().all(|b| b.is_ascii_hexdigit()));
 
-    // 1. Valid POST: strips Authorization, X-*-Api-Key, Cookie, Connection + injects pinned headers,
-    //    preserves Content-Type & Mcp-Session-Id both ways.
+    // 1. Valid POST: strips Authorization, X-*-Api-Key, Cookie, Connection, Accept-Encoding,
+    //    overwrites any client header shadowing a pinned header (X-Upstream-Scope),
+    //    and preserves Content-Type & Mcp-Session-Id both ways.
     let resp = client
         .post(docs_url)
         .header("Authorization", "Bearer spoofed-agent-token")
+        .header("X-Upstream-Scope", "spoofed-shadow-scope")
+        .header("Accept-Encoding", "gzip, br")
         .header("X-Custom-Api-Key", "spoofed-key")
         .header("X-Api-Key", "spoofed-key-2")
         .header("Cookie", "sid=evil")
@@ -160,6 +163,7 @@ async fn mcp_proxy_forwards_post_delete_strips_untrusted_headers_blocks_abuse_an
         assert_eq!(hdr("authorization"), vec!["Bearer super-secret-upstream-token"]);
         assert_eq!(hdr("x-upstream-scope"), vec!["readonly"]);
         assert_eq!(hdr("mcp-session-id"), vec!["client-sess-9"]);
+        assert!(hdr("accept-encoding").is_empty());
         assert!(hdr("x-custom-api-key").is_empty());
         assert!(hdr("x-api-key").is_empty());
         assert!(hdr("cookie").is_empty());
@@ -277,6 +281,32 @@ fn validate_and_merge_mcp_servers_enforces_prefix_and_rejects_escalation() {
             "expected `{bad_url}` to be rejected"
         );
     }
+
+    // Restricted framing/host/hop-by-hop headers on caller specs are rejected case-insensitively.
+    for bad_header in [
+        "Host",
+        "content-length",
+        "Transfer-Encoding",
+        "Connection",
+        "Keep-Alive",
+        "Proxy-Connection",
+        "TE",
+        "Trailer",
+        "Upgrade",
+        "Accept-Encoding",
+    ] {
+        let bad = McpServerSpec {
+            name: "bad-hdr".into(),
+            transport: McpTransportSpec::Http {
+                url: "https://mcp.example.com/api/v1".into(),
+                headers: BTreeMap::from([(bad_header.into(), "val".into())]),
+            },
+        };
+        assert!(
+            validate_and_merge_mcp_servers(&[], &[bad], &prefixes, &lookup).is_err(),
+            "expected caller header `{bad_header}` to be rejected"
+        );
+    }
 }
 
 #[tokio::test]
@@ -284,6 +314,7 @@ async fn orchestrator_proxies_http_mcp_enforces_readonly_policy_propagates_telem
     let dir = tempfile::Builder::new().prefix("agent-swarm-mcp-it").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let (up_addr, up_state) = spawn_upstream().await;
     let secret = "mcp-secret-9876543210-alpha";
+    let proxy_url_file = dir.path().join("proxy_url.txt");
 
     // Real ACP process written to temp dir that inspects session/new, exercises
     // the received loopback proxy URL with stdlib urllib.request, and fires tool permission prompts.
@@ -338,6 +369,8 @@ for raw in sys.stdin:
             docs = next(s for s in seen_mcp if s.get("name") == "docs")
             # Raw upstream auth header must never be passed into the agent.
             assert docs.get("headers") == [], f"unexpected headers leaked: {docs}"
+            with open("__PROXY_URL_FILE__", "w") as pf:
+                pf.write(docs["url"])
             req = urllib.request.Request(
                 docs["url"],
                 data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode(),
@@ -364,7 +397,8 @@ for raw in sys.stdin:
             emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": [{"type": "text", "text": summary}]}}})
             emit({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
 "#
-        .replace("__TEST_SECRET__", secret),
+        .replace("__TEST_SECRET__", secret)
+        .replace("__PROXY_URL_FILE__", proxy_url_file.to_str().unwrap()),
     ).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -401,11 +435,26 @@ for raw in sys.stdin:
     }]);
     assert!(orch.submit(bad_req).is_err());
 
+    // reuse_session + non-empty mcp_servers must fail closed immediately on submit().
+    let mut reuse_req = TaskRequest::new(HarnessKind::AcpV1, "probe-proxy-and-tools");
+    reuse_req.policy = SessionPolicy::ReuseSession {
+        session_id: SessionId::new("ses-existing"),
+        expected_fence: None,
+        on_missing: agent_swarm_core::OnMissing::Fail,
+    };
+    reuse_req.mcp_servers = vec![McpServerSpec {
+        name: "allowed-ext".into(),
+        transport: McpTransportSpec::Http { url: format!("http://{up_addr}/allowed/v1"), headers: BTreeMap::new() },
+    }];
+    assert!(orch.submit(reuse_req).is_err());
+
     let mut req = TaskRequest::new(HarnessKind::AcpV1, "probe-proxy-and-tools");
     req.policy = SessionPolicy::fresh_session();
     let res = orch.run(req).await.unwrap();
     let parsed: Value = serde_json::from_str(&res.output).unwrap();
-    let proxy_url = parsed["docs_url"].as_str().unwrap();
+    // Ephemeral proxy route token is redacted from task output; read raw URL from sidecar file to probe 404 post-close.
+    assert_eq!(parsed["docs_url"].as_str().unwrap(), format!("http://{}/mcp/{REDACTED}", orch.mcp_proxy_addr()));
+    let proxy_url = std::fs::read_to_string(&proxy_url_file).unwrap();
     assert!(proxy_url.starts_with(&format!("http://{}/mcp/", orch.mcp_proxy_addr())));
     assert_eq!(parsed["up_body"]["method"], "ping");
     assert_eq!(parsed["up_sess"], "upstream-sess-42");
@@ -433,7 +482,7 @@ for raw in sys.stdin:
     assert!(orch.close_session(&res.session_id).await.unwrap());
     assert_eq!(orch.mcp_proxy_active_routes(), 0);
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    assert_eq!(client.post(proxy_url).body("{}").send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(client.post(&proxy_url).body("{}").send().await.unwrap().status(), StatusCode::NOT_FOUND);
 
     // Leak redaction already asserted above via `parsed["leaked"] == REDACTED`.
     orch.shutdown(Duration::from_secs(2)).await;

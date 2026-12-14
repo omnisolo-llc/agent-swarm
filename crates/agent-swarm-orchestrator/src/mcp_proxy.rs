@@ -62,6 +62,12 @@ impl McpRouteGuard {
     pub fn is_empty(&self) -> bool {
         self.tokens.is_empty()
     }
+
+    /// Ephemeral 32-hex route tokens bound to this session (for leak redaction).
+    #[must_use]
+    pub fn tokens(&self) -> &[String] {
+        &self.tokens
+    }
 }
 
 impl Drop for McpRouteGuard {
@@ -259,6 +265,7 @@ fn is_stripped_request_header(name: &str, connection_tokens: &BTreeSet<String>) 
             | "te"
             | "trailer"
             | "upgrade"
+            | "accept-encoding"
             | "x-api-key"
             | "api-key"
     ) || (lower.starts_with("x-") && lower.ends_with("-api-key"))
@@ -311,9 +318,11 @@ async fn handle_mcp_request(
         .filter(|s| !s.is_empty())
         .collect();
 
+    let pinned_names: BTreeSet<String> = route.headers.keys().map(|k| k.to_ascii_lowercase()).collect();
     let mut req_builder = state.client.request(req_method, route.upstream_url.clone());
     for (name, val) in &headers {
-        if is_stripped_request_header(name.as_str(), &connection_tokens) {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_stripped_request_header(&lower, &connection_tokens) || pinned_names.contains(&lower) {
             continue;
         }
         if let Ok(req_name) = reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes())
