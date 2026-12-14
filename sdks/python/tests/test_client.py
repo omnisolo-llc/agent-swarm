@@ -1,10 +1,13 @@
-"""Tests for AsyncSwarmClient using httpx.MockTransport (no network)."""
+"""Tests for AsyncSwarmClient against a local loopback HTTP server on 127.0.0.1."""
 
 from __future__ import annotations
 
 import base64
 import json
-from typing import Any, Callable, Dict, List
+import threading
+from contextlib import asynccontextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 
 import httpx
 import pytest
@@ -33,7 +36,6 @@ from agent_swarm.proto import (
     encode_task_status_response,
 )
 
-BASE = "http://swarm.test"
 TOKEN = "test-token-not-a-secret"
 
 
@@ -88,8 +90,88 @@ def _sse(events: List[Dict[str, Any]], *, keepalive: bool = False) -> bytes:
     return "".join(out).encode()
 
 
-def _client(handler: Callable[[httpx.Request], httpx.Response], *, wire_format: str = "protobuf") -> AsyncSwarmClient:
-    return AsyncSwarmClient(BASE, TOKEN, transport=httpx.MockTransport(handler), wire_format=wire_format)  # type: ignore[arg-type]
+class _LoopbackServer:
+    def __init__(self, handler: Callable[[httpx.Request], httpx.Response]) -> None:
+        self._handler = handler
+        outer = self
+
+        class _RequestHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _dispatch(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length > 0 else b""
+                port = outer._server.server_address[1]
+                req = httpx.Request(
+                    self.command,
+                    f"http://127.0.0.1:{port}{self.path}",
+                    headers=[(k, v) for k, v in self.headers.items()],
+                    content=body,
+                )
+                try:
+                    resp = outer._handler(req)
+                except ConnectionError:
+                    self.close_connection = True
+                    return
+                payload = resp.content
+                self.send_response(resp.status_code)
+                has_len = False
+                for k, v in resp.headers.multi_items():
+                    kl = k.lower()
+                    if kl in ("transfer-encoding", "connection"):
+                        continue
+                    if kl == "content-length":
+                        has_len = True
+                    self.send_header(k, v)
+                if not has_len:
+                    self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if payload:
+                    self.wfile.write(payload)
+
+            def do_GET(self) -> None:
+                self._dispatch()
+
+            def do_POST(self) -> None:
+                self._dispatch()
+
+            def do_DELETE(self) -> None:
+                self._dispatch()
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _RequestHandler)
+        self._server.daemon_threads = True
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def base_url(self) -> str:
+        port = self._server.server_address[1]
+        return f"http://127.0.0.1:{port}"
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+
+@asynccontextmanager
+async def _client(
+    handler: Callable[[httpx.Request], httpx.Response],
+    *,
+    wire_format: str = "protobuf",
+    token: Optional[str] = TOKEN,
+) -> AsyncIterator[AsyncSwarmClient]:
+    server = _LoopbackServer(handler)
+    client = AsyncSwarmClient(server.base_url, token, wire_format=wire_format)  # type: ignore[arg-type]
+    try:
+        yield client
+    finally:
+        await client.aclose()
+        server.close()
 
 
 async def test_submit_sends_protobuf_and_auth() -> None:
@@ -378,7 +460,7 @@ async def test_no_token_sends_no_authorization() -> None:
         assert "authorization" not in req.headers
         return httpx.Response(200, json={"status": "ok", "version": "x"})
 
-    async with AsyncSwarmClient(BASE, None, transport=httpx.MockTransport(handler)) as c:
+    async with _client(handler, token=None) as c:
         assert (await c.health())["status"] == "ok"
 
 
@@ -447,11 +529,8 @@ async def test_stream_events_resumes_after_drop_without_duplicates() -> None:
         body = first if len(requests) == 1 else second
         return httpx.Response(200, headers={"content-type": PROTOBUF_CONTENT_TYPE}, content=_pb_stream(body))
 
-    c = AsyncSwarmClient(BASE, TOKEN, transport=httpx.MockTransport(handler))
-    try:
+    async with _client(handler) as c:
         got = [e async for e in c.stream_events("tsk_1", reconnect_delay=0)]
-    finally:
-        await c.aclose()
     assert [e["seq"] for e in got] == [1, 2, 3, 4]
     assert len(requests) == 2
     assert requests[1].url.params.get("after_seq") == "2"
@@ -521,7 +600,7 @@ async def test_stream_events_transport_error_reconnects() -> None:
     def handler(req: httpx.Request) -> httpx.Response:
         state["n"] += 1
         if state["n"] == 1:
-            raise httpx.ConnectError("refused", request=req)
+            raise ConnectionResetError("refused")
         return httpx.Response(
             200,
             headers={"content-type": PROTOBUF_CONTENT_TYPE},

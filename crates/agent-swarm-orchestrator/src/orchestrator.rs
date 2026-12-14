@@ -1039,9 +1039,10 @@ impl SwarmOrchestrator {
         }
         let priority = req.priority;
         let task_id = req.task_id.clone();
-        match self.queue.push(priority, QueuedTask { req, record: Arc::clone(&record) }) {
-            Ok(position) => {
-                record.emit(SwarmEventKind::Queued { position });
+        match self.queue.push_with(priority, QueuedTask { req, record: Arc::clone(&record) }, |position| {
+            record.emit(SwarmEventKind::Queued { position });
+        }) {
+            Ok(_) => {
                 self.metrics.inc_counter("agent_swarm_tasks_submitted_total", &[], 1);
                 self.trim_tasks();
                 Ok(TaskHandle { task_id, record })

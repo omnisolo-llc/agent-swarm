@@ -46,6 +46,9 @@ impl HttpEndpoint {
         };
         if authority.is_empty()
             || authority.contains('@')
+            || authority.contains('?')
+            || authority.contains('#')
+            || authority.contains('\\')
             || authority.chars().any(|c| c.is_control() || c.is_ascii_whitespace())
         {
             return Err(SwarmError::InvalidRequest(format!("invalid HTTP authority `{authority}`")));
@@ -114,8 +117,8 @@ pub(crate) async fn http_exchange<S: AsyncRead + AsyncWrite + Unpin>(
     let mut req =
         format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n");
     for (k, v) in headers {
-        if k.bytes().any(|b| b == b'\r' || b == b'\n') || v.bytes().any(|b| b == b'\r' || b == b'\n') {
-            return Err(SwarmError::InvalidRequest(format!("header `{k}` contains a line break")));
+        if k.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) || v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+            return Err(SwarmError::InvalidRequest(format!("header `{k}` contains invalid bytes")));
         }
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -162,6 +165,9 @@ fn dechunk(mut body: &[u8]) -> Result<Vec<u8>> {
         }
         if body.len() < size + 2 {
             return Err(SwarmError::Protocol("truncated chunk".into()));
+        }
+        if &body[size..size + 2] != b"\r\n" {
+            return Err(SwarmError::Protocol("missing chunk CRLF".into()));
         }
         out.extend_from_slice(&body[..size]);
         body = &body[size + 2..];
@@ -275,5 +281,19 @@ mod tests {
         buf.extend_from_slice(b"err");
         assert_eq!(demux_docker_stream(&buf), ("hello".into(), "err".into()));
         assert_eq!(demux_docker_stream(b"plain output"), ("plain output".into(), String::new()));
+    }
+
+    #[tokio::test]
+    async fn rejects_authority_query_fragment_nul_headers_and_bad_chunk_crlf() {
+        assert!(HttpEndpoint::parse("http://docker.local?evil=1").is_err());
+        assert!(HttpEndpoint::parse("http://docker.local#frag").is_err());
+        assert!(HttpEndpoint::parse("http://docker.local\\path").is_err());
+
+        let (c1, _s1) = tokio::io::duplex(64);
+        let nul_hdr = vec![("X-Key".into(), "val\0ue".into())];
+        assert!(http_exchange(c1, "GET", "localhost", "/", &nul_hdr, None, 1000).await.is_err());
+
+        assert!(dechunk(b"3\r\nabc\r\n0\r\n\r\n").is_ok());
+        assert!(dechunk(b"3\r\nabcXX0\r\n\r\n").is_err());
     }
 }

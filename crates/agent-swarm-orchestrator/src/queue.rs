@@ -61,6 +61,12 @@ impl<T> PriorityQueue<T> {
 
     /// Enqueue; returns the number of items ahead of it at enqueue time.
     pub fn push(&self, priority: i32, item: T) -> Result<usize> {
+        self.push_with(priority, item, |_| {})
+    }
+
+    /// Enqueue after running `on_queued(ahead)` while `item` is not yet poppable,
+    /// ensuring event logs record queueing strictly before dispatch can dequeue `item`.
+    pub fn push_with(&self, priority: i32, item: T, on_queued: impl FnOnce(usize)) -> Result<usize> {
         let ahead = {
             let mut inner = self.inner.lock();
             if inner.closed {
@@ -70,6 +76,7 @@ impl<T> PriorityQueue<T> {
                 return Err(SwarmError::QueueFull { capacity: self.capacity });
             }
             let ahead = inner.heap.iter().filter(|e| e.priority >= priority).count();
+            on_queued(ahead);
             let seq = inner.next_seq;
             inner.next_seq += 1;
             inner.heap.push(Entry { priority, seq, item });
@@ -171,5 +178,20 @@ mod tests {
         tokio::task::yield_now().await;
         q.push(0, 7).unwrap();
         assert_eq!(waiter.await.unwrap(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn push_with_runs_hook_before_item_is_poppable() {
+        let q = PriorityQueue::new(4);
+        let mut hook_ahead = None;
+        let ahead = q
+            .push_with(2, "first", |pos| {
+                assert!(q.inner.try_lock().is_none(), "queue lock must be held while emitting Queued");
+                hook_ahead = Some(pos);
+            })
+            .unwrap();
+        assert_eq!(ahead, 0);
+        assert_eq!(hook_ahead, Some(0));
+        assert_eq!(q.try_pop(), Some("first"));
     }
 }

@@ -132,9 +132,15 @@ fn validate_base_url(raw: &str) -> Result<String, RoomError> {
 }
 
 fn validate_segment(value: &str, label: &str) -> Result<String, RoomError> {
+    if value.bytes().any(|b| b.is_ascii_control()) {
+        return Err(RoomError::InvalidConfig(format!("{label} contains control characters")));
+    }
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
         return Err(RoomError::InvalidConfig(format!("{label} must be between 1 and 128 characters")));
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(RoomError::InvalidConfig(format!("{label} contains invalid path characters")));
     }
     if !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'-')) {
         return Err(RoomError::InvalidConfig(format!("{label} contains invalid path characters")));
@@ -171,9 +177,15 @@ impl AgentRoomClient {
     /// Construct a new validated [`AgentRoomClient`].
     pub fn new(config: AgentRoomClientConfig) -> Result<Self, RoomError> {
         let base_url = validate_base_url(&config.base_url)?;
+        if config.api_key.bytes().any(|b| b.is_ascii_control()) {
+            return Err(RoomError::InvalidConfig("api_key contains invalid HTTP header bytes".to_owned()));
+        }
         let api_key = config.api_key.trim().to_owned();
         if api_key.is_empty() {
             return Err(RoomError::InvalidConfig("api_key must not be empty".to_owned()));
+        }
+        if config.tenant_id.as_deref().is_some_and(|t| t.bytes().any(|b| b.is_ascii_control())) {
+            return Err(RoomError::InvalidConfig("tenant_id contains invalid HTTP header bytes".to_owned()));
         }
         let tenant_id = config.tenant_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         let timeout = if config.request_timeout.is_zero() { DEFAULT_REQUEST_TIMEOUT } else { config.request_timeout };
@@ -194,6 +206,11 @@ impl AgentRoomClient {
         let key_val = HeaderValue::from_str(&self.api_key)
             .map_err(|_| RoomError::InvalidConfig("api_key contains invalid HTTP header bytes".to_owned()))?;
         headers.insert("X-Agent-Room-Key", key_val);
+        if let Some(raw_tid) = tenant_override {
+            if raw_tid.bytes().any(|b| b.is_ascii_control()) {
+                return Err(RoomError::InvalidConfig("tenant_id contains invalid HTTP header bytes".to_owned()));
+            }
+        }
         if let Some(tid) = tenant_override.map(str::trim).filter(|s| !s.is_empty()).or(self.tenant_id.as_deref()) {
             let tid_val = HeaderValue::from_str(tid)
                 .map_err(|_| RoomError::InvalidConfig("tenant_id contains invalid HTTP header bytes".to_owned()))?;
@@ -462,8 +479,19 @@ mod tests {
     #[test]
     fn segment_validation_blocks_path_traversal() {
         assert!(validate_segment("room-alpha_1:prod", "room_id").is_ok());
+        assert!(validate_segment(".", "room_id").is_err());
+        assert!(validate_segment("..", "room_id").is_err());
         assert!(validate_segment("../etc", "room_id").is_err());
         assert!(validate_segment("a/b", "room_id").is_err());
+        assert!(validate_segment("\nroom-1", "room_id").is_err());
+        assert!(validate_segment("room-1\0", "room_id").is_err());
         assert!(validate_segment("", "room_id").is_err());
+
+        let bad_key = AgentRoomClient::new(AgentRoomClientConfig::new("https://room.example.com", "ark_1\r\n"));
+        assert!(matches!(bad_key, Err(RoomError::InvalidConfig(_))));
+        let bad_tid = AgentRoomClient::new(
+            AgentRoomClientConfig::new("https://room.example.com", "ark_valid_secret").with_tenant_id("tenant\n"),
+        );
+        assert!(matches!(bad_tid, Err(RoomError::InvalidConfig(_))));
     }
 }

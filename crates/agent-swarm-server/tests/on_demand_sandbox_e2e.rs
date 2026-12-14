@@ -106,7 +106,7 @@ fn custom_harness(name: &str) -> pb::Harness {
 // ===========================================================================
 
 #[derive(Default)]
-struct MockDockerState {
+struct LoopbackDockerState {
     next_id: AtomicUsize,
     created: Mutex<Vec<(String, Value)>>,
     started: Mutex<Vec<String>>,
@@ -118,11 +118,11 @@ struct MockDockerState {
     fail_next_exec_inspect: Mutex<Option<u16>>,
 }
 
-async fn spawn_mock_docker_proxy() -> (String, Arc<MockDockerState>) {
-    let state = Arc::new(MockDockerState::default());
+async fn spawn_loopback_docker_proxy() -> (String, Arc<LoopbackDockerState>) {
+    let state = Arc::new(LoopbackDockerState::default());
 
     async fn create_container(
-        State(st): State<Arc<MockDockerState>>,
+        State(st): State<Arc<LoopbackDockerState>>,
         AxumQuery(q): AxumQuery<HashMap<String, String>>,
         Json(body): Json<Value>,
     ) -> (StatusCode, Json<Value>) {
@@ -135,7 +135,7 @@ async fn spawn_mock_docker_proxy() -> (String, Arc<MockDockerState>) {
     }
 
     async fn start_container(
-        State(st): State<Arc<MockDockerState>>,
+        State(st): State<Arc<LoopbackDockerState>>,
         AxumPath(id): AxumPath<String>,
     ) -> (StatusCode, String) {
         let mut fail = st.fail_next_start.lock().unwrap();
@@ -148,7 +148,7 @@ async fn spawn_mock_docker_proxy() -> (String, Arc<MockDockerState>) {
     }
 
     async fn create_exec(
-        State(st): State<Arc<MockDockerState>>,
+        State(st): State<Arc<LoopbackDockerState>>,
         AxumPath(id): AxumPath<String>,
         Json(body): Json<Value>,
     ) -> (StatusCode, Json<Value>) {
@@ -160,7 +160,7 @@ async fn spawn_mock_docker_proxy() -> (String, Arc<MockDockerState>) {
     }
 
     async fn start_exec(
-        State(st): State<Arc<MockDockerState>>,
+        State(st): State<Arc<LoopbackDockerState>>,
         AxumPath(eid): AxumPath<String>,
     ) -> (StatusCode, Vec<u8>) {
         let env_list = st
@@ -180,7 +180,7 @@ async fn spawn_mock_docker_proxy() -> (String, Arc<MockDockerState>) {
     }
 
     async fn inspect_exec(
-        State(st): State<Arc<MockDockerState>>,
+        State(st): State<Arc<LoopbackDockerState>>,
         AxumPath(_eid): AxumPath<String>,
     ) -> (StatusCode, Json<Value>) {
         let mut fail = st.fail_next_exec_inspect.lock().unwrap();
@@ -197,7 +197,7 @@ async fn spawn_mock_docker_proxy() -> (String, Arc<MockDockerState>) {
     }
 
     async fn remove_container(
-        State(st): State<Arc<MockDockerState>>,
+        State(st): State<Arc<LoopbackDockerState>>,
         AxumPath(id): AxumPath<String>,
     ) -> (StatusCode, String) {
         st.live.lock().unwrap().remove(&id);
@@ -205,7 +205,7 @@ async fn spawn_mock_docker_proxy() -> (String, Arc<MockDockerState>) {
         (StatusCode::NO_CONTENT, String::new())
     }
 
-    async fn list_containers(State(st): State<Arc<MockDockerState>>) -> Json<Value> {
+    async fn list_containers(State(st): State<Arc<LoopbackDockerState>>) -> Json<Value> {
         let rows: Vec<Value> = st
             .live
             .lock()
@@ -236,7 +236,7 @@ async fn spawn_mock_docker_proxy() -> (String, Arc<MockDockerState>) {
 
 #[tokio::test]
 async fn e2e_1_docker_on_demand_gvisor_guardrails_and_cleanup() {
-    let (docker_url, docker_st) = spawn_mock_docker_proxy().await;
+    let (docker_url, docker_st) = spawn_loopback_docker_proxy().await;
     let dir = tempfile::Builder::new().prefix("e2e-docker").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
 
     // Local exec wrapper simulating `docker exec` execution inside a container
@@ -566,7 +566,7 @@ printf 'ai=%s cs=%s gw=%s db=%s\n' "${OPENAI_API_KEY:-none}" "${CLOUD_SECRET_ACC
 // ===========================================================================
 
 #[derive(Default)]
-struct MockK8sState {
+struct LoopbackK8sState {
     pods_created: Mutex<Vec<Value>>,
     netpols_created: Mutex<Vec<Value>>,
     pods_live: Mutex<HashMap<String, Value>>,
@@ -576,11 +576,11 @@ struct MockK8sState {
     next_pod_status: Mutex<Option<Value>>,
 }
 
-async fn spawn_mock_k8s_api() -> (String, Arc<MockK8sState>) {
-    let state = Arc::new(MockK8sState::default());
+async fn spawn_loopback_k8s_api() -> (String, Arc<LoopbackK8sState>) {
+    let state = Arc::new(LoopbackK8sState::default());
 
     async fn create_pod(
-        State(st): State<Arc<MockK8sState>>,
+        State(st): State<Arc<LoopbackK8sState>>,
         AxumPath(_ns): AxumPath<String>,
         Json(mut body): Json<Value>,
     ) -> (StatusCode, Json<Value>) {
@@ -599,7 +599,7 @@ async fn spawn_mock_k8s_api() -> (String, Arc<MockK8sState>) {
     }
 
     async fn get_pod(
-        State(st): State<Arc<MockK8sState>>,
+        State(st): State<Arc<LoopbackK8sState>>,
         AxumPath((_ns, name)): AxumPath<(String, String)>,
     ) -> (StatusCode, Json<Value>) {
         match st.pods_live.lock().unwrap().get(&name).cloned() {
@@ -608,7 +608,7 @@ async fn spawn_mock_k8s_api() -> (String, Arc<MockK8sState>) {
         }
     }
 
-    async fn list_pods(State(st): State<Arc<MockK8sState>>, AxumPath(_ns): AxumPath<String>) -> Json<Value> {
+    async fn list_pods(State(st): State<Arc<LoopbackK8sState>>, AxumPath(_ns): AxumPath<String>) -> Json<Value> {
         // Real kube-apiserver PodList omits per-item `kind` and `apiVersion` fields!
         let items: Vec<Value> = st
             .pods_live
@@ -628,7 +628,7 @@ async fn spawn_mock_k8s_api() -> (String, Arc<MockK8sState>) {
     }
 
     async fn delete_pod(
-        State(st): State<Arc<MockK8sState>>,
+        State(st): State<Arc<LoopbackK8sState>>,
         AxumPath((_ns, name)): AxumPath<(String, String)>,
     ) -> (StatusCode, Json<Value>) {
         st.pods_live.lock().unwrap().remove(&name);
@@ -646,7 +646,7 @@ async fn spawn_mock_k8s_api() -> (String, Arc<MockK8sState>) {
     }
 
     async fn create_netpol(
-        State(st): State<Arc<MockK8sState>>,
+        State(st): State<Arc<LoopbackK8sState>>,
         AxumPath(_ns): AxumPath<String>,
         Json(body): Json<Value>,
     ) -> (StatusCode, Json<Value>) {
@@ -657,7 +657,7 @@ async fn spawn_mock_k8s_api() -> (String, Arc<MockK8sState>) {
     }
 
     async fn delete_netpol(
-        State(st): State<Arc<MockK8sState>>,
+        State(st): State<Arc<LoopbackK8sState>>,
         AxumPath((_ns, name)): AxumPath<(String, String)>,
     ) -> (StatusCode, Json<Value>) {
         st.netpols_live.lock().unwrap().remove(&name);
@@ -678,7 +678,7 @@ async fn spawn_mock_k8s_api() -> (String, Arc<MockK8sState>) {
 
 #[tokio::test]
 async fn e2e_2_k3s_pod_spawn_hardening_rbac_and_cleanup() {
-    let (k8s_url, k8s_st) = spawn_mock_k8s_api().await;
+    let (k8s_url, k8s_st) = spawn_loopback_k8s_api().await;
     let dir = tempfile::Builder::new().prefix("e2e-k8s").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
 
     // Verify shipped RBAC & CiliumNetworkPolicy manifest contains least-privilege namespace-scoped RBAC (zero cluster-admin!).

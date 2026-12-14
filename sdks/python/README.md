@@ -76,4 +76,4 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[test]'
 .venv/bin/pytest -q
 ```
 
-Tests use `httpx.MockTransport` and never open a socket.
+Tests bind an ephemeral local HTTP server on `127.0.0.1`.
