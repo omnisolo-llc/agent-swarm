@@ -273,7 +273,9 @@ async fn additional_dirs_are_forwarded_and_merged_on_new_and_load() {
 
 #[tokio::test]
 async fn read_only_and_mcp_policy_allows_read_search_mcp_and_rejects_execute() {
-    let policy = AllowReadOnlyAndMcpPolicy::new(["docs"]);
+    let dir = tempfile::tempdir().unwrap();
+    let unscoped_policy = AllowReadOnlyAndMcpPolicy::new(["docs"]);
+    let policy = AllowReadOnlyAndMcpPolicy::new(["docs"]).with_workdir(dir.path());
     let opts = vec![
         PermissionOption { option_id: "always".into(), kind: "allow_always".into(), name: "Always".into() },
         PermissionOption { option_id: "once".into(), kind: "allow_once".into(), name: "Once".into() },
@@ -285,6 +287,8 @@ async fn read_only_and_mcp_policy_allows_read_search_mcp_and_rejects_execute() {
         raw,
         options: opts.clone(),
     };
+    // Unscoped policy fails closed on local filesystem reads until bound to session roots.
+    assert_eq!(unscoped_policy.decide(&mk("read Cargo.toml", json!({"kind": "read"}))).as_deref(), Some("reject"));
     assert_eq!(policy.decide(&mk("read Cargo.toml", json!({"kind": "read"}))).as_deref(), Some("once"));
     assert_eq!(policy.decide(&mk("web_search", json!({"kind": "search"}))).as_deref(), Some("once"));
     assert_eq!(policy.decide(&mk("search_web: S&P 500", json!({"kind": "search"}))).as_deref(), Some("once"));

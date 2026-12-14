@@ -279,3 +279,26 @@ async fn agent_room_client_connect_ws_mints_and_connects_end_to_end() {
     assert_eq!(ws.recv().await.unwrap(), Some(RoomWsEvent::Pong));
     ws.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn duration_max_connect_timeout_fails_closed_and_unparseable_debug_redacts_userinfo() {
+    let bad_cfg = RoomWsConfig::from_ticket(
+        "https://alice:CanaryRawPass987@bad host:8443/v1?ticket=tkt_raw_secret",
+        "room_1",
+        "tkt_1",
+    )
+    .with_connect_timeout(Duration::MAX);
+    let dbg = format!("{bad_cfg:?}");
+    assert!(!dbg.contains("alice"), "unparseable URL leaked username: {dbg}");
+    assert!(!dbg.contains("CanaryRawPass987"), "unparseable URL leaked password: {dbg}");
+    assert!(!dbg.contains("tkt_raw_secret"), "unparseable URL leaked ticket: {dbg}");
+    assert!(dbg.contains("REDACTED@bad host:8443"), "expected redacted userinfo fallback: {dbg}");
+
+    let max_timeout_cfg =
+        RoomWsConfig::from_ticket("http://127.0.0.1:1", "room_1", "tkt_1").with_connect_timeout(Duration::MAX);
+    let err = RoomWsClient::connect(max_timeout_cfg).await.unwrap_err();
+    assert!(
+        matches!(err, RoomError::InvalidConfig(ref m) if m.contains("connect_timeout")),
+        "Duration::MAX must fail closed without panicking, got {err:?}"
+    );
+}

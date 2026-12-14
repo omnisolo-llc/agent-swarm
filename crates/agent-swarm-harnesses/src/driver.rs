@@ -1,5 +1,8 @@
 //! Harness driver and live session traits.
 
+use crate::read_policy::{
+    extract_request_paths, is_local_filesystem_search_tool, is_path_within_roots, normalize_root,
+};
 use crate::redact::{RedactedMcpList, extend_redactor};
 use agent_swarm_core::{
     FenceToken, HarnessCapabilities, HarnessKind, IdentityWrapper, LossReport, ProcessWrapper, RedactedMap, Result,
@@ -10,7 +13,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -46,6 +49,12 @@ pub struct PermissionRequest {
 pub trait PermissionHook: Send + Sync + std::fmt::Debug {
     /// Return the chosen `option_id`, or `None` to cancel the request.
     fn decide(&self, request: &PermissionRequest) -> Option<String>;
+
+    /// Optionally derive a session-scoped hook bound to `workdir` and
+    /// `allowed_read_roots`. Returns `None` by default to keep the hook as-is.
+    fn scope_to_session(&self, _workdir: &Path, _allowed_read_roots: &[PathBuf]) -> Option<Arc<dyn PermissionHook>> {
+        None
+    }
 }
 
 /// Default governance: grant each request exactly once (`allow_once`), never
@@ -65,16 +74,22 @@ impl PermissionHook for AllowOncePolicy {
 }
 
 /// Fail-closed governance permitting only read-only ACP operations (`read`,
-/// `search`, `fetch`, `think`) and MCP tools belonging to configured servers.
-/// Mutating or execution tools (`execute`, `shell`, `edit`, `write`, `delete`,
-/// `move`, `patch`, `remove`) and unrecognized tools are rejected.
+/// `search`, `fetch`, `think`) contained within allowed filesystem roots and
+/// MCP tools belonging to configured servers. Mutating or execution tools
+/// (`execute`, `shell`, `edit`, `write`, `delete`, `move`, `patch`, `remove`),
+/// unrecognized tools, and local reads outside allowed roots are rejected.
 #[derive(Debug, Clone, Default)]
 pub struct AllowReadOnlyAndMcpPolicy {
     mcp_servers: BTreeSet<String>,
+    workdir: Option<PathBuf>,
+    allowed_read_roots: Vec<PathBuf>,
 }
 
 impl AllowReadOnlyAndMcpPolicy {
-    /// Construct a policy allowing read-only tools plus MCP servers named in `mcp_servers`.
+    /// Construct a policy allowing registered MCP servers and non-local
+    /// read-only operations. Local filesystem reads fail closed until scoped
+    /// via [`Self::with_workdir`], [`Self::with_allowed_read_roots`], or
+    /// [`PermissionHook::scope_to_session`].
     pub fn new<I, S>(mcp_servers: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -82,7 +97,46 @@ impl AllowReadOnlyAndMcpPolicy {
     {
         let normalized =
             mcp_servers.into_iter().map(|s| s.into().trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
-        Self { mcp_servers: normalized }
+        Self { mcp_servers: normalized, workdir: None, allowed_read_roots: Vec::new() }
+    }
+
+    /// Bind the session working directory (used both to resolve relative paths
+    /// and as an allowed read root).
+    #[must_use]
+    pub fn with_workdir(mut self, workdir: impl Into<PathBuf>) -> Self {
+        let wd = workdir.into();
+        if let Some(norm) = normalize_root(&wd, None) {
+            self.workdir = Some(norm.clone());
+            if !self.allowed_read_roots.contains(&norm) {
+                self.allowed_read_roots.push(norm);
+            }
+        }
+        self
+    }
+
+    /// Add additional allowed read-only root directories.
+    #[must_use]
+    pub fn with_allowed_read_roots<I, P>(mut self, roots: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        let wd = self.workdir.as_deref();
+        for root in roots {
+            let path = root.into();
+            if let Some(norm) = normalize_root(&path, wd)
+                && !self.allowed_read_roots.contains(&norm)
+            {
+                self.allowed_read_roots.push(norm);
+            }
+        }
+        self
+    }
+
+    /// Bind `workdir` plus extra `allowed_read_roots` for a concrete session.
+    #[must_use]
+    pub fn with_session_roots(self, workdir: impl Into<PathBuf>, extra_roots: &[PathBuf]) -> Self {
+        self.with_workdir(workdir).with_allowed_read_roots(extra_roots.iter().cloned())
     }
 
     /// Returns `true` if `request` represents an allowed read-only or registered-MCP operation.
@@ -132,7 +186,45 @@ impl AllowReadOnlyAndMcpPolicy {
             return true;
         }
 
-        matches!(kind.as_deref(), Some("read" | "search" | "fetch" | "think"))
+        match kind.as_deref() {
+            Some("read") => {
+                let extracted = extract_request_paths(Some("read"), &request.tool, &request.raw);
+                if extracted.malformed || extracted.paths.is_empty() {
+                    return false;
+                }
+                extracted
+                    .paths
+                    .iter()
+                    .all(|p| is_path_within_roots(p, self.workdir.as_deref(), &self.allowed_read_roots))
+            }
+            Some("search") => {
+                let extracted = extract_request_paths(Some("search"), &request.tool, &request.raw);
+                if extracted.malformed {
+                    return false;
+                }
+                if !extracted.paths.is_empty() {
+                    return extracted
+                        .paths
+                        .iter()
+                        .all(|p| is_path_within_roots(p, self.workdir.as_deref(), &self.allowed_read_roots));
+                }
+                if is_local_filesystem_search_tool(&candidates) {
+                    return !self.allowed_read_roots.is_empty();
+                }
+                true
+            }
+            Some("fetch" | "think") => {
+                let extracted = extract_request_paths(kind.as_deref(), &request.tool, &request.raw);
+                if extracted.malformed {
+                    return false;
+                }
+                extracted
+                    .paths
+                    .iter()
+                    .all(|p| is_path_within_roots(p, self.workdir.as_deref(), &self.allowed_read_roots))
+            }
+            _ => false,
+        }
     }
 
     fn matches_explicit_call_mcp_tool(&self, raw: &serde_json::Value, kind: Option<&str>) -> bool {
@@ -356,6 +448,10 @@ impl PermissionHook for AllowReadOnlyAndMcpPolicy {
             }
         }
         None
+    }
+
+    fn scope_to_session(&self, workdir: &Path, allowed_read_roots: &[PathBuf]) -> Option<Arc<dyn PermissionHook>> {
+        Some(Arc::new(self.clone().with_session_roots(workdir, allowed_read_roots)))
     }
 }
 
