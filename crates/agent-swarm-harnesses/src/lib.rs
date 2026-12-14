@@ -21,6 +21,7 @@ pub mod driver;
 pub mod framing;
 pub mod opencode;
 pub mod process;
+mod read_policy;
 pub mod redact;
 pub mod registry;
 pub mod supervisor;
