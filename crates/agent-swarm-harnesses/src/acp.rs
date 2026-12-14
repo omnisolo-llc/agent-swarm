@@ -618,10 +618,29 @@ impl RpcPeer {
         match chosen {
             Some(option) => {
                 let decision = if option.kind.is_empty() { option.option_id.clone() } else { option.kind.clone() };
+                if matches!(decision.as_str(), "reject_once" | "reject_always") {
+                    let req_kind = tool_call.get("kind").and_then(Value::as_str).unwrap_or("");
+                    let req_name = tool_call.get("name").and_then(Value::as_str).unwrap_or("");
+                    tracing::warn!(
+                        tool = %tool,
+                        kind = %req_kind,
+                        name = %req_name,
+                        decision = %decision,
+                        "ACP permission request rejected"
+                    );
+                }
                 self.emit(SwarmEventKind::PermissionDecision { tool, decision });
                 json!({ "outcome": { "outcome": "selected", "optionId": option.option_id } })
             }
             None => {
+                let req_kind = tool_call.get("kind").and_then(Value::as_str).unwrap_or("");
+                let req_name = tool_call.get("name").and_then(Value::as_str).unwrap_or("");
+                tracing::warn!(
+                    tool = %tool,
+                    kind = %req_kind,
+                    name = %req_name,
+                    "ACP permission request cancelled"
+                );
                 self.emit(SwarmEventKind::PermissionDecision { tool, decision: "cancelled".into() });
                 json!({ "outcome": { "outcome": "cancelled" } })
             }
