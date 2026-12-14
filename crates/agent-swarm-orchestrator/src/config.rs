@@ -1,6 +1,6 @@
 //! Orchestrator configuration.
 
-use agent_swarm_core::{HarnessKind, SandboxTier};
+use agent_swarm_core::{HarnessKind, McpServerSpec, PermissionMode, SandboxTier};
 use agent_swarm_sandbox::{Cidr, TierPolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -103,6 +103,18 @@ pub struct OrchestratorConfig {
     /// shared warm sandbox (`IsolationMode::SharedSandbox`).
     #[serde(default = "default_max_sessions_per_shared_sandbox")]
     pub max_sessions_per_shared_sandbox: usize,
+    /// Default MCP servers merged into every spawned session (`Stdio`, `Http`, `Sse`).
+    #[serde(default)]
+    pub default_mcp_servers: Vec<McpServerSpec>,
+    /// Allowed URL prefixes (`scheme://host[:port]/path`) for caller-requested HTTP/SSE MCP servers.
+    #[serde(default)]
+    pub allowed_mcp_url_prefixes: Vec<String>,
+    /// Governance mode applied to ACP permission requests.
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
+    /// Default additional directories forwarded to ACP `session/new`/`session/load`.
+    #[serde(default)]
+    pub additional_dirs: Vec<String>,
 }
 
 fn default_max_sessions_per_shared_sandbox() -> usize {
@@ -133,6 +145,10 @@ impl Default for OrchestratorConfig {
             kv_prefix_bytes: 2048,
             sentinel: OrchestratorSentinelConfig::default(),
             max_sessions_per_shared_sandbox: default_max_sessions_per_shared_sandbox(),
+            default_mcp_servers: Vec::new(),
+            allowed_mcp_url_prefixes: Vec::new(),
+            permission_mode: PermissionMode::AllowOnce,
+            additional_dirs: Vec::new(),
         }
     }
 }

@@ -106,3 +106,14 @@ async fn cancel_terminates_turn_process() {
     assert!(!s.cancel_token().is_cancelled());
     assert_eq!(s.prompt("remember again").await.unwrap().text, "stored");
 }
+
+#[tokio::test]
+async fn codex_turn_records_tool_calls_names_and_web_searches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = driver().start_session(ctx(dir.path())).await.unwrap();
+    let out = s.prompt("codex-tool-trace").await.unwrap();
+    assert_eq!(out.tool_calls_count, 3);
+    assert_eq!(out.web_searches_count, 1);
+    assert_eq!(out.tool_names, vec!["command_execution", "web_search", "docs/lookup"]);
+    s.close().await.unwrap();
+}

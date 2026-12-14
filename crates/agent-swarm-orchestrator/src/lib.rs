@@ -17,6 +17,7 @@
 pub mod burst;
 pub mod config;
 pub mod lifecycle;
+pub mod mcp_proxy;
 pub mod orchestrator;
 pub mod queue;
 pub mod router;
@@ -37,6 +38,7 @@ pub use lifecycle::{
     SessionRolloverHandoff, StallDetector, StallStatus, ZeroLossFailoverPlan, build_session_rollover_handoff,
     check_recovery_guards, plan_zero_loss_failover,
 };
+pub use mcp_proxy::{MAX_MCP_REQUEST_BYTES, MAX_MCP_RESPONSE_BYTES, MCP_UPSTREAM_TIMEOUT, McpProxyHub, McpRouteGuard};
 pub use orchestrator::{MaintenanceReport, PoolStatus, QuotaStatusView, SwarmOrchestrator, SwarmOrchestratorBuilder};
 pub use queue::PriorityQueue;
 pub use router::{RouteDecision, SessionLookup, SessionPolicyRouter};

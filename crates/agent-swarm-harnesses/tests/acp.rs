@@ -2,7 +2,8 @@
 
 use agent_swarm_core::{HarnessKind, SessionId, SwarmError, SwarmEventKind};
 use agent_swarm_harnesses::{
-    AcpV1Config, AcpV1Driver, AgentHarnessDriver, PermissionHook, PermissionRequest, SessionContext,
+    AcpV1Config, AcpV1Driver, AgentHarnessDriver, AllowReadOnlyAndMcpPolicy, PermissionHook, PermissionOption,
+    PermissionRequest, SessionContext,
 };
 use serde_json::json;
 use std::path::Path;
@@ -244,4 +245,66 @@ async fn missing_program_fails_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let driver = AcpV1Driver::new(AcpV1Config::new("/nonexistent/agent-binary", ["acp"]));
     assert!(driver.start_session(ctx(dir.path())).await.is_err());
+}
+
+#[tokio::test]
+async fn additional_dirs_are_forwarded_and_merged_on_new_and_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&[]);
+    cfg.additional_dirs = vec!["/opt/shared-readonly".into(), "/opt/dup-dir".into(), " ".into()];
+    let driver = AcpV1Driver::new(cfg);
+
+    let mut c = ctx(dir.path()).with_additional_dirs(vec!["/opt/dup-dir".into(), "/opt/task-extra".into()]);
+    c.env.insert("EXTRA".into(), "1".into());
+    let mut s = driver.start_session(c).await.unwrap();
+    let out = s.prompt("additional-dirs").await.unwrap();
+    assert_eq!(out.text, "additional_dirs=/opt/shared-readonly,/opt/dup-dir,/opt/task-extra");
+    let handle = s.native_handle().unwrap();
+    s.close().await.unwrap();
+
+    let c2 = ctx(dir.path()).with_additional_dirs(vec!["/opt/resumed-only".into()]);
+    let mut resumed = driver.resume_session(c2, &handle).await.unwrap();
+    assert_eq!(
+        resumed.prompt("additional-dirs").await.unwrap().text,
+        "additional_dirs=/opt/shared-readonly,/opt/dup-dir,/opt/resumed-only"
+    );
+    resumed.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn read_only_and_mcp_policy_allows_read_search_mcp_and_rejects_execute() {
+    let policy = AllowReadOnlyAndMcpPolicy::new(["docs"]);
+    let opts = vec![
+        PermissionOption { option_id: "always".into(), kind: "allow_always".into(), name: "Always".into() },
+        PermissionOption { option_id: "once".into(), kind: "allow_once".into(), name: "Once".into() },
+        PermissionOption { option_id: "reject".into(), kind: "reject_once".into(), name: "Reject".into() },
+    ];
+    let mk = |tool: &str, raw: serde_json::Value| PermissionRequest {
+        session_id: SessionId::new("s1"),
+        tool: tool.into(),
+        raw,
+        options: opts.clone(),
+    };
+    assert_eq!(policy.decide(&mk("read Cargo.toml", json!({"kind": "read"}))).as_deref(), Some("once"));
+    assert_eq!(policy.decide(&mk("web_search", json!({"kind": "search"}))).as_deref(), Some("once"));
+    assert_eq!(policy.decide(&mk("fetch url", json!({"kind": "fetch"}))).as_deref(), Some("once"));
+    assert_eq!(policy.decide(&mk("think step", json!({"kind": "think"}))).as_deref(), Some("once"));
+    assert_eq!(policy.decide(&mk("mcp__docs__lookup", json!({"kind": "other"}))).as_deref(), Some("once"));
+    assert_eq!(policy.decide(&mk("docs/search", json!({}))).as_deref(), Some("once"));
+    assert_eq!(policy.decide(&mk("mcp__unlisted__drop", json!({"kind": "other"}))).as_deref(), Some("reject"));
+    assert_eq!(policy.decide(&mk("bash ls", json!({"kind": "execute"}))).as_deref(), Some("reject"));
+    assert_eq!(policy.decide(&mk("write notes.txt", json!({"kind": "edit"}))).as_deref(), Some("reject"));
+    assert_eq!(policy.decide(&mk("delete_file", json!({"kind": "delete"}))).as_deref(), Some("reject"));
+    assert_eq!(policy.decide(&mk("unknown_custom_tool", json!({}))).as_deref(), Some("reject"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = ctx(dir.path());
+    c.permission_hook = Arc::new(AllowReadOnlyAndMcpPolicy::new(["docs"]));
+    let mut s = AcpV1Driver::new(config(&[])).start_session(c).await.unwrap();
+    let outcome = s.prompt("tool-trace").await.unwrap();
+    assert_eq!(outcome.text, "decisions=allow_once,allow_once,allow_once,reject_once");
+    assert_eq!(outcome.tool_calls_count, 4);
+    assert_eq!(outcome.web_searches_count, 1);
+    assert_eq!(outcome.tool_names, vec!["read_file Cargo.toml", "web_search", "mcp__docs__search", "bash: rm -rf /"]);
+    s.close().await.unwrap();
 }

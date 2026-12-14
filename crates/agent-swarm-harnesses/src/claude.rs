@@ -475,7 +475,7 @@ impl LiveSession for ClaudeSession {
             Some(t) => self.redactor.redact(t),
             None => self.redactor.redact(&turn.chunks),
         };
-        Ok(TurnOutcome { text, stop_reason: self.redactor.redact(&stop_reason), usage })
+        Ok(TurnOutcome { text, stop_reason: self.redactor.redact(&stop_reason), usage, ..Default::default() })
     }
 
     fn cancel_token(&self) -> CancellationToken {

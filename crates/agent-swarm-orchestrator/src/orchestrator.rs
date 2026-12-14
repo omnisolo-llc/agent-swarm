@@ -1,18 +1,22 @@
 //! The swarm orchestrator: glue between policy routing, warm pool, quota and harnesses.
 
 use crate::config::OrchestratorConfig;
+use crate::mcp_proxy::{McpProxyHub, McpRouteGuard};
 use crate::queue::PriorityQueue;
 use crate::router::{RouteDecision, SessionLookup, SessionPolicyRouter};
 use crate::task::{TaskHandle, TaskRecord, TaskSnapshot};
 use crate::tiered_mode::{OrchestratorModeConfig, TieredTaskDispatcher};
 use crate::warm_pool::{SlotRecord, SlotSnapshot, SlotState, WarmPoolManager, WorkspaceKey};
 use agent_swarm_core::{
-    FenceCounter, FenceToken, HarnessKind, IsolationMode, LossReport, NetworkMode, PayerMode, ProcessSpec, Result,
-    SandboxHandle, SandboxSpec, SandboxTier, SessionCapsule, SessionId, SlotId, SwarmError, SwarmEvent, SwarmEventKind,
-    TaskId, TaskRequest, TaskResult, TaskStatus, WorkspaceIsolation, collect_env_secrets, now_ms,
+    FenceCounter, FenceToken, HarnessKind, IsolationMode, LossReport, McpServerSpec, McpTransportSpec, NetworkMode,
+    PayerMode, PermissionMode, ProcessSpec, Result, SandboxHandle, SandboxSpec, SandboxTier, SessionCapsule, SessionId,
+    SlotId, SwarmError, SwarmEvent, SwarmEventKind, TaskId, TaskRequest, TaskResult, TaskStatus, WorkspaceIsolation,
+    collect_env_secrets, now_ms, validate_and_merge_mcp_servers,
 };
 use agent_swarm_harnesses::redact::{scrub_capsule, scrub_error};
-use agent_swarm_harnesses::{AgentHarnessDriver, HarnessRegistry, SessionContext, SessionSupervisor, TurnOutcome};
+use agent_swarm_harnesses::{
+    AgentHarnessDriver, AllowReadOnlyAndMcpPolicy, HarnessRegistry, SessionContext, SessionSupervisor, TurnOutcome,
+};
 use agent_swarm_quota::{
     AuthPool, BudgetScope, KvPrefixRouter, MetricsRegistry, PoolStrategy, QuotaFrame, QuotaFrameParser, Reservation,
     ScopeSnapshot, SlotLease, SlotStatus, UsageLedger, render_prometheus,
@@ -23,7 +27,7 @@ use agent_swarm_sandbox::{
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -76,6 +80,7 @@ struct SessionEntry {
     last_used_ms: u64,
     busy: bool,
     shared_session: bool,
+    _mcp_route_guard: Option<McpRouteGuard>,
 }
 
 type SharedCreateKey = (HarnessKind, SandboxTier, Option<String>, WorkspaceKey);
@@ -217,6 +222,7 @@ impl SwarmOrchestratorBuilder {
         let mut initial_secrets = auth_pool.secret_values();
         initial_secrets.extend(sentinel_secrets.iter().cloned());
         let initial_redactor = LeakRedactor::new(initial_secrets);
+        let mcp_proxy = McpProxyHub::bind_on(&tokio::runtime::Handle::current())?;
 
         let orch = Arc::new(SwarmOrchestrator {
             kv: KvPrefixRouter::new(cfg.kv_prefix_bytes),
@@ -239,6 +245,7 @@ impl SwarmOrchestratorBuilder {
             slot_freed: Arc::new(Notify::new()),
             fences: FenceCounter::default(),
             sentinel: Mutex::new(sentinel_handle),
+            mcp_proxy,
             surrogates,
             sentinel_proxy_url,
             sentinel_secrets,
@@ -270,6 +277,7 @@ pub struct SwarmOrchestrator {
     slot_freed: Arc<Notify>,
     fences: FenceCounter,
     sentinel: Mutex<Option<SentinelHandle>>,
+    mcp_proxy: Arc<McpProxyHub>,
     surrogates: HashMap<(String, String), String>,
     sentinel_proxy_url: Option<String>,
     sentinel_secrets: Vec<String>,
@@ -982,6 +990,16 @@ impl SwarmOrchestrator {
         self.sentinel.lock().as_ref().map(SentinelHandle::stats)
     }
 
+    /// Loopback socket address of the per-session HTTP MCP forwarder.
+    pub fn mcp_proxy_addr(&self) -> std::net::SocketAddr {
+        self.mcp_proxy.listen_addr()
+    }
+
+    /// Number of currently active per-session loopback MCP proxy routes.
+    pub fn mcp_proxy_active_routes(&self) -> usize {
+        self.mcp_proxy.active_route_count()
+    }
+
     fn base_redactor(&self) -> LeakRedactor {
         let current_version = self.auth_pool.secret_version();
         {
@@ -1002,13 +1020,18 @@ impl SwarmOrchestrator {
 
     fn redactor_for(&self, req: Option<&TaskRequest>) -> LeakRedactor {
         let base = self.base_redactor();
-        let Some(req) = req else {
-            return base;
-        };
-        if req.env.is_empty() {
-            return base;
+        let mut extra = Vec::new();
+        for spec in &self.cfg.default_mcp_servers {
+            extra.extend(spec.secret_values());
         }
-        let extra = collect_env_secrets(&req.env);
+        if let Some(req) = req {
+            if !req.env.is_empty() {
+                extra.extend(collect_env_secrets(&req.env));
+            }
+            for spec in &req.mcp_servers {
+                extra.extend(spec.secret_values());
+            }
+        }
         if extra.is_empty() { base } else { base.with_secrets(extra) }
     }
 
@@ -1022,6 +1045,22 @@ impl SwarmOrchestrator {
         }
         if !req.harness_chain().iter().any(|h| self.registry.get(h).is_some()) {
             return Err(SwarmError::InvalidRequest(format!("no registered driver for harness `{}`", req.harness)));
+        }
+        let resolved_mcp = validate_and_merge_mcp_servers(
+            &self.cfg.default_mcp_servers,
+            &req.mcp_servers,
+            &self.cfg.allowed_mcp_url_prefixes,
+            &|key| std::env::var(key).ok(),
+        )?;
+        for spec in &resolved_mcp {
+            if let McpTransportSpec::Sse { headers, .. } = &spec.transport
+                && !headers.is_empty()
+            {
+                return Err(SwarmError::InvalidRequest(format!(
+                    "MCP server `{}`: SSE transport with headers is unsupported; use HTTP transport",
+                    spec.name
+                )));
+            }
         }
         agent_swarm_sandbox::check_task_delegation_metadata(
             req.tenant_id.as_deref(),
@@ -1612,21 +1651,23 @@ impl SwarmOrchestrator {
                         res = &mut start_fut => res,
                     };
                     match res {
-                        Ok((sup, report)) => {
+                        Ok((sup, report, mcp_guard)) => {
                             if record.cancel.is_cancelled() {
                                 let _ = tokio::time::timeout(self.close_budget(), sup.close()).await;
+                                drop(mcp_guard);
                                 Err(SwarmError::Cancelled)
                             } else if Instant::now() >= deadline {
                                 let _ = tokio::time::timeout(self.close_budget(), sup.close()).await;
+                                drop(mcp_guard);
                                 Err(SwarmError::Timeout(timeout_ms))
                             } else {
-                                Ok((sup, report))
+                                Ok((sup, report, mcp_guard))
                             }
                         }
                         Err(e) => Err(e),
                     }
                 };
-                let (sup, report) = match started {
+                let (sup, report, mcp_guard) = match started {
                     Ok(x) => x,
                     Err(e) => {
                         reservation.release_now();
@@ -1664,6 +1705,7 @@ impl SwarmOrchestrator {
                             last_used_ms: now_ms(),
                             busy: true,
                             shared_session: shared,
+                            _mcp_route_guard: mcp_guard,
                         },
                     );
                 }
@@ -1769,6 +1811,9 @@ impl SwarmOrchestrator {
             auth_slot,
             loss_report,
             last_event_seq: record.last_seq(),
+            tool_calls_count: turn.tool_calls_count,
+            tool_names: turn.tool_names,
+            web_searches_count: turn.web_searches_count,
         }
     }
 
@@ -2500,17 +2545,67 @@ impl SwarmOrchestrator {
         lease: Option<&SlotLease>,
         import: Option<&SessionCapsule>,
         handle_override: Option<&SandboxHandle>,
-    ) -> Result<(Arc<SessionSupervisor>, Option<LossReport>)> {
+    ) -> Result<(Arc<SessionSupervisor>, Option<LossReport>, Option<McpRouteGuard>)> {
         let (provider, handle) = {
             let st = self.state.lock();
             let slot = st.pool.get(slot_id).ok_or_else(|| SwarmError::Sandbox(format!("slot `{slot_id}` vanished")))?;
             (Arc::clone(&slot.provider), handle_override.cloned().unwrap_or_else(|| slot.handle.clone()))
         };
-        let redactor = self.redactor_for(Some(req));
+        let resolved_mcp = validate_and_merge_mcp_servers(
+            &self.cfg.default_mcp_servers,
+            &req.mcp_servers,
+            &self.cfg.allowed_mcp_url_prefixes,
+            &|key| std::env::var(key).ok(),
+        )?;
+        let mut mcp_secrets = Vec::new();
+        let mut proxied_inputs = Vec::new();
+        for spec in &resolved_mcp {
+            mcp_secrets.extend(spec.secret_values());
+            match &spec.transport {
+                McpTransportSpec::Http { url, headers } if !headers.is_empty() => {
+                    proxied_inputs.push((spec.name.clone(), url.clone(), headers.clone()));
+                }
+                McpTransportSpec::Sse { headers, .. } if !headers.is_empty() => {
+                    return Err(SwarmError::InvalidRequest(format!(
+                        "MCP server `{}`: SSE transport with headers is unsupported; use HTTP transport",
+                        spec.name
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let (proxy_urls, mcp_guard) = if proxied_inputs.is_empty() {
+            (BTreeMap::new(), None)
+        } else {
+            let (urls, guard) = self.mcp_proxy.register_routes(session_id, &proxied_inputs)?;
+            (urls, Some(guard))
+        };
+        let sanitized_mcp_json: Vec<serde_json::Value> = resolved_mcp
+            .iter()
+            .map(|spec| match proxy_urls.get(&spec.name) {
+                Some(proxy_url) => McpServerSpec {
+                    name: spec.name.clone(),
+                    transport: McpTransportSpec::Http { url: proxy_url.clone(), headers: BTreeMap::new() },
+                }
+                .to_acp_json(),
+                None => spec.to_acp_json(),
+            })
+            .collect();
+
+        let mut redactor = self.redactor_for(Some(req));
+        if !mcp_secrets.is_empty() {
+            redactor = redactor.with_secrets(mcp_secrets);
+        }
         let wrapper = Arc::new(SandboxProcessWrapper::new(provider, handle.clone()));
         let mut ctx = SessionContext::new(session_id.clone(), handle.workdir.clone())
             .with_wrapper(wrapper)
+            .with_additional_dirs(self.cfg.additional_dirs.clone())
             .with_redactor(redactor.clone());
+        ctx.mcp_servers = sanitized_mcp_json;
+        if self.cfg.permission_mode == PermissionMode::ReadOnlyAndMcp {
+            let server_names: Vec<String> = resolved_mcp.iter().map(|s| s.name.clone()).collect();
+            ctx.permission_hook = Arc::new(AllowReadOnlyAndMcpPolicy::new(server_names));
+        }
         ctx.env = req.env.clone();
         if let Some(lease) = lease {
             for (k, v) in &lease.config_env {
@@ -2534,11 +2629,15 @@ impl SwarmOrchestrator {
                 if let Some(pre) = imported.preamble {
                     sup.set_preamble(pre);
                 }
-                Ok((Arc::new(sup), Some(imported.report)))
+                Ok((Arc::new(sup), Some(imported.report), mcp_guard))
             }
             None => {
                 let session = driver.start_session(ctx).await.map_err(|e| scrub_error(&redactor, e))?;
-                Ok((Arc::new(SessionSupervisor::new(session, self.cfg.replay_capacity).with_redactor(redactor)), None))
+                Ok((
+                    Arc::new(SessionSupervisor::new(session, self.cfg.replay_capacity).with_redactor(redactor)),
+                    None,
+                    mcp_guard,
+                ))
             }
         }
     }

@@ -8,7 +8,7 @@ use agent_swarm_core::{
 use agent_swarm_sandbox::LeakRedactor;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -64,6 +64,176 @@ impl PermissionHook for AllowOncePolicy {
     }
 }
 
+/// Fail-closed governance permitting only read-only ACP operations (`read`,
+/// `search`, `fetch`, `think`) and MCP tools belonging to configured servers.
+/// Mutating or execution tools (`execute`, `shell`, `edit`, `write`, `delete`,
+/// `move`, `patch`, `remove`) and unrecognized tools are rejected.
+#[derive(Debug, Clone, Default)]
+pub struct AllowReadOnlyAndMcpPolicy {
+    mcp_servers: BTreeSet<String>,
+}
+
+impl AllowReadOnlyAndMcpPolicy {
+    /// Construct a policy allowing read-only tools plus MCP servers named in `mcp_servers`.
+    pub fn new<I, S>(mcp_servers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let normalized =
+            mcp_servers.into_iter().map(|s| s.into().trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+        Self { mcp_servers: normalized }
+    }
+
+    /// Returns `true` if `request` represents an allowed read-only or registered-MCP operation.
+    #[must_use]
+    pub fn is_allowed(&self, request: &PermissionRequest) -> bool {
+        let kind = request.raw.get("kind").and_then(serde_json::Value::as_str).map(|s| s.trim().to_ascii_lowercase());
+        if matches!(
+            kind.as_deref(),
+            Some(
+                "execute"
+                    | "shell"
+                    | "bash"
+                    | "terminal"
+                    | "command"
+                    | "edit"
+                    | "write"
+                    | "delete"
+                    | "move"
+                    | "patch"
+                    | "remove"
+            )
+        ) {
+            return false;
+        }
+
+        let candidates: Vec<&str> = [
+            Some(request.tool.as_str()),
+            request.raw.get("title").and_then(serde_json::Value::as_str),
+            request.raw.get("name").and_then(serde_json::Value::as_str),
+            request.raw.get("toolName").and_then(serde_json::Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        if self.matches_configured_mcp(&request.raw, &candidates) {
+            return true;
+        }
+
+        if matches!(kind.as_deref(), Some("read" | "search" | "fetch" | "think")) {
+            return !candidates.iter().any(|c| is_explicit_unsafe_tool_token(c));
+        }
+
+        candidates.iter().any(|c| is_known_readonly_tool_token(c))
+    }
+
+    fn matches_configured_mcp(&self, raw: &serde_json::Value, candidates: &[&str]) -> bool {
+        if self.mcp_servers.is_empty() {
+            return false;
+        }
+        if let Some(server) = raw.get("serverName").and_then(serde_json::Value::as_str)
+            && self.mcp_servers.contains(&server.trim().to_ascii_lowercase())
+        {
+            return true;
+        }
+        for candidate in candidates {
+            let trimmed = candidate.trim().to_ascii_lowercase();
+            for server in &self.mcp_servers {
+                if trimmed.starts_with(&format!("mcp__{server}__"))
+                    || trimmed.starts_with(&format!("mcp:{server}:"))
+                    || trimmed.starts_with(&format!("{server}/"))
+                    || trimmed.starts_with(&format!("{server}:"))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn is_explicit_unsafe_tool_token(raw: &str) -> bool {
+    let token = primary_tool_token(raw);
+    matches!(
+        token.as_str(),
+        "bash"
+            | "sh"
+            | "zsh"
+            | "shell"
+            | "terminal"
+            | "execute"
+            | "exec"
+            | "run_command"
+            | "command_execution"
+            | "write"
+            | "write_file"
+            | "write_to_file"
+            | "edit"
+            | "edit_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "patch"
+            | "apply_patch"
+            | "delete"
+            | "delete_file"
+            | "remove"
+            | "move"
+    )
+}
+
+fn is_known_readonly_tool_token(raw: &str) -> bool {
+    let token = primary_tool_token(raw);
+    matches!(
+        token.as_str(),
+        "read"
+            | "read_file"
+            | "view"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "list_dir"
+            | "find_by_name"
+            | "find_files"
+            | "glob"
+            | "grep"
+            | "grep_search"
+            | "search"
+            | "search_files"
+            | "web_search"
+            | "search_web"
+            | "fetch"
+            | "web_fetch"
+            | "fetch_url"
+            | "think"
+    )
+}
+
+fn primary_tool_token(raw: &str) -> String {
+    raw.trim()
+        .split(|c: char| c.is_whitespace() || c == ':' || c == '(')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+impl PermissionHook for AllowReadOnlyAndMcpPolicy {
+    fn decide(&self, request: &PermissionRequest) -> Option<String> {
+        let preferred_kinds: &[&str] = if self.is_allowed(request) {
+            &["allow_once", "reject_once", "reject_always"]
+        } else {
+            &["reject_once", "reject_always"]
+        };
+        for kind in preferred_kinds {
+            if let Some(opt) = request.options.iter().find(|o| o.kind == *kind) {
+                return Some(opt.option_id.clone());
+            }
+        }
+        None
+    }
+}
+
 /// Everything a driver needs to launch a session inside a sandbox.
 #[derive(Clone)]
 pub struct SessionContext {
@@ -81,6 +251,8 @@ pub struct SessionContext {
     pub permission_hook: Arc<dyn PermissionHook>,
     /// MCP server descriptors forwarded to agents that accept them.
     pub mcp_servers: Vec<serde_json::Value>,
+    /// Additional workspace directories passed to ACP `session/new`/`session/load`.
+    pub additional_dirs: Vec<String>,
     /// Outbound leak redactor seeded by the orchestrator (plus harness-local secrets).
     pub redactor: Option<LeakRedactor>,
 }
@@ -95,6 +267,7 @@ impl fmt::Debug for SessionContext {
             .field("wrapper", &self.wrapper)
             .field("permission_hook", &self.permission_hook)
             .field("mcp_servers", &RedactedMcpList(&self.mcp_servers))
+            .field("additional_dirs", &self.additional_dirs)
             .field("has_redactor", &self.redactor.is_some())
             .finish()
     }
@@ -111,8 +284,16 @@ impl SessionContext {
             wrapper: Arc::new(IdentityWrapper),
             permission_hook: Arc::new(AllowOncePolicy),
             mcp_servers: Vec::new(),
+            additional_dirs: Vec::new(),
             redactor: None,
         }
+    }
+
+    /// Set additional directories passed to ACP sessions.
+    #[must_use]
+    pub fn with_additional_dirs(mut self, dirs: Vec<String>) -> Self {
+        self.additional_dirs = dirs;
+        self
     }
 
     /// Set the wrapper.
@@ -153,6 +334,15 @@ pub struct TurnOutcome {
     pub stop_reason: String,
     /// Usage for the turn.
     pub usage: Usage,
+    /// Total distinct tool calls observed during the turn.
+    #[serde(default)]
+    pub tool_calls_count: u32,
+    /// Redacted, deduplicated tool names observed during the turn (capped at 64).
+    #[serde(default)]
+    pub tool_names: Vec<String>,
+    /// Distinct web-search tool invocations observed during the turn.
+    #[serde(default)]
+    pub web_searches_count: u32,
 }
 
 /// A live agent session (one agent process / protocol session).

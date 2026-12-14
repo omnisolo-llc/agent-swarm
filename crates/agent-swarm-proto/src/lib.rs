@@ -2,9 +2,9 @@
 //! lossless conversions to/from [`agent_swarm_core`] domain types.
 
 use agent_swarm_core::{
-    CapsuleTurn, FenceToken, HarnessCapabilities, HarnessKind, ImportMode, IsolationMode, LossReport, OnMissing,
-    PayerMode, SandboxTier, SessionCapsule, SessionId, SessionPolicy, SlotId, SwarmEvent, SwarmEventKind, TaskId,
-    TaskRequest, TaskResult, TaskStatus, TurnRole, Usage, WorkspaceIsolation,
+    CapsuleTurn, FenceToken, HarnessCapabilities, HarnessKind, ImportMode, IsolationMode, LossReport, McpServerSpec,
+    McpTransportSpec, OnMissing, PayerMode, SandboxTier, SessionCapsule, SessionId, SessionPolicy, SlotId, SwarmEvent,
+    SwarmEventKind, TaskId, TaskRequest, TaskResult, TaskStatus, TurnRole, Usage, WorkspaceIsolation,
 };
 use std::path::PathBuf;
 
@@ -410,7 +410,44 @@ pub fn task_request_to_pb(req: &TaskRequest) -> pb::TaskRequest {
         metadata: req.metadata.clone(),
         isolation_mode: req.isolation_mode.map(isolation_mode_to_pb),
         sandbox_tier: req.sandbox_tier.map(tier_to_pb),
+        mcp_servers: req.mcp_servers.iter().map(mcp_spec_to_pb).collect(),
     }
+}
+
+fn mcp_spec_to_pb(spec: &McpServerSpec) -> pb::McpServerSpec {
+    let transport = match &spec.transport {
+        McpTransportSpec::Stdio { command, args, env } => {
+            pb::mcp_server_spec::Transport::Stdio(pb::McpStdioTransport {
+                command: command.clone(),
+                args: args.clone(),
+                env: env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            })
+        }
+        McpTransportSpec::Http { url, headers } => pb::mcp_server_spec::Transport::Http(pb::McpHttpTransport {
+            url: url.clone(),
+            headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        }),
+        McpTransportSpec::Sse { url, headers } => pb::mcp_server_spec::Transport::Sse(pb::McpSseTransport {
+            url: url.clone(),
+            headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        }),
+    };
+    pb::McpServerSpec { name: spec.name.clone(), transport: Some(transport) }
+}
+
+fn mcp_spec_from_pb(spec: pb::McpServerSpec) -> Result<McpServerSpec, String> {
+    let transport = match spec.transport.ok_or_else(|| "mcp_server missing transport".to_owned())? {
+        pb::mcp_server_spec::Transport::Stdio(s) => {
+            McpTransportSpec::Stdio { command: s.command, args: s.args, env: s.env.into_iter().collect() }
+        }
+        pb::mcp_server_spec::Transport::Http(h) => {
+            McpTransportSpec::Http { url: h.url, headers: h.headers.into_iter().collect() }
+        }
+        pb::mcp_server_spec::Transport::Sse(s) => {
+            McpTransportSpec::Sse { url: s.url, headers: s.headers.into_iter().collect() }
+        }
+    };
+    Ok(McpServerSpec { name: spec.name, transport })
 }
 
 /// Convert Protobuf [`pb::TaskRequest`] into [`TaskRequest`].
@@ -440,6 +477,7 @@ pub fn task_request_from_pb(req: pb::TaskRequest) -> Result<TaskRequest, String>
     let required_capabilities = req.required_capabilities.map(caps_from_pb).unwrap_or_default();
     let payer = payer_from_pb(req.payer)?;
     let capsule = req.capsule.map(capsule_from_pb).transpose()?;
+    let mcp_servers = req.mcp_servers.into_iter().map(mcp_spec_from_pb).collect::<Result<Vec<_>, _>>()?;
 
     Ok(TaskRequest {
         task_id,
@@ -462,6 +500,7 @@ pub fn task_request_from_pb(req: pb::TaskRequest) -> Result<TaskRequest, String>
         metadata: req.metadata,
         isolation_mode,
         sandbox_tier,
+        mcp_servers,
     })
 }
 
@@ -481,6 +520,9 @@ pub fn task_result_to_pb(r: &TaskResult) -> pb::TaskResult {
         auth_slot: r.auth_slot.clone(),
         loss_report: r.loss_report.as_ref().map(loss_report_to_pb),
         last_event_seq: r.last_event_seq,
+        tool_calls_count: r.tool_calls_count,
+        tool_names: r.tool_names.clone(),
+        web_searches_count: r.web_searches_count,
     }
 }
 
@@ -501,6 +543,9 @@ pub fn task_result_from_pb(r: pb::TaskResult) -> Result<TaskResult, String> {
         auth_slot: r.auth_slot,
         loss_report: r.loss_report.map(loss_report_from_pb).transpose()?,
         last_event_seq: r.last_event_seq,
+        tool_calls_count: r.tool_calls_count,
+        tool_names: r.tool_names,
+        web_searches_count: r.web_searches_count,
     })
 }
 
@@ -609,15 +654,22 @@ mod tests {
 
     #[test]
     fn task_request_and_result_roundtrip_over_protobuf() {
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("Authorization".into(), "Bearer tok".into());
         let req = TaskRequest::new(HarnessKind::Codex, "hello proto")
             .with_tenant("t1")
-            .with_policy(SessionPolicy::fresh_session());
+            .with_policy(SessionPolicy::fresh_session())
+            .with_mcp_servers(vec![McpServerSpec {
+                name: "docs".into(),
+                transport: McpTransportSpec::Http { url: "https://mcp.example.com/v1".into(), headers },
+            }]);
         let wire = task_request_to_pb(&req).encode_to_vec();
         let decoded = pb::TaskRequest::decode(wire.as_slice()).unwrap();
         let back = task_request_from_pb(decoded).unwrap();
         assert_eq!(back.harness, HarnessKind::Codex);
         assert_eq!(back.prompt, "hello proto");
         assert_eq!(back.tenant_id.as_deref(), Some("t1"));
+        assert_eq!(back.mcp_servers, req.mcp_servers);
 
         let res = TaskResult {
             task_id: TaskId::new("task-1"),
@@ -633,6 +685,9 @@ mod tests {
             auth_slot: Some("slot-a".into()),
             loss_report: None,
             last_event_seq: 9,
+            tool_calls_count: 3,
+            tool_names: vec!["docs:search".into(), "web_search".into()],
+            web_searches_count: 1,
         };
         let rwire = task_result_to_pb(&res).encode_to_vec();
         let rdec = pb::TaskResult::decode(rwire.as_slice()).unwrap();

@@ -70,6 +70,8 @@ struct Memory {
     memory: String,
     prompts: Vec<String>,
     mcp: Vec<String>,
+    mcp_json: String,
+    additional_dirs: Vec<String>,
 }
 
 impl Memory {
@@ -94,6 +96,8 @@ impl Memory {
             memory: v.get("memory").and_then(Value::as_str).unwrap_or_default().to_owned(),
             prompts: strings("prompts"),
             mcp: strings("mcp"),
+            mcp_json: v.get("mcp_json").and_then(Value::as_str).unwrap_or_default().to_owned(),
+            additional_dirs: strings("additional_dirs"),
         })
     }
 
@@ -102,7 +106,13 @@ impl Memory {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let doc = json!({ "memory": self.memory, "prompts": self.prompts, "mcp": self.mcp });
+        let doc = json!({
+            "memory": self.memory,
+            "prompts": self.prompts,
+            "mcp": self.mcp,
+            "mcp_json": self.mcp_json,
+            "additional_dirs": self.additional_dirs,
+        });
         let _ = std::fs::write(path, doc.to_string());
     }
 
@@ -117,6 +127,8 @@ impl Memory {
             "history" => format!("prompts={}", self.prompts.join("|")),
             "pid" => format!("pid={}", std::process::id()),
             "mcp" => format!("mcp={}", self.mcp.join(",")),
+            "mcp-json" => format!("mcp_json={}", self.mcp_json),
+            "additional-dirs" => format!("additional_dirs={}", self.additional_dirs.join(",")),
             other => format!("echo: {other}"),
         }
     }
@@ -259,7 +271,12 @@ mod acp {
                 }
                 "session/new" => {
                     let sid = fresh_id("acp-session");
-                    let memory = Memory { mcp: mcp_names(&params), ..Memory::default() };
+                    let memory = Memory {
+                        mcp: mcp_names(&params),
+                        mcp_json: params.get("mcpServers").map_or_else(String::new, Value::to_string),
+                        additional_dirs: additional_dirs(&params),
+                        ..Memory::default()
+                    };
                     memory.save("acp", &sid);
                     self.sessions.insert(sid.clone(), memory);
                     reply(&id, json!({ "sessionId": sid }));
@@ -277,6 +294,8 @@ mod acp {
                         text_update(&sid, "agent_message_chunk", &format!("replayed: {prompt}"));
                     }
                     memory.mcp = mcp_names(&params);
+                    memory.mcp_json = params.get("mcpServers").map_or_else(String::new, Value::to_string);
+                    memory.additional_dirs = additional_dirs(&params);
                     self.sessions.insert(sid, memory);
                     reply(&id, Value::Null);
                 }
@@ -313,6 +332,7 @@ mod acp {
                     let code = response.and_then(|r| r.pointer("/error/code").and_then(Value::as_i64));
                     format!("unknown={}", code.map_or_else(|| "none".to_owned(), |c| c.to_string()))
                 }
+                "tool-trace" => self.tool_trace(&sid),
                 t if t.starts_with("write ") => self.permission_round_trip(&sid, t),
                 other => memory.reply(other),
             };
@@ -361,6 +381,49 @@ mod acp {
             update(sid, json!({ "sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": status }));
             format!("permission={decision}")
         }
+
+        fn tool_trace(&mut self, sid: &str) -> String {
+            let specs = [
+                ("t-1", "read", "read_file Cargo.toml"),
+                ("t-2", "search", "web_search"),
+                ("t-3", "other", "mcp__docs__search"),
+                ("t-4", "execute", "bash: rm -rf /"),
+            ];
+            let mut decisions = Vec::with_capacity(specs.len());
+            for (call_id, kind, title) in specs {
+                update(
+                    sid,
+                    json!({ "sessionUpdate": "tool_call", "toolCallId": call_id, "title": title, "kind": kind, "status": "pending" }),
+                );
+                let response = self.client_request(
+                    "session/request_permission",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": { "toolCallId": call_id, "title": title, "kind": kind },
+                        "options": [
+                            { "optionId": "opt-always", "name": "Always allow", "kind": "allow_always" },
+                            { "optionId": "opt-once", "name": "Allow once", "kind": "allow_once" },
+                            { "optionId": "opt-reject", "name": "Reject", "kind": "reject_once" },
+                        ],
+                    }),
+                );
+                let outcome = response.as_ref().and_then(|r| r.pointer("/result/outcome"));
+                let decision = match (
+                    outcome.and_then(|o| o.get("outcome")).and_then(Value::as_str),
+                    outcome.and_then(|o| o.get("optionId")).and_then(Value::as_str),
+                ) {
+                    (Some("selected"), Some("opt-once")) => "allow_once",
+                    (Some("selected"), Some("opt-always")) => "allow_always",
+                    (Some("selected"), Some("opt-reject")) => "reject_once",
+                    (Some("cancelled"), _) => "cancelled",
+                    _ => "invalid",
+                };
+                let status = if decision == "allow_once" { "completed" } else { "failed" };
+                update(sid, json!({ "sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": status }));
+                decisions.push(decision);
+            }
+            format!("decisions={}", decisions.join(","))
+        }
     }
 
     fn mcp_names(params: &Value) -> Vec<String> {
@@ -368,6 +431,14 @@ mod acp {
             .get("mcpServers")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|s| s.get("name").and_then(Value::as_str)).map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+
+    fn additional_dirs(params: &Value) -> Vec<String> {
+        params
+            .get("additionalDirectories")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
             .unwrap_or_default()
     }
 }
@@ -448,6 +519,16 @@ mod codex {
         let mut done = command;
         done["status"] = json!("completed");
         emit(&json!({ "type": "item.completed", "item": done }));
+        if prompt == "codex-tool-trace" {
+            let ws = json!({ "id": "item_w1", "type": "web_search", "query": "rust acp", "status": "in_progress" });
+            emit(&json!({ "type": "item.started", "item": ws }));
+            emit(
+                &json!({ "type": "item.completed", "item": { "id": "item_w1", "type": "web_search", "query": "rust acp", "status": "completed" } }),
+            );
+            emit(
+                &json!({ "type": "item.completed", "item": { "id": "item_m1", "type": "mcp_tool_call", "server": "docs", "tool": "lookup", "status": "completed" } }),
+            );
+        }
         emit(
             &json!({ "type": "item.completed", "item": { "id": "item_1", "type": "reasoning", "text": format!("considering: {prompt}") } }),
         );

@@ -98,6 +98,9 @@ fn canonical_task_result() -> pb::TaskResult {
             notes: vec!["truncated tool output".into()],
         }),
         last_event_seq: 42,
+        tool_calls_count: 0,
+        tool_names: Vec::new(),
+        web_searches_count: 0,
     }
 }
 
@@ -149,6 +152,7 @@ fn canonical_vectors() -> BTreeMap<String, String> {
         metadata: meta,
         isolation_mode: None,
         sandbox_tier: None,
+        mcp_servers: Vec::new(),
     };
 
     let task_result = canonical_task_result();
