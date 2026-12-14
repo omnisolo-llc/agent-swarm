@@ -119,8 +119,12 @@ impl AllowReadOnlyAndMcpPolicy {
         .collect();
 
         // Fail closed before any allow decision if any candidate contains shell
-        // metacharacters or explicit execution/mutation tool tokens.
-        if candidates.iter().any(|c| contains_unsafe_shell_or_exec_token(c)) {
+        // metacharacters or explicit execution/mutation tool tokens. When `kind`
+        // is explicitly `search` or `fetch`, allow bare `&`, `<`, `>` in query
+        // strings / URLs while still blocking `&&`, `|`, `;`, backticks, `$(`,
+        // newlines, and unsafe tokens.
+        let allow_query_angle_chars = matches!(kind.as_deref(), Some("search" | "fetch"));
+        if candidates.iter().any(|c| contains_unsafe_shell_or_exec_token(c, allow_query_angle_chars)) {
             return false;
         }
 
@@ -159,8 +163,11 @@ impl AllowReadOnlyAndMcpPolicy {
     }
 }
 
-fn contains_unsafe_shell_or_exec_token(raw: &str) -> bool {
-    if raw.contains(['|', '&', ';', '`', '>', '<', '\n', '\r']) || raw.contains("$(") {
+fn contains_unsafe_shell_or_exec_token(raw: &str, allow_query_angle_chars: bool) -> bool {
+    if raw.contains(['|', ';', '`', '\n', '\r']) || raw.contains("$(") || raw.contains("&&") {
+        return true;
+    }
+    if !allow_query_angle_chars && raw.contains(['&', '>', '<']) {
         return true;
     }
     raw.split(|c: char| c.is_whitespace() || matches!(c, ':' | '(' | ')' | '/' | ',' | '='))

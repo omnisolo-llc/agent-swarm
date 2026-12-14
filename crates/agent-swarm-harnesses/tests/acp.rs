@@ -287,8 +287,15 @@ async fn read_only_and_mcp_policy_allows_read_search_mcp_and_rejects_execute() {
     };
     assert_eq!(policy.decide(&mk("read Cargo.toml", json!({"kind": "read"}))).as_deref(), Some("once"));
     assert_eq!(policy.decide(&mk("web_search", json!({"kind": "search"}))).as_deref(), Some("once"));
+    assert_eq!(policy.decide(&mk("search_web: S&P 500", json!({"kind": "search"}))).as_deref(), Some("once"));
+    assert_eq!(
+        policy.decide(&mk("fetch https://example.com?a=1&b=2", json!({"kind": "fetch"}))).as_deref(),
+        Some("once")
+    );
     assert_eq!(policy.decide(&mk("fetch url", json!({"kind": "fetch"}))).as_deref(), Some("once"));
     assert_eq!(policy.decide(&mk("think step", json!({"kind": "think"}))).as_deref(), Some("once"));
+    assert_eq!(policy.decide(&mk("foo & bar", json!({"kind": "read"}))).as_deref(), Some("reject"));
+    assert_eq!(policy.decide(&mk("search_web: S&P 500 && bash", json!({"kind": "search"}))).as_deref(), Some("reject"));
     // Structured MCP identity: exact mcp__<server>__<tool> or explicit serverName.
     assert_eq!(policy.decide(&mk("mcp__docs__lookup", json!({"kind": "other"}))).as_deref(), Some("once"));
     assert_eq!(policy.decide(&mk("mcp__docs__lookup", json!({}))).as_deref(), Some("once"));
