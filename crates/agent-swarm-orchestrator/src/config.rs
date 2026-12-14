@@ -79,16 +79,25 @@ pub struct OrchestratorConfig {
     pub replay_capacity: usize,
     /// Events retained per task for SSE replay.
     pub task_event_capacity: usize,
+    /// Maximum serialized byte budget of retained replay events per task.
+    #[serde(default = "default_max_event_bytes")]
+    pub max_event_bytes: usize,
     /// Finished tasks retained for status queries.
     pub finished_task_retention: usize,
     /// Capsules retained for `ImportCapsuleToFresh` recovery.
     pub capsule_retention: usize,
     /// Default task timeout.
     pub default_task_timeout_ms: u64,
+    /// Hard upper bound enforced on caller-supplied `TaskRequest::timeout_ms`.
+    #[serde(default = "default_max_task_timeout_ms")]
+    pub max_task_timeout_ms: u64,
     /// Default budget reservation per task (micro-USD) when the task sets none.
     pub default_reservation_micro_usd: u64,
     /// Idle sessions older than this are exported + closed by maintenance.
     pub session_idle_ttl_ms: u64,
+    /// Maximum concurrent dedicated sandboxes (`FreshSandbox { teardown_on_complete: false }` / `PerSessionMicroVm`).
+    #[serde(default = "default_max_dedicated_sandboxes")]
+    pub max_dedicated_sandboxes: usize,
     /// How long a task waits for a free slot before `NO_CAPACITY`.
     pub slot_wait_timeout_ms: u64,
     /// Grace window after sending cooperative cancel before force-closing a wedged session.
@@ -125,6 +134,18 @@ fn default_cancel_grace_ms() -> u64 {
     5_000
 }
 
+fn default_max_event_bytes() -> usize {
+    4 * 1024 * 1024
+}
+
+fn default_max_task_timeout_ms() -> u64 {
+    60 * 60 * 1000
+}
+
+fn default_max_dedicated_sandboxes() -> usize {
+    16
+}
+
 impl Default for OrchestratorConfig {
     fn default() -> Self {
         Self {
@@ -135,11 +156,14 @@ impl Default for OrchestratorConfig {
             tier_policy: TierPolicy::default(),
             replay_capacity: agent_swarm_harnesses::DEFAULT_REPLAY_CAPACITY,
             task_event_capacity: 4096,
+            max_event_bytes: default_max_event_bytes(),
             finished_task_retention: 1024,
             capsule_retention: 1024,
             default_task_timeout_ms: 30 * 60 * 1000,
+            max_task_timeout_ms: default_max_task_timeout_ms(),
             default_reservation_micro_usd: 10_000,
             session_idle_ttl_ms: 30 * 60 * 1000,
+            max_dedicated_sandboxes: default_max_dedicated_sandboxes(),
             slot_wait_timeout_ms: 30_000,
             cancel_grace_ms: default_cancel_grace_ms(),
             kv_prefix_bytes: 2048,

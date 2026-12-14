@@ -631,7 +631,7 @@ mod tests {
     fn dual_plan_setup(now_ms: u64) -> Vec<PlanQuotaBucket> {
         vec![
             PlanQuotaBucket {
-                plan_id: "agy-plan".into(),
+                plan_id: "plan-alpha".into(),
                 bucket_id: "opus".into(),
                 harness: HarnessKind::AcpV1,
                 payer: PayerMode::NativeSubscription,
@@ -646,7 +646,7 @@ mod tests {
                 cost_multiplier: 1.0,
             },
             PlanQuotaBucket {
-                plan_id: "agy-plan".into(),
+                plan_id: "plan-alpha".into(),
                 bucket_id: "neon".into(),
                 harness: HarnessKind::AcpV1,
                 payer: PayerMode::NativeSubscription,
@@ -661,7 +661,7 @@ mod tests {
                 cost_multiplier: 1.0,
             },
             PlanQuotaBucket {
-                plan_id: "agy-plan".into(),
+                plan_id: "plan-alpha".into(),
                 bucket_id: "hydrogen".into(),
                 harness: HarnessKind::AcpV1,
                 payer: PayerMode::NativeSubscription,
@@ -853,7 +853,7 @@ mod tests {
             tier: ModelTier::L4,
             intelligence_score: 62.0,
             effective_cost: 6.0,
-            plan_id: "agy-plan".into(),
+            plan_id: "plan-alpha".into(),
             bucket_id: "neon".into(),
             harness: HarnessKind::AcpV1,
             payer: PayerMode::NativeSubscription,
@@ -876,8 +876,8 @@ mod tests {
         assert!(handled2 >= 1);
 
         let recorded = exec.events.lock().unwrap().clone();
-        assert!(recorded.contains(&"probe:agy-plan:neon:gemini-4-neon-medium".to_string()), "{recorded:?}");
-        assert!(recorded.contains(&"resume:t-99:agy-plan:neon:1".to_string()), "{recorded:?}");
+        assert!(recorded.contains(&"probe:plan-alpha:neon:gemini-4-neon-medium".to_string()), "{recorded:?}");
+        assert!(recorded.contains(&"resume:t-99:plan-alpha:neon:1".to_string()), "{recorded:?}");
         assert!(recorded.contains(&"prewarm:codex-plan:codex-shared:gpt-6-luna-max".to_string()), "{recorded:?}");
     }
 }

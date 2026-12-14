@@ -93,6 +93,8 @@ struct State {
     capsule_order: VecDeque<SessionId>,
     pending_creates: HashMap<HarnessKind, usize>,
     pending_shared_creates: HashMap<SharedCreateKey, usize>,
+    pending_dedicated_creates: usize,
+    pending_session_spawns: std::collections::HashSet<SessionId>,
 }
 
 struct QueuedTask {
@@ -402,6 +404,34 @@ impl Drop for PendingCreateGuard<'_> {
             }
         }
         self.slot_freed.notify_waiters();
+    }
+}
+
+/// RAII guard tracking an in-flight dedicated sandbox slot creation.
+struct PendingDedicatedGuard<'a> {
+    state: &'a Mutex<State>,
+    slot_freed: &'a Notify,
+}
+
+impl Drop for PendingDedicatedGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut st = self.state.lock();
+            st.pending_dedicated_creates = st.pending_dedicated_creates.saturating_sub(1);
+        }
+        self.slot_freed.notify_waiters();
+    }
+}
+
+/// RAII guard preventing duplicate concurrent spawns for the same `SessionId`.
+struct PendingSessionSpawnGuard<'a> {
+    state: &'a Mutex<State>,
+    session_id: SessionId,
+}
+
+impl Drop for PendingSessionSpawnGuard<'_> {
+    fn drop(&mut self) {
+        self.state.lock().pending_session_spawns.remove(&self.session_id);
     }
 }
 
@@ -1079,7 +1109,12 @@ impl SwarmOrchestrator {
             req.task_id.as_str(),
             &req.metadata,
         )?;
-        let record = Arc::new(TaskRecord::new(req.task_id.clone(), self.cfg.task_event_capacity, redactor.clone()));
+        let record = Arc::new(TaskRecord::with_max_bytes(
+            req.task_id.clone(),
+            self.cfg.task_event_capacity,
+            self.cfg.max_event_bytes,
+            redactor.clone(),
+        ));
         {
             let mut tasks = self.tasks.lock();
             if tasks.map.contains_key(&req.task_id) {
@@ -1116,15 +1151,22 @@ impl SwarmOrchestrator {
 
     fn trim_tasks(&self) {
         let mut tasks = self.tasks.lock();
-        while tasks.order.len() > self.cfg.finished_task_retention {
-            let Some(oldest) = tasks.order.front().cloned() else { break };
-            let terminal = tasks.map.get(&oldest).is_none_or(|r| r.state().is_terminal());
-            if !terminal {
-                break;
-            }
-            tasks.order.pop_front();
-            tasks.map.remove(&oldest);
+        let finished_total =
+            tasks.order.iter().filter(|id| tasks.map.get(*id).is_none_or(|r| r.state().is_terminal())).count();
+        if finished_total <= self.cfg.finished_task_retention {
+            return;
         }
+        let mut drop_count = finished_total - self.cfg.finished_task_retention;
+        let mut kept = VecDeque::with_capacity(tasks.order.len());
+        while let Some(id) = tasks.order.pop_front() {
+            if drop_count > 0 && tasks.map.get(&id).is_none_or(|r| r.state().is_terminal()) {
+                tasks.map.remove(&id);
+                drop_count -= 1;
+            } else {
+                kept.push_back(id);
+            }
+        }
+        tasks.order = kept;
     }
 
     /// Task snapshot.
@@ -1181,7 +1223,8 @@ impl SwarmOrchestrator {
     async fn execute_task(&self, qt: QueuedTask) {
         let QueuedTask { req, record } = qt;
         record.set_running();
-        let timeout_ms = req.timeout_ms.unwrap_or(self.cfg.default_task_timeout_ms);
+        let timeout_ms =
+            req.timeout_ms.unwrap_or(self.cfg.default_task_timeout_ms).min(self.cfg.max_task_timeout_ms).max(1);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let outcome = self.execute(&req, &record, deadline, timeout_ms).await;
         let status = match &outcome {
@@ -1211,16 +1254,34 @@ impl SwarmOrchestrator {
                 let _ = self.discard_session_if_idle(session_id).await;
             }
         }
-        let decision = {
-            let st = self.state.lock();
-            SessionPolicyRouter::decide(
+        let (decision, _spawn_guard) = {
+            let mut st = self.state.lock();
+            if let agent_swarm_core::SessionPolicy::ReuseSession { session_id, .. } = &req.policy {
+                if !st.sessions.contains_key(session_id) && st.pending_session_spawns.contains(session_id) {
+                    return Err(SwarmError::SessionBusy(session_id.clone()));
+                }
+            }
+            let decision = SessionPolicyRouter::decide(
                 req,
                 |sid| match st.sessions.get(sid) {
                     Some(e) => SessionLookup::Live { fence: e.fence },
                     None => SessionLookup::Missing,
                 },
                 |sid| st.capsules.get(sid).cloned(),
-            )?
+            )?;
+            let spawn_guard = match &decision {
+                RouteDecision::Fresh { session_id, .. }
+                | RouteDecision::Shared { session_id, .. }
+                | RouteDecision::Dedicated { session_id, .. } => {
+                    if st.pending_session_spawns.contains(session_id) || st.sessions.contains_key(session_id) {
+                        return Err(SwarmError::SessionBusy(session_id.clone()));
+                    }
+                    st.pending_session_spawns.insert(session_id.clone());
+                    Some(PendingSessionSpawnGuard { state: &self.state, session_id: session_id.clone() })
+                }
+                RouteDecision::Reuse { .. } => None,
+            };
+            (decision, spawn_guard)
         };
         match decision {
             RouteDecision::Reuse { session_id } => self.run_reuse(req, record, &session_id, deadline, timeout_ms).await,
@@ -2314,21 +2375,103 @@ impl SwarmOrchestrator {
         let provider = self.provider_for(min_tier, req.multi_tenant)?;
         let required = self.cfg.tier_policy.required(min_tier, req.multi_tenant);
         if dedicated {
-            let slot_id = self
-                .create_slot_inner(
-                    harness,
-                    provider,
-                    Some(req),
-                    workspace,
-                    true,
-                    false,
-                    None,
-                    SlotState::Busy,
-                    Some((cancel, deadline, timeout_ms)),
-                )
-                .await?;
-            let guard = SlotTurnGuard::exclusive_pre_session(self, slot_id.clone(), true);
-            return Ok((slot_id, guard));
+            let max_dedicated = self.cfg.max_dedicated_sandboxes;
+            if max_dedicated == 0 {
+                return Err(SwarmError::NoCapacity(
+                    "dedicated sandboxes disabled (max_dedicated_sandboxes = 0)".into(),
+                ));
+            }
+            let wait_deadline = deadline.min(Instant::now() + Duration::from_millis(self.cfg.slot_wait_timeout_ms));
+            enum DedicatedPlan {
+                Create,
+                EvictThenCreate(Option<Box<SlotRecord>>, Vec<(SessionId, SessionEntry)>),
+                Wait,
+            }
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(SwarmError::Cancelled);
+                }
+                if Instant::now() >= deadline {
+                    return Err(SwarmError::Timeout(timeout_ms));
+                }
+                let notified = self.slot_freed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let plan = {
+                    let mut st = self.state.lock();
+                    if st.pool.count_dedicated() + st.pending_dedicated_creates < max_dedicated {
+                        st.pending_dedicated_creates += 1;
+                        DedicatedPlan::Create
+                    } else if let Some(victim_id) = st.pool.lru_evictable_dedicated(|sid, is_shared| {
+                        if is_shared {
+                            st.sessions.get(sid).is_some_and(|e| !e.busy)
+                        } else {
+                            st.sessions.get(sid).is_none_or(|e| !e.busy)
+                        }
+                    }) {
+                        let (victim_slot, evicted_entries) = extract_victim_slot(&mut st, &victim_id);
+                        st.pending_dedicated_creates += 1;
+                        DedicatedPlan::EvictThenCreate(victim_slot, evicted_entries)
+                    } else {
+                        DedicatedPlan::Wait
+                    }
+                };
+                match plan {
+                    DedicatedPlan::Create => {
+                        let _guard = PendingDedicatedGuard { state: &self.state, slot_freed: &self.slot_freed };
+                        let slot_id = self
+                            .create_slot_inner(
+                                harness,
+                                Arc::clone(&provider),
+                                Some(req),
+                                workspace,
+                                true,
+                                false,
+                                None,
+                                SlotState::Busy,
+                                Some((cancel, deadline, timeout_ms)),
+                            )
+                            .await?;
+                        let guard = SlotTurnGuard::exclusive_pre_session(self, slot_id.clone(), true);
+                        return Ok((slot_id, guard));
+                    }
+                    DedicatedPlan::EvictThenCreate(victim_slot, evicted_entries) => {
+                        let _guard = PendingDedicatedGuard { state: &self.state, slot_freed: &self.slot_freed };
+                        self.evict_victim_slot_cancellable(victim_slot, evicted_entries, cancel, deadline, timeout_ms)
+                            .await?;
+                        let slot_id = self
+                            .create_slot_inner(
+                                harness,
+                                Arc::clone(&provider),
+                                Some(req),
+                                workspace,
+                                true,
+                                false,
+                                None,
+                                SlotState::Busy,
+                                Some((cancel, deadline, timeout_ms)),
+                            )
+                            .await?;
+                        let guard = SlotTurnGuard::exclusive_pre_session(self, slot_id.clone(), true);
+                        return Ok((slot_id, guard));
+                    }
+                    DedicatedPlan::Wait => {
+                        if Instant::now() >= deadline {
+                            return Err(SwarmError::Timeout(timeout_ms));
+                        }
+                        if Instant::now() >= wait_deadline {
+                            return Err(SwarmError::NoCapacity(format!(
+                                "dedicated sandbox pool saturated (max_dedicated_sandboxes = {max_dedicated})"
+                            )));
+                        }
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => return Err(SwarmError::Cancelled),
+                            _ = tokio::time::timeout_at(wait_deadline, notified) => {}
+                        }
+                    }
+                }
+            }
         }
         let max_slots = self.cfg.max_slots_for(harness);
         let wait_deadline = deadline.min(Instant::now() + Duration::from_millis(self.cfg.slot_wait_timeout_ms));
@@ -2920,12 +3063,18 @@ impl SwarmOrchestrator {
         }
 
         // Repair any orphaned Busy exclusive slots whose bound session is gone
-        // or already marked non-busy, and evict idle empty shared slots past TTL.
+        // or already marked non-busy, evict idle empty shared slots past TTL,
+        // and scale idle exclusive pooled slots past TTL down to `min_warm`.
         let stale_shared: Vec<SlotRecord> = {
             let mut st = self.state.lock();
             let live_busy: HashMap<SessionId, bool> = st.sessions.iter().map(|(k, v)| (k.clone(), v.busy)).collect();
+            let mut pooled_counts: HashMap<HarnessKind, usize> = HashMap::new();
+            let mut exclusive_idle_candidates: Vec<(u64, SlotId, HarnessKind)> = Vec::new();
             let mut stale_ids = Vec::new();
             for s in st.pool.values_mut() {
+                if !s.dedicated {
+                    *pooled_counts.entry(s.harness.clone()).or_insert(0) += 1;
+                }
                 if s.shared {
                     // Shared slots must never hold an exclusive `slot.session` pointer.
                     if s.session.is_some() {
@@ -2937,6 +3086,9 @@ impl SwarmOrchestrator {
                         && now.saturating_sub(s.last_used_ms) > self.cfg.session_idle_ttl_ms
                     {
                         stale_ids.push(s.id.clone());
+                        if let Some(c) = pooled_counts.get_mut(&s.harness) {
+                            *c = c.saturating_sub(1);
+                        }
                     }
                 } else if s.state == SlotState::Busy {
                     if let Some(ref sid) = s.session {
@@ -2952,6 +3104,23 @@ impl SwarmOrchestrator {
                             }
                             Some(true) => {}
                         }
+                    }
+                } else if !s.dedicated
+                    && s.state == SlotState::Idle
+                    && s.session.is_none()
+                    && now.saturating_sub(s.last_used_ms) > self.cfg.session_idle_ttl_ms
+                {
+                    exclusive_idle_candidates.push((s.last_used_ms, s.id.clone(), s.harness.clone()));
+                }
+            }
+            exclusive_idle_candidates.sort_by_key(|(last_used, id, _)| (*last_used, id.clone()));
+            for (_last_used, id, harness) in exclusive_idle_candidates {
+                let min_warm = self.cfg.spec_for(&harness).map_or(0, |sp| sp.min_warm);
+                let count = pooled_counts.get_mut(&harness);
+                if let Some(c) = count {
+                    if *c > min_warm {
+                        *c -= 1;
+                        stale_ids.push(id);
                     }
                 }
             }

@@ -65,6 +65,7 @@ pub async fn run_captured(spec: &ProcessSpec, timeout: Duration) -> Result<ExecO
         cmd.current_dir(cwd);
     }
     let mut child = cmd.spawn().map_err(|e| SwarmError::Sandbox(format!("failed to spawn `{}`: {e}", spec.program)))?;
+    let mut child_guard = crate::process_utils::TrackedChildGuard::new(child.id());
     let mut pg_guard = ProcessGroupGuard::new(child.id());
     let io_and_wait = async {
         if let (Some(payload), Some(mut pipe)) = (stdin_payload, child.stdin.take()) {
@@ -76,6 +77,7 @@ pub async fn run_captured(spec: &ProcessSpec, timeout: Duration) -> Result<ExecO
     let out = tokio::time::timeout(timeout, io_and_wait)
         .await
         .map_err(|_| SwarmError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)))??;
+    child_guard.disarm();
     pg_guard.disarm();
     Ok(ExecOutput {
         exit_code: out.status.code().unwrap_or(-1),

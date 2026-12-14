@@ -1,11 +1,14 @@
 //! POSIX process-group cleanup, symlink-safe path containment, `0700`/`0600`
 //! filesystem helpers, UTF-8 safe truncation, and host allowlist helpers.
 
+use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
 /// Maximum symlink expansions permitted when resolving a path (matches Linux `SYMLOOP_MAX`).
 const MAX_SYMLINK_HOPS: usize = 40;
@@ -80,6 +83,134 @@ pub fn is_pid1_or_subreaper() -> bool {
     {
         false
     }
+}
+
+static TRACKED_CHILD_PIDS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// RAII registration of a spawned child PID owned by a `tokio::process::Child`.
+///
+/// Unregistered only after `wait` completes (via [`TrackedChildGuard::disarm`])
+/// or on drop so [`reap_orphan_zombies`] never steals exit statuses of live
+/// tracked child handles.
+#[derive(Debug)]
+pub struct TrackedChildGuard(Option<u32>);
+
+impl TrackedChildGuard {
+    /// Register a spawned child PID while its `Child` handle is still live.
+    #[must_use]
+    pub fn new(pid: Option<u32>) -> Self {
+        let valid = pid.filter(|&p| p > 1);
+        if let Some(p) = valid {
+            TRACKED_CHILD_PIDS.lock().insert(p);
+        }
+        Self(valid)
+    }
+
+    /// Unregister the child PID after the caller has awaited or abandoned `Child`.
+    pub fn disarm(&mut self) {
+        if let Some(p) = self.0.take() {
+            TRACKED_CHILD_PIDS.lock().remove(&p);
+        }
+    }
+}
+
+impl Drop for TrackedChildGuard {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
+/// Snapshot of currently tracked live child PIDs.
+#[must_use]
+pub fn tracked_child_pids() -> Vec<u32> {
+    TRACKED_CHILD_PIDS.lock().iter().copied().collect()
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_zombie_stat(pid: u32) -> Option<(char, u32, u64)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let rest = stat.get(rparen + 2..)?;
+    let mut fields = rest.split_ascii_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    // Field 22 in `/proc/<pid>/stat` is `starttime` (index 19 after `(comm)`).
+    let start_time = fields.nth(17)?.parse::<u64>().ok()?;
+    Some((state, ppid, start_time))
+}
+
+/// Reap zombie child processes reparented to PID 1 / a subreaper without
+/// racing tracked `tokio::process::Child` handles.
+///
+/// On Linux, collects exited (`Z`) direct children `(pid, start_time)` from
+/// `/proc/<pid>/stat`, snapshots [`TRACKED_CHILD_PIDS`] after scanning so
+/// concurrently spawned children cannot race, re-verifies `(pid, start_time)`
+/// before reaping, and skips any PID in `exclude_pids` or `TRACKED_CHILD_PIDS`.
+#[cfg(target_os = "linux")]
+pub fn reap_orphan_zombies(exclude_pids: &[u32]) -> usize {
+    let my_pid = std::process::id();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return 0;
+    };
+    let mut candidates: Vec<(u32, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid <= 1 || exclude_pids.contains(&pid) {
+            continue;
+        }
+        if let Some((state, ppid, start_time)) = read_proc_zombie_stat(pid) {
+            if state == 'Z' && ppid == my_pid {
+                candidates.push((pid, start_time));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return 0;
+    }
+    // Snapshot live tracked child PIDs AFTER scanning `/proc` so any child spawned
+    // during the scan is already present and cannot have its status stolen.
+    let tracked_after = TRACKED_CHILD_PIDS.lock().clone();
+    let mut reaped = 0usize;
+    for (pid, expected_start_time) in candidates {
+        if exclude_pids.contains(&pid) || tracked_after.contains(&pid) {
+            continue;
+        }
+        let Some((state, ppid, start_time)) = read_proc_zombie_stat(pid) else {
+            continue;
+        };
+        if state != 'Z'
+            || ppid != my_pid
+            || start_time != expected_start_time
+            || TRACKED_CHILD_PIDS.lock().contains(&pid)
+        {
+            continue;
+        }
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            continue;
+        };
+        let mut status: libc::c_int = 0;
+        // SAFETY: `raw_pid > 1` is an untracked zombie child verified by `(pid, start_time)`; non-blocking `WNOHANG`.
+        let waited = unsafe { libc::waitpid(raw_pid, &mut status, libc::WNOHANG) };
+        if waited > 0 {
+            reaped += 1;
+        }
+    }
+    reaped
+}
+
+/// Non-Linux Unix fallback: returns `0` rather than blindly reaping the whole
+/// process group so tracked `Child` handles never lose exit status.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn reap_orphan_zombies(_exclude_pids: &[u32]) -> usize {
+    0
+}
+
+/// Non-Unix fallback (returns `0`).
+#[cfg(not(unix))]
+pub fn reap_orphan_zombies(_exclude_pids: &[u32]) -> usize {
+    0
 }
 
 enum PathPart {

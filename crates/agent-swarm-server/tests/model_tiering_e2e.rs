@@ -16,7 +16,7 @@ const TOKEN: &str = "0123456789abcdef-tiering-test-token";
 fn sample_plan_buckets(now_ms: u64) -> Vec<PlanQuotaBucket> {
     vec![
         PlanQuotaBucket {
-            plan_id: "agy-plan".into(),
+            plan_id: "plan-alpha".into(),
             bucket_id: "opus".into(),
             harness: HarnessKind::AcpV1,
             payer: PayerMode::NativeSubscription,
@@ -31,7 +31,7 @@ fn sample_plan_buckets(now_ms: u64) -> Vec<PlanQuotaBucket> {
             cost_multiplier: 1.0,
         },
         PlanQuotaBucket {
-            plan_id: "agy-plan".into(),
+            plan_id: "plan-alpha".into(),
             bucket_id: "neon".into(),
             harness: HarnessKind::AcpV1,
             payer: PayerMode::NativeSubscription,
@@ -46,7 +46,7 @@ fn sample_plan_buckets(now_ms: u64) -> Vec<PlanQuotaBucket> {
             cost_multiplier: 1.0,
         },
         PlanQuotaBucket {
-            plan_id: "agy-plan".into(),
+            plan_id: "plan-alpha".into(),
             bucket_id: "hydrogen".into(),
             harness: HarnessKind::AcpV1,
             payer: PayerMode::NativeSubscription,

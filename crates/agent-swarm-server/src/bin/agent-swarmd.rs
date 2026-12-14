@@ -38,7 +38,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
-    let token = std::env::var(&args.token_env).ok().filter(|t| !t.is_empty());
+    let token = match std::env::var(&args.token_env) {
+        Ok(raw) if raw.is_empty() => None,
+        Ok(raw) => {
+            if !agent_swarm_server::is_valid_configured_token(&raw) {
+                return Err(format!(
+                    "{} must not be whitespace-only, padded with whitespace, or contain control characters",
+                    args.token_env
+                )
+                .into());
+            }
+            Some(raw)
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => return Err(e.into()),
+    };
     validate_bind(&args.bind, token.as_deref(), args.allow_remote)?;
     if token.is_none() {
         tracing::warn!("no bearer token configured; serving unauthenticated on loopback only");
@@ -56,10 +70,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let orch = cfg.build().await?;
 
+    #[cfg(unix)]
+    if agent_swarm_sandbox::is_pid1_or_subreaper() {
+        tokio::spawn(async {
+            let Ok(mut sigchld) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()) else {
+                return;
+            };
+            while sigchld.recv().await.is_some() {
+                // Brief yield so direct children can claim exit status before orphan reaping.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let tracked = agent_swarm_sandbox::tracked_child_pids();
+                let reaped = agent_swarm_sandbox::reap_orphan_zombies(&tracked);
+                if reaped > 0 {
+                    tracing::debug!(reaped, "reaped orphan zombie children");
+                }
+            }
+        });
+    }
+
     let maint = Arc::clone(&orch);
     let interval = Duration::from_secs(args.maintenance_secs.max(1));
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tick.tick().await;
         loop {
             tick.tick().await;
@@ -67,18 +100,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(r) => tracing::debug!(?r, "maintenance"),
                 Err(e) => tracing::warn!(error = %e, "maintenance failed"),
             }
+            if agent_swarm_sandbox::is_pid1_or_subreaper() {
+                let tracked = agent_swarm_sandbox::tracked_child_pids();
+                let _ = agent_swarm_sandbox::reap_orphan_zombies(&tracked);
+            }
         }
     });
 
     let app = router(AppState { orchestrator: Arc::clone(&orch), token: token.map(Arc::from) });
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "agent-swarmd listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
     tracing::info!("draining");
     orch.shutdown(Duration::from_secs(10)).await;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
 }

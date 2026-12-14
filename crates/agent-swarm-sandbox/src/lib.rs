@@ -33,9 +33,9 @@ pub use microvm::{
     BoxliteConfig, CommandTemplate, E2bConfig, FirecrackerConfig, MicroVmBackendConfig, MicroVmConfig, MicroVmProvider,
 };
 pub use process_utils::{
-    copy_file_mode_0600, create_dir_mode_0700, host_matches_allowlist, is_explicit_loopback_host, is_pid1_or_subreaper,
-    normalize_host, reap_process_group_zombies, resolve_path_best_effort, safe_resolve_under, signal_process_group,
-    truncate_chars,
+    TrackedChildGuard, copy_file_mode_0600, create_dir_mode_0700, host_matches_allowlist, is_explicit_loopback_host,
+    is_pid1_or_subreaper, normalize_host, reap_orphan_zombies, reap_process_group_zombies, resolve_path_best_effort,
+    safe_resolve_under, signal_process_group, tracked_child_pids, truncate_chars,
 };
 pub use provider::{ExecOutput, SandboxProcessWrapper, SandboxProvider, TierPolicy};
 pub use proxy::{
