@@ -111,6 +111,9 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 fn validate_base_url(raw: &str) -> Result<String, RoomError> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err(RoomError::InvalidConfig("base_url contains control characters".to_owned()));
+    }
     let trimmed = raw.trim().trim_end_matches('/');
     let parsed = Url::parse(trimmed).map_err(|e| RoomError::InvalidConfig(format!("invalid base_url: {e}")))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -131,7 +134,7 @@ fn validate_base_url(raw: &str) -> Result<String, RoomError> {
     Ok(trimmed.to_owned())
 }
 
-fn validate_segment(value: &str, label: &str) -> Result<String, RoomError> {
+pub(crate) fn validate_segment(value: &str, label: &str) -> Result<String, RoomError> {
     if value.bytes().any(|b| b.is_ascii_control()) {
         return Err(RoomError::InvalidConfig(format!("{label} contains control characters")));
     }
@@ -198,6 +201,12 @@ impl AgentRoomClient {
             .map_err(|e| RoomError::InvalidConfig(format!("failed to build HTTP client: {e}")))?;
 
         Ok(Self { http, base_url, api_key, tenant_id, poll_interval })
+    }
+
+    /// Base URL configured for this client.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     fn build_headers(&self, tenant_override: Option<&str>) -> Result<HeaderMap, RoomError> {
