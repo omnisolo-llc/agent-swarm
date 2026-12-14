@@ -1,6 +1,6 @@
 //! Ticket-authenticated async WebSocket client for `agent-room` sessions.
 
-use crate::client::{AgentRoomClient, validate_segment};
+use crate::client::{AgentRoomClient, is_loopback_host, validate_segment};
 use crate::error::RoomError;
 use crate::models::{
     RoomConnectedInfo, RoomWsCommand, RoomWsEvent, RoomWsPostMessage, WsTicketRequest, WsTicketResponse,
@@ -15,12 +15,16 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use url::Url;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_WS_MESSAGE_BYTES: usize = 1024 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
+const MAX_WS_WRITE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type WsWriter = SplitSink<WsStream, Message>;
@@ -62,7 +66,7 @@ pub struct RoomWsConfig {
 impl fmt::Debug for RoomWsConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RoomWsConfig")
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_base_url_for_debug(&self.base_url))
             .field("target", &self.target)
             .field("read_only", &self.read_only)
             .field("connect_timeout", &self.connect_timeout)
@@ -116,19 +120,55 @@ struct WireThreadMessageFrame<'a> {
     payload: &'a RoomWsPostMessage,
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let lower = host.trim().to_ascii_lowercase();
-    lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "[::1]" || lower.starts_with("127.")
+fn redact_ticket_text(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find("ticket=") {
+        let val_start = cursor + rel + "ticket=".len();
+        out.push_str(&input[cursor..val_start]);
+        let rest = &input[val_start..];
+        let val_len = rest
+            .find(|c: char| matches!(c, '&' | '#' | '"' | '\'' | ')' | ']') || c.is_whitespace())
+            .unwrap_or(rest.len());
+        out.push_str("[REDACTED]");
+        cursor = val_start + val_len;
+    }
+    out.push_str(&input[cursor..]);
+    out
 }
 
-fn redact_ticket_text(input: &str) -> String {
-    let Some(idx) = input.find("ticket=") else {
-        return input.to_owned();
-    };
-    let prefix = &input[..idx + "ticket=".len()];
-    let rest = &input[idx + "ticket=".len()..];
-    let end = rest.find(|c: char| c == '&' || c.is_whitespace()).unwrap_or(rest.len());
-    format!("{prefix}[REDACTED]{}", &rest[end..])
+fn redact_base_url_for_debug(raw: &str) -> String {
+    let ticket_redacted = redact_ticket_text(raw);
+    if let Ok(mut parsed) = Url::parse(ticket_redacted.trim()) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("REDACTED");
+            let _ = parsed.set_password(None);
+            return parsed.to_string();
+        }
+    }
+    ticket_redacted
+}
+
+fn contains_forbidden_percent_encoding(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                let decoded = ((h << 4) | l) as u8;
+                if decoded <= 0x1f || decoded == 0x7f || matches!(decoded, b'.' | b'%' | b'/' | b'\\') {
+                    return true;
+                }
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Validate a minted `ws_path` (e.g. `/v1/rooms/:roomId/ws?ticket=...`).
@@ -139,31 +179,58 @@ pub fn validate_ws_path(ws_path: &str) -> Result<String, RoomError> {
     if !ws_path.starts_with("/v1/rooms/")
         || ws_path.contains('#')
         || ws_path.contains("..")
-        || ws_path.to_ascii_lowercase().contains("%2e")
         || ws_path.contains('\\')
+        || contains_forbidden_percent_encoding(ws_path)
     {
         return Err(RoomError::InvalidConfig(
-            "ws_path must be a clean /v1/rooms/... path without traversal or fragments".to_owned(),
+            "ws_path must be a clean /v1/rooms/:roomId/ws?ticket=... path without traversal or fragments".to_owned(),
         ));
     }
+    let Some((raw_path, raw_query)) = ws_path.split_once('?') else {
+        return Err(RoomError::InvalidConfig(
+            "ws_path must carry a single lowercase ticket query parameter".to_owned(),
+        ));
+    };
+    if raw_query.contains('?') {
+        return Err(RoomError::InvalidConfig("ws_path query must not contain extra '?' characters".to_owned()));
+    }
+    let raw_segs: Vec<&str> = raw_path.split('/').collect();
+    if raw_segs.len() != 5
+        || !raw_segs[0].is_empty()
+        || raw_segs[1] != "v1"
+        || raw_segs[2] != "rooms"
+        || raw_segs[3].is_empty()
+        || raw_segs[3] == "."
+        || raw_segs[3] == ".."
+        || raw_segs[4] != "ws"
+    {
+        return Err(RoomError::InvalidConfig("ws_path must match /v1/rooms/<room_id>/ws".to_owned()));
+    }
+    if raw_query.contains('&') {
+        return Err(RoomError::InvalidConfig(
+            "ws_path must contain strictly one lowercase ticket query parameter".to_owned(),
+        ));
+    }
+    let Some((raw_key, raw_val)) = raw_query.split_once('=') else {
+        return Err(RoomError::InvalidConfig("ws_path must carry a non-empty single-use ticket".to_owned()));
+    };
+    if raw_key != "ticket" || raw_val.is_empty() {
+        return Err(RoomError::InvalidConfig(
+            "ws_path must contain strictly one lowercase ticket query parameter".to_owned(),
+        ));
+    }
+
     let candidate = format!("wss://example.invalid{ws_path}");
     let parsed =
         Url::parse(&candidate).map_err(|e| RoomError::InvalidConfig(format!("invalid ws_path syntax: {e}")))?;
-    if parsed.host_str() != Some("example.invalid") || !parsed.path().starts_with("/v1/rooms/") {
-        return Err(RoomError::InvalidConfig("ws_path must remain under /v1/rooms/".to_owned()));
+    if parsed.host_str() != Some("example.invalid") || parsed.path() != raw_path {
+        return Err(RoomError::InvalidConfig("ws_path must match /v1/rooms/<room_id>/ws".to_owned()));
     }
-    let mut has_ticket = false;
-    for (k, v) in parsed.query_pairs() {
-        let lower_k = k.to_ascii_lowercase();
-        if matches!(lower_k.as_str(), "api_key" | "x-agent-room-key" | "apikey") {
-            return Err(RoomError::InvalidConfig("API keys must never be passed in WebSocket URLs".to_owned()));
-        }
-        if lower_k == "ticket" && !v.trim().is_empty() {
-            has_ticket = true;
-        }
-    }
-    if !has_ticket {
-        return Err(RoomError::InvalidConfig("ws_path must carry a non-empty single-use ticket".to_owned()));
+    let pairs: Vec<(String, String)> = parsed.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    if pairs.len() != 1 || pairs[0].0 != "ticket" || pairs[0].1.trim().is_empty() {
+        return Err(RoomError::InvalidConfig(
+            "ws_path must contain strictly one non-empty lowercase ticket parameter".to_owned(),
+        ));
     }
     Ok(ws_path.to_owned())
 }
@@ -224,16 +291,19 @@ fn map_ws_transport_error(err: &tokio_tungstenite::tungstenite::Error) -> RoomEr
     match err {
         WsErr::Http(resp) => {
             let status = resp.status().as_u16();
-            RoomError::Api {
-                status,
-                code: format!("HTTP_{status}"),
-                message: format!("WebSocket upgrade failed with HTTP {status}"),
+            let code = format!("HTTP_{status}");
+            let message = format!("WebSocket upgrade failed with HTTP {status}");
+            match status {
+                401 => RoomError::Unauthorized { code, message },
+                403 => RoomError::Forbidden { code, message },
+                404 => RoomError::NotFound { code, message },
+                _ => RoomError::Api { status, code, message },
             }
         }
-        WsErr::HttpFormat(e) => RoomError::Http(format!("WebSocket HTTP format error: {e}")),
-        WsErr::Tls(e) => RoomError::Http(format!("WebSocket TLS error: {e}")),
-        WsErr::Io(e) => RoomError::Http(format!("WebSocket I/O error: {e}")),
-        WsErr::Protocol(e) => RoomError::Http(format!("WebSocket protocol error: {e}")),
+        WsErr::HttpFormat(e) => RoomError::Http(redact_ticket_text(&format!("WebSocket HTTP format error: {e}"))),
+        WsErr::Tls(e) => RoomError::Http(redact_ticket_text(&format!("WebSocket TLS error: {e}"))),
+        WsErr::Io(e) => RoomError::Http(redact_ticket_text(&format!("WebSocket I/O error: {e}"))),
+        WsErr::Protocol(e) => RoomError::Http(redact_ticket_text(&format!("WebSocket protocol error: {e}"))),
         WsErr::Utf8 => RoomError::Deserialize("WebSocket text frame was not valid UTF-8".to_owned()),
         WsErr::ConnectionClosed | WsErr::AlreadyClosed => RoomError::Http("WebSocket connection closed".to_owned()),
         other => RoomError::Http(redact_ticket_text(&other.to_string())),
@@ -267,6 +337,8 @@ pub struct RoomWsClient {
     ws_url_redacted: String,
     read_only: bool,
     connected: RoomConnectedInfo,
+    io_timeout: Duration,
+    close_timeout: Duration,
     reader: Mutex<WsReader>,
     writer: Arc<Mutex<Option<WsWriter>>>,
     closed: Arc<AtomicBool>,
@@ -289,14 +361,20 @@ impl RoomWsClient {
         let ws_url = build_ws_url(&config.base_url, &config.target)?;
         let ws_url_redacted = redact_ticket_text(ws_url.as_str());
         let timeout = if config.connect_timeout.is_zero() { DEFAULT_CONNECT_TIMEOUT } else { config.connect_timeout };
+        let deadline = tokio::time::Instant::now() + timeout;
+        let ws_config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_WS_FRAME_BYTES))
+            .max_write_buffer_size(MAX_WS_WRITE_BUFFER_BYTES);
 
-        let (stream, _) = tokio::time::timeout(timeout, connect_async(ws_url.as_str()))
-            .await
-            .map_err(|_| RoomError::Http("timed out establishing WebSocket connection".to_owned()))?
-            .map_err(|e| map_ws_transport_error(&e))?;
+        let (stream, _) =
+            tokio::time::timeout_at(deadline, connect_async_with_config(ws_url.as_str(), Some(ws_config), false))
+                .await
+                .map_err(|_| RoomError::Http("timed out establishing WebSocket connection".to_owned()))?
+                .map_err(|e| map_ws_transport_error(&e))?;
 
         let (writer, mut reader) = stream.split();
-        let connected_event = tokio::time::timeout(timeout, read_next_event(&mut reader))
+        let connected_event = tokio::time::timeout_at(deadline, read_next_event(&mut reader))
             .await
             .map_err(|_| RoomError::Http("timed out waiting for room.connected".to_owned()))??;
 
@@ -325,6 +403,8 @@ impl RoomWsClient {
             ws_url_redacted,
             read_only: config.read_only,
             connected,
+            io_timeout: timeout,
+            close_timeout: DEFAULT_CLOSE_TIMEOUT.min(timeout),
             reader: Mutex::new(reader),
             writer: Arc::new(Mutex::new(Some(writer))),
             closed: Arc::new(AtomicBool::new(false)),
@@ -340,13 +420,13 @@ impl RoomWsClient {
     /// Authenticated `agent_id` bound to the single-use ticket, or `None` for observer sockets.
     #[must_use]
     pub fn bound_agent_id(&self) -> Option<&str> {
-        self.connected.agent_id.as_deref()
+        self.connected.agent_id.as_deref().map(str::trim).filter(|id| !id.is_empty())
     }
 
     /// Returns `true` if configured read-only or connected via an observer-only ticket.
     #[must_use]
     pub fn is_read_only(&self) -> bool {
-        self.read_only || self.connected.agent_id.is_none()
+        self.read_only || self.bound_agent_id().is_none()
     }
 
     /// Returns `true` once closed cleanly or upon transport closure.
@@ -357,7 +437,13 @@ impl RoomWsClient {
 
     /// Receive the next decoded [`RoomWsEvent`], or `Ok(None)` when cleanly closed.
     pub async fn recv(&self) -> Result<Option<RoomWsEvent>, RoomError> {
+        if self.is_closed() {
+            return Ok(None);
+        }
         let mut reader = self.reader.lock().await;
+        if self.is_closed() {
+            return Ok(None);
+        }
         match read_next_event(&mut reader).await {
             Ok(Some(ev)) => Ok(Some(ev)),
             Ok(None) => {
@@ -365,7 +451,9 @@ impl RoomWsClient {
                 Ok(None)
             }
             Err(err) => {
-                self.closed.store(true, Ordering::SeqCst);
+                if !matches!(err, RoomError::Deserialize(_)) {
+                    self.closed.store(true, Ordering::SeqCst);
+                }
                 Err(err)
             }
         }
@@ -395,7 +483,7 @@ impl RoomWsClient {
                 message: "WebSocket client is configured in read-only observer mode".to_owned(),
             });
         }
-        let Some(bound_agent_id) = self.connected.agent_id.as_deref() else {
+        let Some(bound_agent_id) = self.bound_agent_id() else {
             return Err(RoomError::Forbidden {
                 code: "AGENT_IDENTITY_REQUIRED".to_owned(),
                 message: "WebSocket ticket is not bound to an agent_id (observer-only)".to_owned(),
@@ -431,11 +519,17 @@ impl RoomWsClient {
             self.closed.store(true, Ordering::SeqCst);
             return Err(RoomError::Http("WebSocket connection is closed".to_owned()));
         };
-        if let Err(err) = writer.send(msg).await {
-            self.closed.store(true, Ordering::SeqCst);
-            return Err(map_ws_transport_error(&err));
+        match tokio::time::timeout(self.io_timeout, writer.send(msg)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                self.closed.store(true, Ordering::SeqCst);
+                Err(map_ws_transport_error(&err))
+            }
+            Err(_) => {
+                self.closed.store(true, Ordering::SeqCst);
+                Err(RoomError::Http("timed out sending WebSocket frame".to_owned()))
+            }
         }
-        Ok(())
     }
 
     /// Gracefully send a WebSocket close frame and close the underlying stream.
@@ -443,12 +537,16 @@ impl RoomWsClient {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        let mut guard = self.writer.lock().await;
-        if let Some(mut writer) = guard.take() {
-            let close_frame = CloseFrame { code: CloseCode::Normal, reason: "client_disconnect".into() };
-            let _ = writer.send(Message::Close(Some(close_frame))).await;
-            let _ = writer.close().await;
-        }
+        let close_timeout = self.close_timeout;
+        let _ = tokio::time::timeout(close_timeout, async {
+            let mut guard = self.writer.lock().await;
+            if let Some(mut writer) = guard.take() {
+                let close_frame = CloseFrame { code: CloseCode::Normal, reason: "client_disconnect".into() };
+                let _ = writer.send(Message::Close(Some(close_frame))).await;
+                let _ = writer.close().await;
+            }
+        })
+        .await;
         Ok(())
     }
 }
@@ -459,14 +557,18 @@ impl Drop for RoomWsClient {
             return;
         }
         let writer = Arc::clone(&self.writer);
+        let close_timeout = self.close_timeout;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let mut guard = writer.lock().await;
-                if let Some(mut sink) = guard.take() {
-                    let close_frame = CloseFrame { code: CloseCode::Normal, reason: "client_dropped".into() };
-                    let _ = sink.send(Message::Close(Some(close_frame))).await;
-                    let _ = sink.close().await;
-                }
+                let _ = tokio::time::timeout(close_timeout, async move {
+                    let mut guard = writer.lock().await;
+                    if let Some(mut sink) = guard.take() {
+                        let close_frame = CloseFrame { code: CloseCode::Normal, reason: "client_dropped".into() };
+                        let _ = sink.send(Message::Close(Some(close_frame))).await;
+                        let _ = sink.close().await;
+                    }
+                })
+                .await;
             });
         } else if let Ok(mut guard) = self.writer.try_lock() {
             let _ = guard.take();

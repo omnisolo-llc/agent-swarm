@@ -105,9 +105,12 @@ struct ErrorBody {
     message: Option<String>,
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let lower = host.trim().to_ascii_lowercase();
-    lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "[::1]" || lower.starts_with("127.")
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim().trim_matches(['[', ']']);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn validate_base_url(raw: &str) -> Result<String, RoomError> {
