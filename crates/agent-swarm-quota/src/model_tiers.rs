@@ -958,7 +958,7 @@ mod tests {
     fn multi_plan_buckets(now_ms: u64) -> Vec<PlanQuotaBucket> {
         vec![
             PlanQuotaBucket {
-                plan_id: "plan-agy".into(),
+                plan_id: "plan-alpha".into(),
                 bucket_id: "opus".into(),
                 harness: HarnessKind::AcpV1,
                 payer: PayerMode::NativeSubscription,
@@ -973,7 +973,7 @@ mod tests {
                 cost_multiplier: 1.0,
             },
             PlanQuotaBucket {
-                plan_id: "plan-agy".into(),
+                plan_id: "plan-alpha".into(),
                 bucket_id: "neon".into(),
                 harness: HarnessKind::AcpV1,
                 payer: PayerMode::NativeSubscription,
@@ -988,7 +988,7 @@ mod tests {
                 cost_multiplier: 1.0,
             },
             PlanQuotaBucket {
-                plan_id: "plan-agy".into(),
+                plan_id: "plan-alpha".into(),
                 bucket_id: "hydrogen".into(),
                 harness: HarnessKind::AcpV1,
                 payer: PayerMode::NativeSubscription,
@@ -1124,7 +1124,7 @@ mod tests {
         }
 
         let summary = compute_plan_utilization(&cat, &buckets, now, 2 * 3_600_000);
-        assert_eq!(summary.waste_risk_buckets, vec!["plan-agy::opus".to_string()]);
+        assert_eq!(summary.waste_risk_buckets, vec!["plan-alpha::opus".to_string()]);
     }
 
     #[test]
@@ -1145,8 +1145,8 @@ mod tests {
         match select_tiered_model(&cat, &buckets, &policy, now) {
             TierSelectionDecision::AllExhausted { earliest_reset_at_epoch_ms, exhausted_buckets, .. } => {
                 assert_eq!(earliest_reset_at_epoch_ms, Some(now + 15 * 60_000));
-                assert!(exhausted_buckets.contains(&"plan-agy::opus".to_string()));
-                assert!(exhausted_buckets.contains(&"plan-agy::neon".to_string()));
+                assert!(exhausted_buckets.contains(&"plan-alpha::opus".to_string()));
+                assert!(exhausted_buckets.contains(&"plan-alpha::neon".to_string()));
                 assert!(exhausted_buckets.contains(&"plan-codex::codex-shared".to_string()));
             }
             other => panic!("expected AllExhausted, got {other:?}"),

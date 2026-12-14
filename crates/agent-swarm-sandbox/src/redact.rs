@@ -104,11 +104,8 @@ where
         return (list, None, 0);
     }
     let alternation = list.iter().map(|s| regex::escape(s)).collect::<Vec<_>>().join("|");
-    let re = regex::RegexBuilder::new(&alternation)
-        .size_limit(64 << 20)
-        .build()
-        .expect("escaped literal alternation compiles");
-    (list, Some(re), max)
+    let re = regex::RegexBuilder::new(&alternation).size_limit(64 << 20).build().ok();
+    (list, re, max)
 }
 
 fn merge(mut spans: Vec<Range<usize>>) -> Vec<Range<usize>> {
@@ -327,6 +324,12 @@ impl LeakRedactor {
         let mut spans = Vec::new();
         if let Some(re) = &self.rules.exact {
             spans.extend(re.find_iter(text).map(|m| m.range()));
+        } else if !self.rules.secret_list.is_empty() {
+            for secret in &self.rules.secret_list {
+                for (start, matched) in text.match_indices(secret.as_str()) {
+                    spans.push(start..start + matched.len());
+                }
+            }
         }
         if let Some(set) = &self.rules.pattern_set {
             let matches = set.matches(text);

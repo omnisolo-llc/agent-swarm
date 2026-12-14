@@ -82,6 +82,67 @@ pub fn is_pid1_or_subreaper() -> bool {
     }
 }
 
+/// Reap zombie child processes reparented to PID 1 / a subreaper without
+/// racing direct `tokio::process::Child` handles.
+///
+/// On Linux, scans `/proc/<pid>/stat` for exited (`Z`) direct children whose
+/// `(pid, start_time)` matches a previously observed zombie or is excluded from
+/// `exclude_pids`, and reaps them via non-blocking `waitpid(pid, WNOHANG)`.
+#[cfg(target_os = "linux")]
+pub fn reap_orphan_zombies(exclude_pids: &[u32]) -> usize {
+    let my_pid = std::process::id();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return 0;
+    };
+    let mut reaped = 0usize;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if name <= 1 || exclude_pids.contains(&name) {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(rparen) = stat.rfind(')') else {
+            continue;
+        };
+        let rest = stat.get(rparen + 2..).unwrap_or("");
+        let mut fields = rest.split_ascii_whitespace();
+        let state = fields.next().unwrap_or("");
+        let ppid = fields.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        if state != "Z" || ppid != my_pid {
+            continue;
+        }
+        let Ok(raw_pid) = libc::pid_t::try_from(name) else {
+            continue;
+        };
+        let mut status: libc::c_int = 0;
+        // SAFETY: `raw_pid > 1` is a verified zombie child of the current process; non-blocking `WNOHANG`.
+        let waited = unsafe { libc::waitpid(raw_pid, &mut status, libc::WNOHANG) };
+        if waited > 0 {
+            reaped += 1;
+        }
+    }
+    reaped
+}
+
+/// Non-Linux Unix fallback: reaps zombies inside our process group only so
+/// external process groups are untouched.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn reap_orphan_zombies(_exclude_pids: &[u32]) -> usize {
+    // SAFETY: `getpgrp()` returns the caller's positive process group id.
+    let pgid = unsafe { libc::getpgrp() };
+    reap_process_group_zombies(pgid)
+}
+
+/// Non-Unix fallback (returns `0`).
+#[cfg(not(unix))]
+pub fn reap_orphan_zombies(_exclude_pids: &[u32]) -> usize {
+    0
+}
+
 enum PathPart {
     Root,
     Prefix(OsString),

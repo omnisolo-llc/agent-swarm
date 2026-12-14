@@ -83,7 +83,9 @@ pub struct TaskSnapshot {
 
 struct Inner {
     state: TaskState,
-    events: VecDeque<SwarmEvent>,
+    events: VecDeque<(SwarmEvent, usize)>,
+    total_bytes: usize,
+    tx: Option<broadcast::Sender<SwarmEvent>>,
     result: Option<TaskResult>,
     error: Option<TaskError>,
     session_id: Option<SessionId>,
@@ -95,15 +97,23 @@ pub(crate) struct TaskRecord {
     pub cancel: CancellationToken,
     seq: EventSequencer,
     inner: Mutex<Inner>,
-    tx: broadcast::Sender<SwarmEvent>,
     done_tx: watch::Sender<bool>,
     capacity: usize,
+    max_event_bytes: usize,
     redactor: LeakRedactor,
 }
 
+fn estimate_event_bytes(ev: &SwarmEvent) -> usize {
+    serde_json::to_vec(ev).map_or(256, |v| v.len())
+}
+
 impl TaskRecord {
+    #[cfg(test)]
     pub fn new(id: TaskId, capacity: usize, redactor: LeakRedactor) -> Self {
-        let (tx, _) = broadcast::channel(1024);
+        Self::with_max_bytes(id, capacity, 4 * 1024 * 1024, redactor)
+    }
+
+    pub fn with_max_bytes(id: TaskId, capacity: usize, max_event_bytes: usize, redactor: LeakRedactor) -> Self {
         let (done_tx, _) = watch::channel(false);
         Self {
             id,
@@ -112,13 +122,15 @@ impl TaskRecord {
             inner: Mutex::new(Inner {
                 state: TaskState::Queued,
                 events: VecDeque::new(),
+                total_bytes: 0,
+                tx: None,
                 result: None,
                 error: None,
                 session_id: None,
             }),
-            tx,
             done_tx,
             capacity: capacity.max(16),
+            max_event_bytes: max_event_bytes.max(1024),
             redactor,
         }
     }
@@ -128,22 +140,36 @@ impl TaskRecord {
         let mut inner = self.inner.lock();
         let ev = self.seq.stamp(&self.id, inner.session_id.as_ref(), kind);
         let seq = ev.seq;
-        if inner.events.len() == self.capacity {
-            inner.events.pop_front();
+        let ev_bytes = estimate_event_bytes(&ev);
+        if ev_bytes <= self.max_event_bytes || ev.kind.is_terminal() {
+            while inner.events.len() >= self.capacity
+                || (!inner.events.is_empty() && inner.total_bytes.saturating_add(ev_bytes) > self.max_event_bytes)
+            {
+                if let Some((_, dropped_bytes)) = inner.events.pop_front() {
+                    inner.total_bytes = inner.total_bytes.saturating_sub(dropped_bytes);
+                }
+            }
+            inner.total_bytes = inner.total_bytes.saturating_add(ev_bytes);
+            inner.events.push_back((ev.clone(), ev_bytes));
         }
-        if self.tx.receiver_count() > 0 {
-            inner.events.push_back(ev.clone());
-            let _ = self.tx.send(ev);
-        } else {
-            inner.events.push_back(ev);
+        if let Some(ref tx) = inner.tx {
+            if tx.receiver_count() > 0 {
+                let _ = tx.send(ev);
+            }
         }
         seq
     }
 
     pub fn subscribe(&self, after_seq: u64) -> (Vec<SwarmEvent>, broadcast::Receiver<SwarmEvent>) {
-        let inner = self.inner.lock();
-        let replay = inner.events.iter().filter(|e| e.seq > after_seq).cloned().collect();
-        (replay, self.tx.subscribe())
+        let mut inner = self.inner.lock();
+        let replay = inner.events.iter().filter(|(e, _)| e.seq > after_seq).map(|(e, _)| e.clone()).collect();
+        let rx = if inner.state.is_terminal() {
+            let (_closed_tx, rx) = broadcast::channel(1);
+            rx
+        } else {
+            inner.tx.get_or_insert_with(|| broadcast::channel(1024).0).subscribe()
+        };
+        (replay, rx)
     }
 
     pub fn set_running(&self) {
@@ -209,6 +235,7 @@ impl TaskRecord {
         };
         self.emit(SwarmEventKind::Finished { status, error: error_msg });
         let _ = self.done_tx.send_replace(true);
+        self.inner.lock().tx = None;
     }
 
     pub fn snapshot(&self) -> TaskSnapshot {
@@ -285,16 +312,16 @@ mod tests {
     #[test]
     fn emit_skips_broadcast_without_subscribers_and_delivers_gaplessly_once_subscribed() {
         let rec = TaskRecord::new(TaskId::new("t-emit"), 16, LeakRedactor::default());
-        assert_eq!(rec.tx.receiver_count(), 0);
+        assert!(rec.inner.lock().tx.is_none(), "broadcast sender stays unallocated until subscribed");
         assert_eq!(rec.emit(SwarmEventKind::Log { level: "info".into(), message: "before-1".into() }), 1);
         assert_eq!(rec.emit(SwarmEventKind::Log { level: "info".into(), message: "before-2".into() }), 2);
 
-        // Subscribe replays buffered events emitted while receiver_count == 0 and receives subsequent live ones.
+        // Subscribe allocates the sender, replays buffered events, and receives subsequent live ones.
         let (replay, mut rx) = rec.subscribe(0);
         assert_eq!(replay.len(), 2);
         assert_eq!(replay[0].seq, 1);
         assert_eq!(replay[1].seq, 2);
-        assert_eq!(rec.tx.receiver_count(), 1);
+        assert_eq!(rec.inner.lock().tx.as_ref().map(|tx| tx.receiver_count()), Some(1));
 
         assert_eq!(rec.emit(SwarmEventKind::Log { level: "info".into(), message: "live-3".into() }), 3);
         let live = rx.try_recv().unwrap();
@@ -303,10 +330,29 @@ mod tests {
 
         // Dropping receiver returns receiver_count to 0 while still buffering future events.
         drop(rx);
-        assert_eq!(rec.tx.receiver_count(), 0);
+        assert_eq!(rec.inner.lock().tx.as_ref().map(|tx| tx.receiver_count()), Some(0));
         assert_eq!(rec.emit(SwarmEventKind::Log { level: "info".into(), message: "after-4".into() }), 4);
         let (replay2, _rx2) = rec.subscribe(2);
         assert_eq!(replay2.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![3, 4]);
+
+        // Finishing drops the lazy broadcast sender so completed tasks do not retain channel buffers.
+        rec.finish(Err(SwarmError::Cancelled));
+        assert!(rec.inner.lock().tx.is_none());
+    }
+
+    #[test]
+    fn event_buffer_enforces_max_event_bytes_budget() {
+        let rec = TaskRecord::with_max_bytes(TaskId::new("t-bytes"), 64, 1200, LeakRedactor::default());
+        for i in 0..12 {
+            rec.emit(SwarmEventKind::Log {
+                level: "info".into(),
+                message: format!("payload-{i:02}-{}", "x".repeat(150)),
+            });
+        }
+        let g = rec.inner.lock();
+        assert!(g.total_bytes <= 1200, "total_bytes {} exceeded budget", g.total_bytes);
+        assert!(g.events.len() < 12, "older events should have been evicted to stay within byte budget");
+        assert_eq!(g.events.back().unwrap().0.seq, 12);
     }
 
     #[tokio::test]

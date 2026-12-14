@@ -177,6 +177,36 @@ pub struct DaemonConfig {
     /// Queue capacity.
     #[serde(default)]
     pub queue_capacity: Option<usize>,
+    /// Default maximum pooled slots for harnesses without an explicit warm-pool spec.
+    #[serde(default)]
+    pub default_max_slots: Option<usize>,
+    /// Idle TTL (ms) before unused sessions and excess exclusive idle slots are reclaimed.
+    #[serde(default)]
+    pub session_idle_ttl_ms: Option<u64>,
+    /// Maximum concurrent dedicated sandboxes (`FreshSandbox { teardown_on_complete: false }` / `PerSessionMicroVm`).
+    #[serde(default)]
+    pub max_dedicated_sandboxes: Option<usize>,
+    /// Maximum time (ms) a task waits for a free sandbox slot before returning `NO_CAPACITY`.
+    #[serde(default)]
+    pub slot_wait_timeout_ms: Option<u64>,
+    /// Default per-task timeout (ms) when `TaskRequest::timeout_ms` is omitted.
+    #[serde(default)]
+    pub default_task_timeout_ms: Option<u64>,
+    /// Maximum per-task timeout (ms) clamping caller-supplied `TaskRequest::timeout_ms`.
+    #[serde(default)]
+    pub max_task_timeout_ms: Option<u64>,
+    /// Maximum replay events retained per task.
+    #[serde(default)]
+    pub task_event_capacity: Option<usize>,
+    /// Maximum serialized byte budget of retained replay events per task.
+    #[serde(default)]
+    pub max_event_bytes: Option<usize>,
+    /// Maximum finished tasks retained in memory for status queries.
+    #[serde(default)]
+    pub finished_task_retention: Option<usize>,
+    /// Maximum session capsules retained in memory for recovery.
+    #[serde(default)]
+    pub capsule_retention: Option<usize>,
     /// Embedded Sentinel egress proxy and surrogate-token settings.
     #[serde(default)]
     pub sentinel: Option<OrchestratorSentinelConfig>,
@@ -235,6 +265,16 @@ impl Default for DaemonConfig {
             budgets: Vec::new(),
             max_concurrent: None,
             queue_capacity: None,
+            default_max_slots: None,
+            session_idle_ttl_ms: None,
+            max_dedicated_sandboxes: None,
+            slot_wait_timeout_ms: None,
+            default_task_timeout_ms: None,
+            max_task_timeout_ms: None,
+            task_event_capacity: None,
+            max_event_bytes: None,
+            finished_task_retention: None,
+            capsule_retention: None,
             sentinel: None,
             docker: None,
             k8s: None,
@@ -322,6 +362,38 @@ impl DaemonConfig {
         }
         if let Some(n) = self.queue_capacity {
             cfg.queue_capacity = n;
+        }
+        if let Some(n) = self.default_max_slots {
+            cfg.default_max_slots = n;
+        }
+        if let Some(ms) = self.session_idle_ttl_ms {
+            cfg.session_idle_ttl_ms = ms;
+        }
+        if let Some(n) = self.max_dedicated_sandboxes {
+            cfg.max_dedicated_sandboxes = n;
+        }
+        if let Some(ms) = self.slot_wait_timeout_ms {
+            cfg.slot_wait_timeout_ms = ms;
+        }
+        if let Some(ms) = self.max_task_timeout_ms {
+            cfg.max_task_timeout_ms = ms.max(1);
+        }
+        if let Some(ms) = self.default_task_timeout_ms {
+            cfg.default_task_timeout_ms = ms.max(1).min(cfg.max_task_timeout_ms);
+        } else {
+            cfg.default_task_timeout_ms = cfg.default_task_timeout_ms.min(cfg.max_task_timeout_ms);
+        }
+        if let Some(n) = self.task_event_capacity {
+            cfg.task_event_capacity = n;
+        }
+        if let Some(n) = self.max_event_bytes {
+            cfg.max_event_bytes = n;
+        }
+        if let Some(n) = self.finished_task_retention {
+            cfg.finished_task_retention = n;
+        }
+        if let Some(n) = self.capsule_retention {
+            cfg.capsule_retention = n;
         }
         if let Some(sentinel) = &self.sentinel {
             cfg.sentinel = sentinel.clone();

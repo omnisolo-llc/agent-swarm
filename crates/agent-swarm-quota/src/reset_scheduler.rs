@@ -596,7 +596,7 @@ mod tests {
     fn sample_buckets(now: u64) -> Vec<PlanQuotaBucket> {
         vec![
             PlanQuotaBucket {
-                plan_id: "plan-agy".into(),
+                plan_id: "plan-alpha".into(),
                 bucket_id: "neon".into(),
                 harness: HarnessKind::AcpV1,
                 payer: PayerMode::NativeSubscription,
@@ -665,7 +665,7 @@ mod tests {
             }) => {
                 assert_eq!(task_id, "task-1");
                 assert_eq!(to_model_id, "gemini-4-neon-high");
-                assert_eq!(to_plan_id, "plan-agy");
+                assert_eq!(to_plan_id, "plan-alpha");
             }
             other => panic!("expected ImmediateFallback, got {other:?}"),
         }
@@ -698,7 +698,7 @@ mod tests {
         let disp = sched.handle_exhaustion(
             &ExhaustionEvent {
                 task_id: "task-42",
-                exhausted_plan_id: "plan-agy",
+                exhausted_plan_id: "plan-alpha",
                 exhausted_bucket_id: "neon",
                 reset_at_epoch_ms: Some(now + 60_000),
                 reason: "quota exhausted",
@@ -716,18 +716,18 @@ mod tests {
         // Before reset: nothing due.
         assert!(sched.tick(now + 59_999).is_empty());
 
-        // At reset boundary: emits a deduplicated ProbeRecovery for plan-agy::neon.
+        // At reset boundary: emits a deduplicated ProbeRecovery for plan-alpha::neon.
         let actions = sched.tick(now + 60_000);
         assert_eq!(actions.len(), 1);
         assert!(matches!(
             &actions[0],
             ScheduledQuotaAction::ProbeRecovery { plan_id, bucket_id, waiting_task_ids, .. }
-            if plan_id == "plan-agy" && bucket_id == "neon" && waiting_task_ids == &vec!["task-42".to_string()]
+            if plan_id == "plan-alpha" && bucket_id == "neon" && waiting_task_ids == &vec!["task-42".to_string()]
         ));
 
         // Probe succeeds -> emits ResumeTask and resets next rolling window boundary.
         let eval = evaluate_probe_text(true, "ok", now + 60_100);
-        let resumed = sched.apply_probe_result("plan-agy", "neon", eval, now + 60_100);
+        let resumed = sched.apply_probe_result("plan-alpha", "neon", eval, now + 60_100);
         assert_eq!(resumed.len(), 1);
         assert!(
             matches!(&resumed[0], ScheduledQuotaAction::ResumeTask { task_id, attempt: 1, .. } if task_id == "task-42")

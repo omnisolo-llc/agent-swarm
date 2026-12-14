@@ -130,6 +130,28 @@ impl WarmPoolManager {
         self.slots.values().filter(|s| !s.dedicated && &s.harness == harness).count()
     }
 
+    /// Dedicated slots (`FreshSandbox` / `PerSessionMicroVm`) currently in the pool.
+    pub fn count_dedicated(&self) -> usize {
+        self.slots.values().filter(|s| s.dedicated).count()
+    }
+
+    /// Select the least-recently-used evictable dedicated slot.
+    pub fn lru_evictable_dedicated(&self, is_idle: impl Fn(&SessionId, bool) -> bool) -> Option<SlotId> {
+        self.slots
+            .values()
+            .filter(|s| {
+                s.dedicated
+                    && s.state == SlotState::Idle
+                    && if s.shared {
+                        s.active_sessions.iter().all(|sid| is_idle(sid, true))
+                    } else {
+                        s.session.as_ref().is_none_or(|sid| is_idle(sid, false))
+                    }
+            })
+            .min_by_key(|s| s.last_used_ms)
+            .map(|s| s.id.clone())
+    }
+
     /// Busy slots.
     pub fn busy_count(&self) -> usize {
         self.slots.values().filter(|s| s.state == SlotState::Busy).count()

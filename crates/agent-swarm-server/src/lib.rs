@@ -255,18 +255,27 @@ fn decode_pb<M: prost::Message + Default>(body: &[u8], fmt: WireFormat, what: &s
     })
 }
 
-/// Constant-time bearer token check.
+/// Constant-time bearer token check (rejects control characters and pre-trim whitespace padding).
 pub fn token_matches(expected: &str, header_value: Option<&HeaderValue>) -> bool {
+    if expected.is_empty() || expected.trim() != expected || expected.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
     let Some(raw) = header_value.and_then(|v| v.to_str().ok()) else { return false };
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
     let Some(presented) = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")) else { return false };
     let a = expected.as_bytes();
-    let b = presented.trim().as_bytes();
+    let b = presented.as_bytes();
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
 async fn auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
     if let Some(expected) = &state.token {
-        if !token_matches(expected, req.headers().get(header::AUTHORIZATION)) {
+        let mut hdrs = req.headers().get_all(header::AUTHORIZATION).iter();
+        let first = hdrs.next();
+        let has_duplicate = hdrs.next().is_some();
+        if has_duplicate || !token_matches(expected, first) {
             let fmt = response_wire_format(req.headers());
             let mut resp = ApiError::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "missing or invalid bearer token")
                 .into_format_response(fmt);
@@ -455,34 +464,53 @@ fn to_sse_protobuf(ev: &SwarmEvent) -> Event {
 }
 
 fn event_stream(
+    orch: Arc<agent_swarm_orchestrator::SwarmOrchestrator>,
+    task_id: TaskId,
     replay: Vec<SwarmEvent>,
     rx: broadcast::Receiver<SwarmEvent>,
     after: u64,
 ) -> impl Stream<Item = SwarmEvent> {
-    let replay_done = replay.iter().any(|e| e.kind.is_terminal());
-    let last_replayed = replay.last().map_or(after, |e| e.seq);
-    let head = stream::iter(replay);
-    let tail = stream::unfold(
-        (rx, last_replayed, replay_done),
-        |(mut rx, mut last, done): (broadcast::Receiver<SwarmEvent>, u64, bool)| async move {
-            if done {
-                return None;
-            }
+    let pending: std::collections::VecDeque<SwarmEvent> = replay.into_iter().filter(|e| e.seq > after).collect();
+    stream::unfold(
+        (orch, task_id, pending, rx, after, false),
+        |(orch, task_id, mut pending, mut rx, mut last, mut done)| async move {
             loop {
+                if let Some(ev) = pending.pop_front() {
+                    if ev.seq <= last {
+                        continue;
+                    }
+                    last = ev.seq;
+                    if ev.kind.is_terminal() {
+                        done = true;
+                    }
+                    return Some((ev, (orch, task_id, pending, rx, last, done)));
+                }
+                if done {
+                    return None;
+                }
                 match rx.recv().await {
                     Ok(ev) if ev.seq <= last => {}
                     Ok(ev) => {
                         last = ev.seq;
                         let terminal = ev.kind.is_terminal();
-                        return Some((ev, (rx, last, terminal)));
+                        return Some((ev, (orch, task_id, pending, rx, last, terminal)));
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => match orch.subscribe(&task_id, last) {
+                        Some((missed, next_rx)) => {
+                            let had_missed = missed.iter().any(|e| e.seq > last);
+                            pending.extend(missed.into_iter().filter(|e| e.seq > last));
+                            rx = next_rx;
+                            if !had_missed && orch.task(&task_id).is_none_or(|s| s.state.is_terminal()) {
+                                return None;
+                            }
+                        }
+                        None => return None,
+                    },
                     Err(broadcast::error::RecvError::Closed) => return None,
                 }
             }
         },
-    );
-    head.chain(tail)
+    )
 }
 
 fn stream_task_events_response(
@@ -492,25 +520,27 @@ fn stream_task_events_response(
     ev_fmt: EventsFormat,
     err_fmt: WireFormat,
 ) -> NegResult<Response> {
-    let (replay, rx) = state.orchestrator.subscribe(&TaskId::new(id.clone()), after).ok_or_else(|| {
+    let task_id = TaskId::new(id.clone());
+    let (replay, rx) = state.orchestrator.subscribe(&task_id, after).ok_or_else(|| {
         NegotiatedError(
             err_fmt,
             ApiError::new(StatusCode::NOT_FOUND, "TASK_NOT_FOUND", format!("task `{id}` not found")),
         )
     })?;
+    let orch = Arc::clone(&state.orchestrator);
     match ev_fmt {
         EventsFormat::JsonSse => {
-            let s = event_stream(replay, rx, after).map(|ev| Ok::<_, Infallible>(to_sse_json(&ev)));
+            let s = event_stream(orch, task_id, replay, rx, after).map(|ev| Ok::<_, Infallible>(to_sse_json(&ev)));
             Ok(Sse::new(s).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))).into_response())
         }
         EventsFormat::ProtobufSse => {
-            let s = event_stream(replay, rx, after).map(|ev| Ok::<_, Infallible>(to_sse_protobuf(&ev)));
+            let s = event_stream(orch, task_id, replay, rx, after).map(|ev| Ok::<_, Infallible>(to_sse_protobuf(&ev)));
             let mut resp = Sse::new(s).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))).into_response();
             resp.headers_mut().insert("x-swarm-format", HeaderValue::from_static("protobuf"));
             Ok(resp)
         }
         EventsFormat::ProtobufStream => {
-            let s = event_stream(replay, rx, after).map(|ev| {
+            let s = event_stream(orch, task_id, replay, rx, after).map(|ev| {
                 let bytes = proto::event_to_pb(&ev).encode_length_delimited_to_vec();
                 Ok::<Bytes, Infallible>(Bytes::from(bytes))
             });
