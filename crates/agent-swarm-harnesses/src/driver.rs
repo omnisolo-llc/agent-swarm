@@ -91,19 +91,7 @@ impl AllowReadOnlyAndMcpPolicy {
         let kind = request.raw.get("kind").and_then(serde_json::Value::as_str).map(|s| s.trim().to_ascii_lowercase());
         if matches!(
             kind.as_deref(),
-            Some(
-                "execute"
-                    | "shell"
-                    | "bash"
-                    | "terminal"
-                    | "command"
-                    | "edit"
-                    | "write"
-                    | "delete"
-                    | "move"
-                    | "patch"
-                    | "remove"
-            )
+            Some("shell" | "bash" | "terminal" | "command" | "edit" | "write" | "delete" | "move" | "patch" | "remove")
         ) {
             return false;
         }
@@ -128,11 +116,75 @@ impl AllowReadOnlyAndMcpPolicy {
             return false;
         }
 
+        // Some ACP runtimes dispatch configured MCP tools through an explicit
+        // `call_mcp_tool` wrapper with `kind: "execute"` and structured server/tool
+        // fields in `rawInput`/`args`. Check that tightly scoped wrapper BEFORE
+        // rejecting general `kind == "execute"`.
+        if self.matches_explicit_call_mcp_tool(&request.raw, kind.as_deref()) {
+            return true;
+        }
+
+        if matches!(kind.as_deref(), Some("execute")) {
+            return false;
+        }
+
         if self.matches_configured_mcp(&request.raw, &candidates) {
             return true;
         }
 
         matches!(kind.as_deref(), Some("read" | "search" | "fetch" | "think"))
+    }
+
+    fn matches_explicit_call_mcp_tool(&self, raw: &serde_json::Value, kind: Option<&str>) -> bool {
+        if self.mcp_servers.is_empty() {
+            return false;
+        }
+        if !matches!(kind, None | Some("other" | "execute" | "read" | "search" | "fetch" | "think")) {
+            return false;
+        }
+        let Some(name) = raw.get("name").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        if name != "call_mcp_tool" {
+            return false;
+        }
+        if let Some(tool_name) = raw.get("toolName")
+            && tool_name.as_str() != Some("call_mcp_tool")
+        {
+            return false;
+        }
+
+        let Ok((ri_server, ri_tool)) = extract_call_mcp_pair(raw.get("rawInput")) else {
+            return false;
+        };
+        let Ok((ag_server, ag_tool)) = extract_call_mcp_pair(raw.get("args")) else {
+            return false;
+        };
+
+        let server = match (ri_server, ag_server) {
+            (Some(a), Some(b)) => {
+                if !a.trim().eq_ignore_ascii_case(b.trim()) {
+                    return false;
+                }
+                a
+            }
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return false,
+        };
+        let tool = match (ri_tool, ag_tool) {
+            (Some(a), Some(b)) => {
+                if a != b {
+                    return false;
+                }
+                a
+            }
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return false,
+        };
+
+        self.mcp_servers.contains(&server.trim().to_ascii_lowercase()) && is_valid_mcp_tool_name(tool)
     }
 
     fn matches_configured_mcp(&self, raw: &serde_json::Value, candidates: &[&str]) -> bool {
@@ -152,15 +204,89 @@ impl AllowReadOnlyAndMcpPolicy {
             let Some((server, tool)) = after_prefix.split_once("__") else {
                 continue;
             };
-            if self.mcp_servers.contains(&server.to_ascii_lowercase())
-                && !tool.is_empty()
-                && tool.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            {
+            if self.mcp_servers.contains(&server.to_ascii_lowercase()) && is_valid_mcp_tool_name(tool) {
                 return true;
+            }
+        }
+        // Single-underscore structured MCP names (`mcp_<server>_<tool>`) are matched strictly
+        // on structured `raw.name` / `raw.toolName`, never on free-form `title` / `request.tool`.
+        // When both fields are present, both must be strings and agree case-insensitively.
+        let structured_name = match (raw.get("name"), raw.get("toolName")) {
+            (Some(a), Some(b)) => match (a.as_str(), b.as_str()) {
+                (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => Some(a),
+                _ => None,
+            },
+            (Some(a), None) => a.as_str(),
+            (None, Some(b)) => b.as_str(),
+            (None, None) => None,
+        };
+        if let Some(candidate) = structured_name {
+            let lower = candidate.trim().to_ascii_lowercase();
+            for server in &self.mcp_servers {
+                let prefix = format!("mcp_{server}_");
+                if let Some(tool) = lower.strip_prefix(&prefix)
+                    && is_valid_mcp_tool_name(tool)
+                {
+                    return true;
+                }
             }
         }
         false
     }
+}
+
+fn is_valid_mcp_tool_name(tool: &str) -> bool {
+    !tool.is_empty() && tool.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn extract_call_mcp_pair(input: Option<&serde_json::Value>) -> std::result::Result<(Option<&str>, Option<&str>), ()> {
+    let Some(val) = input else {
+        return Ok((None, None));
+    };
+    if val.is_null() {
+        return Ok((None, None));
+    }
+    let Some(map) = val.as_object() else {
+        return Err(());
+    };
+
+    let server_pascal = match map.get("ServerName") {
+        Some(v) => Some(v.as_str().ok_or(())?),
+        None => None,
+    };
+    let server_camel = match map.get("serverName") {
+        Some(v) => Some(v.as_str().ok_or(())?),
+        None => None,
+    };
+    let server = match (server_pascal, server_camel) {
+        (Some(a), Some(b)) => {
+            if !a.trim().eq_ignore_ascii_case(b.trim()) {
+                return Err(());
+            }
+            Some(a)
+        }
+        (a, b) => a.or(b),
+    };
+
+    let tool_pascal = match map.get("ToolName") {
+        Some(v) => Some(v.as_str().ok_or(())?),
+        None => None,
+    };
+    let tool_camel = match map.get("toolName") {
+        Some(v) => Some(v.as_str().ok_or(())?),
+        None => None,
+    };
+    let tool = match (tool_pascal, tool_camel) {
+        (Some(a), Some(b)) => {
+            if a != b {
+                return Err(());
+            }
+            Some(a)
+        }
+        (a, b) => a.or(b),
+    };
+
+    Ok((server, tool))
 }
 
 fn contains_unsafe_shell_or_exec_token(raw: &str, allow_query_angle_chars: bool) -> bool {
