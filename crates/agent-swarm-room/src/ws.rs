@@ -138,6 +138,27 @@ fn redact_ticket_text(input: &str) -> String {
     out
 }
 
+fn redact_raw_userinfo_fallback(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0usize;
+    while let Some(rel) = input[idx..].find("://") {
+        let scheme_end = idx + rel + 3;
+        out.push_str(&input[idx..scheme_end]);
+        let rest = &input[scheme_end..];
+        let auth_end = rest.find(['/', '?', '#', '"', '\'', ')', ']']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("REDACTED@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        idx = scheme_end + auth_end;
+    }
+    out.push_str(&input[idx..]);
+    out
+}
+
 fn redact_base_url_for_debug(raw: &str) -> String {
     let ticket_redacted = redact_ticket_text(raw);
     if let Ok(mut parsed) = Url::parse(ticket_redacted.trim()) {
@@ -146,8 +167,9 @@ fn redact_base_url_for_debug(raw: &str) -> String {
             let _ = parsed.set_password(None);
             return parsed.to_string();
         }
+        return ticket_redacted;
     }
-    ticket_redacted
+    redact_raw_userinfo_fallback(&ticket_redacted)
 }
 
 fn contains_forbidden_percent_encoding(raw: &str) -> bool {
@@ -361,7 +383,9 @@ impl RoomWsClient {
         let ws_url = build_ws_url(&config.base_url, &config.target)?;
         let ws_url_redacted = redact_ticket_text(ws_url.as_str());
         let timeout = if config.connect_timeout.is_zero() { DEFAULT_CONNECT_TIMEOUT } else { config.connect_timeout };
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now().checked_add(timeout).ok_or_else(|| {
+            RoomError::InvalidConfig("connect_timeout exceeds maximum representable deadline".to_owned())
+        })?;
         let ws_config = WebSocketConfig::default()
             .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_WS_FRAME_BYTES))
@@ -514,17 +538,23 @@ impl RoomWsClient {
         if self.is_closed() {
             return Err(RoomError::Http("WebSocket connection is closed".to_owned()));
         }
-        let mut guard = self.writer.lock().await;
-        let Some(writer) = guard.as_mut() else {
-            self.closed.store(true, Ordering::SeqCst);
-            return Err(RoomError::Http("WebSocket connection is closed".to_owned()));
-        };
-        match tokio::time::timeout(self.io_timeout, writer.send(msg)).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => {
-                self.closed.store(true, Ordering::SeqCst);
-                Err(map_ws_transport_error(&err))
+        match tokio::time::timeout(self.io_timeout, async {
+            let mut guard = self.writer.lock().await;
+            if self.is_closed() {
+                return Err(RoomError::Http("WebSocket connection is closed".to_owned()));
             }
+            let Some(writer) = guard.as_mut() else {
+                self.closed.store(true, Ordering::SeqCst);
+                return Err(RoomError::Http("WebSocket connection is closed".to_owned()));
+            };
+            writer.send(msg).await.map_err(|err| {
+                self.closed.store(true, Ordering::SeqCst);
+                map_ws_transport_error(&err)
+            })
+        })
+        .await
+        {
+            Ok(res) => res,
             Err(_) => {
                 self.closed.store(true, Ordering::SeqCst);
                 Err(RoomError::Http("timed out sending WebSocket frame".to_owned()))

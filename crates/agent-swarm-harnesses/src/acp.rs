@@ -23,6 +23,7 @@ use crate::driver::{
     AgentHarnessDriver, LiveSession, PermissionHook, PermissionOption, PermissionRequest, SessionContext, TurnOutcome,
 };
 use crate::process::ManagedChild;
+use crate::read_policy::{is_local_filesystem_search_tool, payload_has_local_path_args};
 use crate::redact::{scrub_error, scrub_event_kind};
 use agent_swarm_core::{
     HarnessCapabilities, HarnessKind, MAX_RECORDED_TOOL_NAMES, ProcessSpec, RedactedMap, Result, SessionId, SwarmError,
@@ -107,6 +108,10 @@ pub struct AcpV1Config {
     /// Extra directories passed in ACP `session/new` and `session/load` params.
     #[serde(default)]
     pub additional_dirs: Vec<String>,
+    /// Extra read-only directory paths permitted by `AllowReadOnlyAndMcpPolicy`,
+    /// supporting `${VAR_NAME}` expansion against the session environment.
+    #[serde(default)]
+    pub allowed_read_subpaths: Vec<String>,
 }
 
 impl fmt::Debug for AcpV1Config {
@@ -121,6 +126,7 @@ impl fmt::Debug for AcpV1Config {
             .field("cancel_grace_ms", &self.cancel_grace_ms)
             .field("load_session", &self.load_session)
             .field("additional_dirs", &self.additional_dirs)
+            .field("allowed_read_subpaths", &self.allowed_read_subpaths)
             .finish()
     }
 }
@@ -142,7 +148,20 @@ impl AcpV1Config {
             cancel_grace_ms: default_cancel_grace_ms(),
             load_session: true,
             additional_dirs: Vec::new(),
+            allowed_read_subpaths: Vec::new(),
         }
+    }
+
+    /// Add extra read-only directory paths permitted by `AllowReadOnlyAndMcpPolicy`
+    /// (supports `${VAR_NAME}` expansion against session `env`).
+    #[must_use]
+    pub fn with_allowed_read_subpaths<I, S>(mut self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_read_subpaths = paths.into_iter().map(Into::into).collect();
+        self
     }
 
     /// Set the display name.
@@ -212,6 +231,17 @@ impl AcpV1Driver {
         let mut env = self.cfg.env.clone();
         env.extend(ctx.env.clone());
         let args = expand_arg_placeholders(&self.cfg.args, &env)?;
+        let expanded_read_subpaths = expand_arg_placeholders(&self.cfg.allowed_read_subpaths, &env)?;
+        let allowed_read_roots: Vec<std::path::PathBuf> =
+            collect_additional_dirs(&self.cfg.additional_dirs, &ctx.additional_dirs)
+                .into_iter()
+                .chain(expanded_read_subpaths.into_iter().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()))
+                .map(std::path::PathBuf::from)
+                .collect();
+        let permission_hook = ctx
+            .permission_hook
+            .scope_to_session(&ctx.workdir, &allowed_read_roots)
+            .unwrap_or_else(|| Arc::clone(&ctx.permission_hook));
         let spec = ctx.wrapper.wrap(ProcessSpec {
             program: self.cfg.program.clone(),
             args,
@@ -221,13 +251,7 @@ impl AcpV1Driver {
         })?;
         let (child, io) = ManagedChild::spawn(&spec).await.map_err(|e| scrub_error(&redactor, e))?;
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
-        let rpc = Arc::new(RpcPeer::new(
-            io.stdin,
-            events,
-            Arc::clone(&ctx.permission_hook),
-            ctx.session_id.clone(),
-            redactor.clone(),
-        ));
+        let rpc = Arc::new(RpcPeer::new(io.stdin, events, permission_hook, ctx.session_id.clone(), redactor.clone()));
         let reader = tokio::spawn(reader_loop(Arc::clone(&rpc), io.stdout));
         let mut session = AcpSession {
             kind: self.kind.clone(),
@@ -700,7 +724,7 @@ impl RpcPeer {
                         turn.tool_names.push(clean_name);
                     }
                 }
-                if is_web_search_tool(acp_kind, &title) {
+                if is_web_search_tool(acp_kind, &title, update) {
                     let counted =
                         if id.is_empty() { kind == "tool_call" } else { turn.counted_search_ids.insert(id.clone()) };
                     if counted {
@@ -732,12 +756,39 @@ fn collect_additional_dirs(cfg_dirs: &[String], ctx_dirs: &[String]) -> Vec<Stri
     out
 }
 
-fn is_web_search_tool(acp_kind: Option<&str>, title: &str) -> bool {
-    if acp_kind.is_some_and(|k| k.trim().eq_ignore_ascii_case("search")) {
+fn is_web_search_tool(acp_kind: Option<&str>, title: &str, update: &Value) -> bool {
+    let candidates: Vec<&str> =
+        [Some(title), update.get("name").and_then(Value::as_str), update.get("toolName").and_then(Value::as_str)]
+            .into_iter()
+            .flatten()
+            .collect();
+
+    if is_local_filesystem_search_tool(&candidates) || payload_has_local_path_args(update) {
+        return false;
+    }
+
+    let explicit_web = candidates.iter().any(|c| {
+        let lower = c.to_ascii_lowercase();
+        lower.contains("web_search")
+            || lower.contains("search_web")
+            || lower.contains("websearch")
+            || lower.contains("web search")
+            || lower.contains("internet_search")
+    });
+    if explicit_web {
         return true;
     }
-    let lower = title.to_ascii_lowercase();
-    lower.contains("web_search") || lower.contains("search_web") || lower.contains("websearch")
+
+    if acp_kind.is_some_and(|k| k.trim().eq_ignore_ascii_case("search")) {
+        let has_query_arg = [update.get("rawInput"), update.get("args"), Some(update)]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .any(|m| m.keys().any(|k| matches!(k.to_ascii_lowercase().as_str(), "query" | "q" | "search_query")));
+        return has_query_arg;
+    }
+
+    false
 }
 
 fn content_text(update: &Value) -> Option<String> {
