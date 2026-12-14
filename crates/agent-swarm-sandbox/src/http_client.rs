@@ -157,20 +157,24 @@ fn dechunk(mut body: &[u8]) -> Result<Vec<u8>> {
         let line_end =
             body.windows(2).position(|w| w == b"\r\n").ok_or_else(|| SwarmError::Protocol("bad chunk".into()))?;
         let size_str = String::from_utf8_lossy(&body[..line_end]);
-        let size = usize::from_str_radix(size_str.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| SwarmError::Protocol("bad chunk size".into()))?;
+        let size_hex = size_str.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SwarmError::Protocol("bad chunk size".into()));
+        }
+        let size = usize::from_str_radix(size_hex, 16).map_err(|_| SwarmError::Protocol("bad chunk size".into()))?;
         body = &body[line_end + 2..];
         if size == 0 {
             return Ok(out);
         }
-        if body.len() < size + 2 {
+        let chunk_end = size.checked_add(2).ok_or_else(|| SwarmError::Protocol("chunk size overflow".into()))?;
+        if body.len() < chunk_end {
             return Err(SwarmError::Protocol("truncated chunk".into()));
         }
-        if &body[size..size + 2] != b"\r\n" {
+        if &body[size..chunk_end] != b"\r\n" {
             return Err(SwarmError::Protocol("missing chunk CRLF".into()));
         }
         out.extend_from_slice(&body[..size]);
-        body = &body[size + 2..];
+        body = &body[chunk_end..];
     }
 }
 
@@ -295,5 +299,14 @@ mod tests {
 
         assert!(dechunk(b"3\r\nabc\r\n0\r\n\r\n").is_ok());
         assert!(dechunk(b"3\r\nabcXX0\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn rejects_dechunk_usize_max_overflow_without_panic() {
+        let max_chunk = format!("{:x}\r\nabc\r\n0\r\n\r\n", usize::MAX);
+        assert!(dechunk(max_chunk.as_bytes()).is_err());
+        let max_minus_one_chunk = format!("{:x}\r\nabc\r\n0\r\n\r\n", usize::MAX - 1);
+        assert!(dechunk(max_minus_one_chunk.as_bytes()).is_err());
+        assert!(dechunk(b"+3\r\nabc\r\n0\r\n\r\n").is_err());
     }
 }
