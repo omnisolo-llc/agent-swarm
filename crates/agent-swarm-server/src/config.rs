@@ -139,7 +139,7 @@ pub struct BudgetEntry {
 /// Model tiering (`L1`..`L4`), Orchestrator Mode, and multi-plan bucket config.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelTieringConfig {
-    /// Intelligence-indexed model catalog (defaults to Artificial Analysis Intelligence Index v5).
+    /// Intelligence-indexed model catalog (defaults to an empty catalog until configured).
     #[serde(default)]
     pub catalog: ModelCatalog,
     /// Role-to-tier orchestrator mode rules and reset scheduler settings.
@@ -576,5 +576,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reg = cfg.registry(dir.path()).expect("registry builds with allowed_read_subpaths");
         assert!(reg.kinds().iter().any(|k| k.as_wire() == "acp_v1"));
+    }
+
+    #[tokio::test]
+    async fn default_daemon_config_starts_with_empty_model_catalog_and_parses_custom_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let def_cfg = DaemonConfig { state_dir: Some(dir.path().to_path_buf()), ..DaemonConfig::default() };
+        assert!(def_cfg.model_tiering.is_none());
+        let orch = def_cfg.build().await.expect("builds cleanly without model_tiering");
+        assert!(orch.tiered_dispatcher().catalog().models.is_empty());
+        orch.shutdown(std::time::Duration::from_secs(1)).await;
+
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../deploy/config.tiered-orchestrator.example.json"),
+        )
+        .expect("deploy/config.tiered-orchestrator.example.json exists");
+        let ex: DaemonConfig = serde_json::from_str(&raw).expect("valid tiered DaemonConfig JSON");
+        let mt = ex.model_tiering.expect("model_tiering configured");
+        assert!(!mt.catalog.models.is_empty());
+        assert_eq!(mt.plan_buckets.len(), 4);
     }
 }

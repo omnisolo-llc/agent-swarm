@@ -118,9 +118,9 @@ pub enum ModelCostBasis {
 /// Catalog entry for a concrete model (including its reasoning effort variant).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelSpec {
-    /// Canonical model identifier (e.g. `gpt-6.3-astra-high`, `claude-fable-5.2-max`).
+    /// Canonical model identifier (e.g. `model-a-high`, `model-b-max`).
     pub model_id: String,
-    /// Provider or model family tag (e.g. `openai`, `anthropic`, `gemini`) used for cross-family review diversity.
+    /// Provider or model family tag (e.g. `family-alpha`, `family-beta`, `family-gamma`) used for cross-family review diversity.
     pub family: String,
     /// Optional aliases accepted when resolving user or provider model identifiers.
     #[serde(default)]
@@ -171,7 +171,7 @@ impl ModelSpec {
 /// Config-as-code model catalog with score thresholds and cost-sorted tier lookups.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelCatalog {
-    /// Human-readable catalog source/version tag (e.g. `artificial-analysis-v5`).
+    /// Human-readable catalog source/version tag (e.g. `operator-catalog`, `custom`).
     #[serde(default = "default_catalog_source")]
     pub source: String,
     /// Score cutoffs for `L4` / `L3` / `L2` / `L1`.
@@ -183,195 +183,20 @@ pub struct ModelCatalog {
 }
 
 fn default_catalog_source() -> String {
-    "artificial-analysis-intelligence-index".into()
+    "custom".into()
 }
 
 impl Default for ModelCatalog {
     fn default() -> Self {
-        Self::default_artificial_analysis_index()
+        Self::empty()
     }
 }
 
 impl ModelCatalog {
-    /// Seeded catalog aligned with Artificial Analysis Intelligence Index v5
-    /// scores and pricing. Operators can override or extend any entry via config.
+    /// Empty catalog; models are populated at runtime from `daemon.json` `model_tiering.catalog`.
     #[must_use]
-    pub fn default_artificial_analysis_index() -> Self {
-        Self {
-            source: default_catalog_source(),
-            thresholds: TierScoreThresholds::default(),
-            models: vec![
-                // --- L4: Peak Frontier (>= 60) ---
-                ModelSpec {
-                    model_id: "gemini-4-neon-xhigh".into(),
-                    family: "gemini".into(),
-                    aliases: vec!["neon-xhigh".into()],
-                    intelligence_score: 62.0,
-                    input_usd_per_m: 3.00,
-                    output_usd_per_m: 15.00,
-                    est_cost_per_task_usd: Some(6.44),
-                    tier_override: None,
-                    reasoning_effort: Some("xhigh".into()),
-                },
-                ModelSpec {
-                    model_id: "gpt-6.3-astra-xhigh".into(),
-                    family: "openai".into(),
-                    aliases: vec!["gpt-6.3-astra-max".into(), "astra-6.3-xhigh".into()],
-                    intelligence_score: 64.0,
-                    input_usd_per_m: 8.00,
-                    output_usd_per_m: 40.00,
-                    est_cost_per_task_usd: Some(6.13),
-                    tier_override: None,
-                    reasoning_effort: Some("xhigh".into()),
-                },
-                ModelSpec {
-                    model_id: "claude-fable-5.2-max".into(),
-                    family: "anthropic".into(),
-                    aliases: vec!["fable-5.2-max".into(), "fable-5.2-xhigh".into()],
-                    intelligence_score: 65.0,
-                    input_usd_per_m: 8.00,
-                    output_usd_per_m: 40.00,
-                    est_cost_per_task_usd: Some(26.54),
-                    tier_override: None,
-                    reasoning_effort: Some("max".into()),
-                },
-                // --- L3: High-Reasoning Architecture & Review (50..60) ---
-                ModelSpec {
-                    model_id: "gpt-6.2-sol-high".into(),
-                    family: "openai".into(),
-                    aliases: vec!["sol-6.2-high".into()],
-                    intelligence_score: 52.0,
-                    input_usd_per_m: 1.75,
-                    output_usd_per_m: 10.00,
-                    est_cost_per_task_usd: Some(2.40),
-                    tier_override: None,
-                    reasoning_effort: Some("high".into()),
-                },
-                ModelSpec {
-                    model_id: "gemini-4-neon-high".into(),
-                    family: "gemini".into(),
-                    aliases: vec!["neon-high".into()],
-                    intelligence_score: 58.0,
-                    input_usd_per_m: 3.00,
-                    output_usd_per_m: 15.00,
-                    est_cost_per_task_usd: Some(3.80),
-                    tier_override: None,
-                    reasoning_effort: Some("high".into()),
-                },
-                ModelSpec {
-                    model_id: "claude-opus-5.5-max".into(),
-                    family: "anthropic".into(),
-                    aliases: vec!["opus-5.5-max".into(), "opus-5.5-high".into()],
-                    intelligence_score: 59.0,
-                    input_usd_per_m: 4.00,
-                    output_usd_per_m: 20.00,
-                    est_cost_per_task_usd: Some(10.04),
-                    tier_override: None,
-                    reasoning_effort: Some("max".into()),
-                },
-                ModelSpec {
-                    model_id: "gpt-6.3-astra-high".into(),
-                    family: "openai".into(),
-                    aliases: vec!["gpt-6.3-astra".into(), "astra-6.3-high".into()],
-                    intelligence_score: 59.0,
-                    input_usd_per_m: 8.00,
-                    output_usd_per_m: 40.00,
-                    est_cost_per_task_usd: Some(4.10),
-                    tier_override: None,
-                    reasoning_effort: Some("high".into()),
-                },
-                ModelSpec {
-                    model_id: "claude-fable-5.2-high".into(),
-                    family: "anthropic".into(),
-                    aliases: vec!["fable-5.2-high".into()],
-                    intelligence_score: 58.5,
-                    input_usd_per_m: 8.00,
-                    output_usd_per_m: 40.00,
-                    est_cost_per_task_usd: Some(12.20),
-                    tier_override: None,
-                    reasoning_effort: Some("high".into()),
-                },
-                // --- L2: Capable Execution & Coding (35..50) ---
-                ModelSpec {
-                    model_id: "gemini-4-hydrogen-high".into(),
-                    family: "gemini".into(),
-                    aliases: vec!["hydrogen-l-tf-high".into(), "hydrogen-high".into()],
-                    intelligence_score: 46.0,
-                    input_usd_per_m: 0.75,
-                    output_usd_per_m: 3.50,
-                    est_cost_per_task_usd: Some(0.95),
-                    tier_override: None,
-                    reasoning_effort: Some("high".into()),
-                },
-                ModelSpec {
-                    model_id: "gpt-6.2-sol-medium".into(),
-                    family: "openai".into(),
-                    aliases: vec!["gpt-6.2-sol".into(), "sol-6.2-medium".into()],
-                    intelligence_score: 45.0,
-                    input_usd_per_m: 1.75,
-                    output_usd_per_m: 10.00,
-                    est_cost_per_task_usd: Some(1.40),
-                    tier_override: None,
-                    reasoning_effort: Some("medium".into()),
-                },
-                ModelSpec {
-                    model_id: "gemini-4-neon-medium".into(),
-                    family: "gemini".into(),
-                    aliases: vec!["neon-medium".into()],
-                    intelligence_score: 49.0,
-                    input_usd_per_m: 3.00,
-                    output_usd_per_m: 15.00,
-                    est_cost_per_task_usd: Some(2.10),
-                    tier_override: None,
-                    reasoning_effort: Some("medium".into()),
-                },
-                ModelSpec {
-                    model_id: "claude-opus-5.5-medium".into(),
-                    family: "anthropic".into(),
-                    aliases: vec!["opus-5.5-medium".into()],
-                    intelligence_score: 48.0,
-                    input_usd_per_m: 4.00,
-                    output_usd_per_m: 20.00,
-                    est_cost_per_task_usd: Some(4.80),
-                    tier_override: None,
-                    reasoning_effort: Some("medium".into()),
-                },
-                ModelSpec {
-                    model_id: "gpt-6.3-astra-medium".into(),
-                    family: "openai".into(),
-                    aliases: vec!["astra-6.3-medium".into()],
-                    intelligence_score: 49.0,
-                    input_usd_per_m: 8.00,
-                    output_usd_per_m: 40.00,
-                    est_cost_per_task_usd: Some(2.60),
-                    tier_override: None,
-                    reasoning_effort: Some("medium".into()),
-                },
-                // --- L1: Fast Triage, Summarization & Bulk (< 35) ---
-                ModelSpec {
-                    model_id: "gpt-6-luna-max".into(),
-                    family: "openai".into(),
-                    aliases: vec!["luna-6-max".into(), "gpt-6-luna".into()],
-                    intelligence_score: 28.0,
-                    input_usd_per_m: 0.25,
-                    output_usd_per_m: 1.50,
-                    est_cost_per_task_usd: Some(0.18),
-                    tier_override: None,
-                    reasoning_effort: Some("max".into()),
-                },
-                ModelSpec {
-                    model_id: "gemini-4-hydrogen-low".into(),
-                    family: "gemini".into(),
-                    aliases: vec!["hydrogen-l-tf-low".into(), "hydrogen-low".into()],
-                    intelligence_score: 32.0,
-                    input_usd_per_m: 0.75,
-                    output_usd_per_m: 3.50,
-                    est_cost_per_task_usd: Some(0.32),
-                    tier_override: None,
-                    reasoning_effort: Some("low".into()),
-                },
-            ],
-        }
+    pub fn empty() -> Self {
+        Self { source: default_catalog_source(), thresholds: TierScoreThresholds::default(), models: Vec::new() }
     }
 
     /// Resolve the tier of `spec` (explicit `tier_override` wins over score classification).
@@ -426,13 +251,13 @@ fn compare_models_by_cost(a: &ModelSpec, b: &ModelSpec, basis: ModelCostBasis) -
 /// Live quota snapshot for a single subscription or API plan bucket.
 ///
 /// A plan can have either:
-/// - **Per-family buckets** (e.g. separate buckets for `opus`, `neon`, and `hydrogen` under one subscription plan), or
-/// - **Shared multi-model buckets** (e.g. one `codex` bucket shared across `gpt-6.3-astra`, `gpt-6.2-sol`, and `gpt-6-luna`).
+/// - **Per-family buckets** (e.g. separate buckets for `bucket-beta`, `bucket-gamma-1`, and `bucket-gamma-2` under one subscription plan), or
+/// - **Shared multi-model buckets** (e.g. one `bucket-shared` bucket shared across `model-a`, `model-s`, and `model-l`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlanQuotaBucket {
-    /// Subscription or API plan identifier (e.g. `plan-a`, `codex-pro`).
+    /// Subscription or API plan identifier (e.g. `plan-alpha`, `plan-shared`).
     pub plan_id: String,
-    /// Quota bucket identifier unique within `plan_id` (e.g. `opus`, `neon`, `hydrogen`, `codex-shared`).
+    /// Quota bucket identifier unique within `plan_id` (e.g. `bucket-beta`, `bucket-gamma-1`, `bucket-shared`).
     pub bucket_id: String,
     /// Harness executing requests against this bucket.
     pub harness: HarnessKind,
@@ -630,7 +455,7 @@ impl Default for TierSelectionPolicy {
 pub struct TieredModelCandidate {
     /// Canonical model ID from [`ModelCatalog`].
     pub model_id: String,
-    /// Model family (`openai`, `anthropic`, `gemini`, ...).
+    /// Model family (`family-alpha`, `family-beta`, `family-gamma`, ...).
     pub family: String,
     /// Classified tier (`L1`..`L4`).
     pub tier: ModelTier,
@@ -955,14 +780,192 @@ pub fn compute_plan_utilization(
 mod tests {
     use super::*;
 
+    fn sample_neutral_catalog() -> ModelCatalog {
+        ModelCatalog {
+            source: "operator-test-catalog".into(),
+            thresholds: TierScoreThresholds::default(),
+            models: vec![
+                // --- L4: Peak Frontier (>= 60) ---
+                ModelSpec {
+                    model_id: "model-n-xhigh".into(),
+                    family: "family-gamma".into(),
+                    aliases: vec!["n-xhigh".into()],
+                    intelligence_score: 62.0,
+                    input_usd_per_m: 3.00,
+                    output_usd_per_m: 15.00,
+                    est_cost_per_task_usd: Some(6.44),
+                    tier_override: None,
+                    reasoning_effort: Some("xhigh".into()),
+                },
+                ModelSpec {
+                    model_id: "model-a-xhigh".into(),
+                    family: "family-alpha".into(),
+                    aliases: vec!["model-a-max".into(), "a-xhigh".into()],
+                    intelligence_score: 64.0,
+                    input_usd_per_m: 8.00,
+                    output_usd_per_m: 40.00,
+                    est_cost_per_task_usd: Some(6.13),
+                    tier_override: None,
+                    reasoning_effort: Some("xhigh".into()),
+                },
+                ModelSpec {
+                    model_id: "model-f-max".into(),
+                    family: "family-beta".into(),
+                    aliases: vec!["f-max".into(), "f-xhigh".into()],
+                    intelligence_score: 65.0,
+                    input_usd_per_m: 8.00,
+                    output_usd_per_m: 40.00,
+                    est_cost_per_task_usd: Some(26.54),
+                    tier_override: None,
+                    reasoning_effort: Some("max".into()),
+                },
+                // --- L3: High-Reasoning Architecture & Review (50..60) ---
+                ModelSpec {
+                    model_id: "model-s-high".into(),
+                    family: "family-alpha".into(),
+                    aliases: vec!["s-high".into()],
+                    intelligence_score: 52.0,
+                    input_usd_per_m: 1.75,
+                    output_usd_per_m: 10.00,
+                    est_cost_per_task_usd: Some(2.40),
+                    tier_override: None,
+                    reasoning_effort: Some("high".into()),
+                },
+                ModelSpec {
+                    model_id: "model-n-high".into(),
+                    family: "family-gamma".into(),
+                    aliases: vec!["n-high".into()],
+                    intelligence_score: 58.0,
+                    input_usd_per_m: 3.00,
+                    output_usd_per_m: 15.00,
+                    est_cost_per_task_usd: Some(3.80),
+                    tier_override: None,
+                    reasoning_effort: Some("high".into()),
+                },
+                ModelSpec {
+                    model_id: "model-o-max".into(),
+                    family: "family-beta".into(),
+                    aliases: vec!["o-max".into(), "o-high".into()],
+                    intelligence_score: 59.0,
+                    input_usd_per_m: 4.00,
+                    output_usd_per_m: 20.00,
+                    est_cost_per_task_usd: Some(10.04),
+                    tier_override: None,
+                    reasoning_effort: Some("max".into()),
+                },
+                ModelSpec {
+                    model_id: "model-a-high".into(),
+                    family: "family-alpha".into(),
+                    aliases: vec!["model-a".into(), "a-high".into()],
+                    intelligence_score: 59.0,
+                    input_usd_per_m: 8.00,
+                    output_usd_per_m: 40.00,
+                    est_cost_per_task_usd: Some(4.10),
+                    tier_override: None,
+                    reasoning_effort: Some("high".into()),
+                },
+                ModelSpec {
+                    model_id: "model-f-high".into(),
+                    family: "family-beta".into(),
+                    aliases: vec!["f-high".into()],
+                    intelligence_score: 58.5,
+                    input_usd_per_m: 8.00,
+                    output_usd_per_m: 40.00,
+                    est_cost_per_task_usd: Some(12.20),
+                    tier_override: None,
+                    reasoning_effort: Some("high".into()),
+                },
+                // --- L2: Capable Execution & Coding (35..50) ---
+                ModelSpec {
+                    model_id: "model-h-high".into(),
+                    family: "family-gamma".into(),
+                    aliases: vec!["h-high".into()],
+                    intelligence_score: 46.0,
+                    input_usd_per_m: 0.75,
+                    output_usd_per_m: 3.50,
+                    est_cost_per_task_usd: Some(0.95),
+                    tier_override: None,
+                    reasoning_effort: Some("high".into()),
+                },
+                ModelSpec {
+                    model_id: "model-s-medium".into(),
+                    family: "family-alpha".into(),
+                    aliases: vec!["model-s".into(), "s-medium".into()],
+                    intelligence_score: 45.0,
+                    input_usd_per_m: 1.75,
+                    output_usd_per_m: 10.00,
+                    est_cost_per_task_usd: Some(1.40),
+                    tier_override: None,
+                    reasoning_effort: Some("medium".into()),
+                },
+                ModelSpec {
+                    model_id: "model-n-medium".into(),
+                    family: "family-gamma".into(),
+                    aliases: vec!["n-medium".into()],
+                    intelligence_score: 49.0,
+                    input_usd_per_m: 3.00,
+                    output_usd_per_m: 15.00,
+                    est_cost_per_task_usd: Some(2.10),
+                    tier_override: None,
+                    reasoning_effort: Some("medium".into()),
+                },
+                ModelSpec {
+                    model_id: "model-o-medium".into(),
+                    family: "family-beta".into(),
+                    aliases: vec!["o-medium".into()],
+                    intelligence_score: 48.0,
+                    input_usd_per_m: 4.00,
+                    output_usd_per_m: 20.00,
+                    est_cost_per_task_usd: Some(4.80),
+                    tier_override: None,
+                    reasoning_effort: Some("medium".into()),
+                },
+                ModelSpec {
+                    model_id: "model-a-medium".into(),
+                    family: "family-alpha".into(),
+                    aliases: vec!["a-medium".into()],
+                    intelligence_score: 49.0,
+                    input_usd_per_m: 8.00,
+                    output_usd_per_m: 40.00,
+                    est_cost_per_task_usd: Some(2.60),
+                    tier_override: None,
+                    reasoning_effort: Some("medium".into()),
+                },
+                // --- L1: Fast Triage, Summarization & Bulk (< 35) ---
+                ModelSpec {
+                    model_id: "model-l-max".into(),
+                    family: "family-alpha".into(),
+                    aliases: vec!["l-max".into(), "model-l".into()],
+                    intelligence_score: 28.0,
+                    input_usd_per_m: 0.25,
+                    output_usd_per_m: 1.50,
+                    est_cost_per_task_usd: Some(0.18),
+                    tier_override: None,
+                    reasoning_effort: Some("max".into()),
+                },
+                ModelSpec {
+                    model_id: "model-h-low".into(),
+                    family: "family-gamma".into(),
+                    aliases: vec!["h-low".into()],
+                    intelligence_score: 32.0,
+                    input_usd_per_m: 0.75,
+                    output_usd_per_m: 3.50,
+                    est_cost_per_task_usd: Some(0.32),
+                    tier_override: None,
+                    reasoning_effort: Some("low".into()),
+                },
+            ],
+        }
+    }
+
     fn multi_plan_buckets(now_ms: u64) -> Vec<PlanQuotaBucket> {
         vec![
             PlanQuotaBucket {
                 plan_id: "plan-alpha".into(),
-                bucket_id: "opus".into(),
+                bucket_id: "bucket-beta".into(),
                 harness: HarnessKind::AcpV1,
                 payer: PayerMode::NativeSubscription,
-                models: vec!["claude-opus-5.5-max".into(), "claude-opus-5.5-medium".into()],
+                models: vec!["model-o-max".into(), "model-o-medium".into()],
                 remaining_pct: 60.0,
                 reset_at_epoch_ms: Some(now_ms + 3 * 3_600_000),
                 window_duration_ms: Some(5 * 3_600_000),
@@ -974,10 +977,10 @@ mod tests {
             },
             PlanQuotaBucket {
                 plan_id: "plan-alpha".into(),
-                bucket_id: "neon".into(),
+                bucket_id: "bucket-gamma-1".into(),
                 harness: HarnessKind::AcpV1,
                 payer: PayerMode::NativeSubscription,
-                models: vec!["gemini-4-neon-xhigh".into(), "gemini-4-neon-high".into(), "gemini-4-neon-medium".into()],
+                models: vec!["model-n-xhigh".into(), "model-n-high".into(), "model-n-medium".into()],
                 remaining_pct: 50.0,
                 reset_at_epoch_ms: Some(now_ms + 4 * 3_600_000),
                 window_duration_ms: Some(5 * 3_600_000),
@@ -989,10 +992,10 @@ mod tests {
             },
             PlanQuotaBucket {
                 plan_id: "plan-alpha".into(),
-                bucket_id: "hydrogen".into(),
+                bucket_id: "bucket-gamma-2".into(),
                 harness: HarnessKind::AcpV1,
                 payer: PayerMode::NativeSubscription,
-                models: vec!["gemini-4-hydrogen-high".into(), "gemini-4-hydrogen-low".into()],
+                models: vec!["model-h-high".into(), "model-h-low".into()],
                 remaining_pct: 90.0,
                 reset_at_epoch_ms: Some(now_ms + 5 * 3_600_000),
                 window_duration_ms: Some(5 * 3_600_000),
@@ -1003,16 +1006,16 @@ mod tests {
                 cost_multiplier: 1.0,
             },
             PlanQuotaBucket {
-                plan_id: "plan-codex".into(),
-                bucket_id: "codex-shared".into(),
+                plan_id: "plan-shared".into(),
+                bucket_id: "bucket-shared".into(),
                 harness: HarnessKind::Codex,
                 payer: PayerMode::NativeSubscription,
                 models: vec![
-                    "gpt-6.3-astra-xhigh".into(),
-                    "gpt-6.3-astra-high".into(),
-                    "gpt-6.2-sol-high".into(),
-                    "gpt-6.2-sol-medium".into(),
-                    "gpt-6-luna-max".into(),
+                    "model-a-xhigh".into(),
+                    "model-a-high".into(),
+                    "model-s-high".into(),
+                    "model-s-medium".into(),
+                    "model-l-max".into(),
                 ],
                 remaining_pct: 80.0,
                 reset_at_epoch_ms: Some(now_ms + 4 * 3_600_000),
@@ -1027,37 +1030,70 @@ mod tests {
     }
 
     #[test]
-    fn default_catalog_classifies_four_tiers_and_sorts_lowest_cost_first() {
-        let cat = ModelCatalog::default_artificial_analysis_index();
+    fn default_catalog_is_empty_and_deserializes_custom_models() {
+        let def = ModelCatalog::default();
+        assert!(def.models.is_empty());
+        assert_eq!(def.source, "custom");
+        for tier in ModelTier::ALL_DESC {
+            assert!(def.models_in_tier(tier, ModelCostBasis::BlendedPerMillionTokens).is_empty());
+        }
+
+        let from_empty_json: ModelCatalog = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty_json, def);
+
+        let custom_json = r#"{
+            "source": "operator-v1",
+            "models": [
+                {
+                    "model_id": "provider-alpha/reasoning-pro",
+                    "family": "family-alpha",
+                    "intelligence_score": 64.0,
+                    "input_usd_per_m": 2.0,
+                    "output_usd_per_m": 10.0
+                }
+            ]
+        }"#;
+        let custom: ModelCatalog = serde_json::from_str(custom_json).unwrap();
+        assert_eq!(custom.source, "operator-v1");
+        assert_eq!(custom.models.len(), 1);
+        assert_eq!(
+            custom.models_in_tier(ModelTier::L4, ModelCostBasis::BlendedPerMillionTokens)[0].model_id,
+            "provider-alpha/reasoning-pro"
+        );
+    }
+
+    #[test]
+    fn catalog_classifies_four_tiers_and_sorts_lowest_cost_first() {
+        let cat = sample_neutral_catalog();
 
         let l4 = cat.models_in_tier(ModelTier::L4, ModelCostBasis::BlendedPerMillionTokens);
         let l4_ids: Vec<&str> = l4.iter().map(|m| m.model_id.as_str()).collect();
-        assert_eq!(l4_ids, vec!["gemini-4-neon-xhigh", "claude-fable-5.2-max", "gpt-6.3-astra-xhigh"]);
+        assert_eq!(l4_ids, vec!["model-n-xhigh", "model-f-max", "model-a-xhigh"]);
 
-        // By per-task cost, gpt-6.3-astra-xhigh ($6.13) beats gemini-4-neon-xhigh ($6.44) and fable ($26.54).
+        // By per-task cost, model-a-xhigh ($6.13) beats model-n-xhigh ($6.44) and model-f-max ($26.54).
         let l4_task = cat.models_in_tier(ModelTier::L4, ModelCostBasis::EstimatedCostPerTaskUsd);
-        assert_eq!(l4_task[0].model_id, "gpt-6.3-astra-xhigh");
-        assert_eq!(l4_task[1].model_id, "gemini-4-neon-xhigh");
-        assert_eq!(l4_task[2].model_id, "claude-fable-5.2-max");
+        assert_eq!(l4_task[0].model_id, "model-a-xhigh");
+        assert_eq!(l4_task[1].model_id, "model-n-xhigh");
+        assert_eq!(l4_task[2].model_id, "model-f-max");
 
         let l3 = cat.models_in_tier(ModelTier::L3, ModelCostBasis::BlendedPerMillionTokens);
-        assert_eq!(l3[0].model_id, "gpt-6.2-sol-high");
-        assert_eq!(l3[1].model_id, "gemini-4-neon-high");
-        assert_eq!(l3[2].model_id, "claude-opus-5.5-max");
+        assert_eq!(l3[0].model_id, "model-s-high");
+        assert_eq!(l3[1].model_id, "model-n-high");
+        assert_eq!(l3[2].model_id, "model-o-max");
 
         let l2 = cat.models_in_tier(ModelTier::L2, ModelCostBasis::BlendedPerMillionTokens);
-        assert_eq!(l2[0].model_id, "gemini-4-hydrogen-high");
-        assert_eq!(l2[1].model_id, "gpt-6.2-sol-medium");
+        assert_eq!(l2[0].model_id, "model-h-high");
+        assert_eq!(l2[1].model_id, "model-s-medium");
 
         let l1 = cat.models_in_tier(ModelTier::L1, ModelCostBasis::BlendedPerMillionTokens);
-        assert_eq!(l1[0].model_id, "gpt-6-luna-max");
-        assert_eq!(l1[1].model_id, "gemini-4-hydrogen-low");
+        assert_eq!(l1[0].model_id, "model-l-max");
+        assert_eq!(l1[1].model_id, "model-h-low");
     }
 
     #[test]
     fn lowest_cost_first_spills_across_plans_as_buckets_drain() {
         let now = 1_765_000_000_000;
-        let cat = ModelCatalog::default_artificial_analysis_index();
+        let cat = sample_neutral_catalog();
         let mut buckets = multi_plan_buckets(now);
 
         let policy = TierSelectionPolicy {
@@ -1066,36 +1102,36 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Lowest cost in L3 is gpt-6.2-sol-high (codex-shared).
+        // 1. Lowest cost in L3 is model-s-high (bucket-shared).
         let d1 = select_tiered_model(&cat, &buckets, &policy, now);
         match d1 {
             TierSelectionDecision::Selected { primary, fallbacks, .. } => {
-                assert_eq!(primary.model_id, "gpt-6.2-sol-high");
-                assert_eq!(primary.plan_id, "plan-codex");
-                assert!(fallbacks.iter().any(|c| c.model_id == "gemini-4-neon-high"));
-                assert!(fallbacks.iter().any(|c| c.model_id == "claude-opus-5.5-max"));
+                assert_eq!(primary.model_id, "model-s-high");
+                assert_eq!(primary.plan_id, "plan-shared");
+                assert!(fallbacks.iter().any(|c| c.model_id == "model-n-high"));
+                assert!(fallbacks.iter().any(|c| c.model_id == "model-o-max"));
             }
             other => panic!("expected Selected, got {other:?}"),
         }
 
-        // 2. Drain codex-shared to 0% -> spills to gemini-4-neon-high (next cheapest in L3).
+        // 2. Drain bucket-shared to 0% -> spills to model-n-high (next cheapest in L3).
         buckets[3].remaining_pct = 0.0;
         let d2 = select_tiered_model(&cat, &buckets, &policy, now);
         match d2 {
             TierSelectionDecision::Selected { primary, .. } => {
-                assert_eq!(primary.model_id, "gemini-4-neon-high");
-                assert_eq!(primary.bucket_id, "neon");
+                assert_eq!(primary.model_id, "model-n-high");
+                assert_eq!(primary.bucket_id, "bucket-gamma-1");
             }
             other => panic!("expected Selected, got {other:?}"),
         }
 
-        // 3. Drain neon too -> spills to claude-opus-5.5-max.
+        // 3. Drain bucket-gamma-1 too -> spills to model-o-max.
         buckets[1].remaining_pct = 0.0;
         let d3 = select_tiered_model(&cat, &buckets, &policy, now);
         match d3 {
             TierSelectionDecision::Selected { primary, .. } => {
-                assert_eq!(primary.model_id, "claude-opus-5.5-max");
-                assert_eq!(primary.bucket_id, "opus");
+                assert_eq!(primary.model_id, "model-o-max");
+                assert_eq!(primary.bucket_id, "bucket-beta");
             }
             other => panic!("expected Selected, got {other:?}"),
         }
@@ -1104,9 +1140,9 @@ mod tests {
     #[test]
     fn pre_reset_burst_promotes_expiring_bucket_to_avoid_wasted_quota() {
         let now = 1_765_000_000_000;
-        let cat = ModelCatalog::default_artificial_analysis_index();
+        let cat = sample_neutral_catalog();
         let mut buckets = multi_plan_buckets(now);
-        // opus resets in 30m with 60% still unused; codex resets in 4h.
+        // bucket-beta resets in 30m with 60% still unused; bucket-shared resets in 4h.
         buckets[0].reset_at_epoch_ms = Some(now + 30 * 60_000);
 
         let policy = TierSelectionPolicy {
@@ -1117,20 +1153,20 @@ mod tests {
         let decision = select_tiered_model(&cat, &buckets, &policy, now);
         match decision {
             TierSelectionDecision::Selected { primary, .. } => {
-                assert_eq!(primary.model_id, "claude-opus-5.5-max");
-                assert_eq!(primary.bucket_id, "opus");
+                assert_eq!(primary.model_id, "model-o-max");
+                assert_eq!(primary.bucket_id, "bucket-beta");
             }
             other => panic!("expected Selected, got {other:?}"),
         }
 
         let summary = compute_plan_utilization(&cat, &buckets, now, 2 * 3_600_000);
-        assert_eq!(summary.waste_risk_buckets, vec!["plan-alpha::opus".to_string()]);
+        assert_eq!(summary.waste_risk_buckets, vec!["plan-alpha::bucket-beta".to_string()]);
     }
 
     #[test]
     fn all_exhausted_reports_earliest_reset_timestamp() {
         let now = 1_765_000_000_000;
-        let cat = ModelCatalog::default_artificial_analysis_index();
+        let cat = sample_neutral_catalog();
         let mut buckets = multi_plan_buckets(now);
         for b in &mut buckets {
             b.remaining_pct = 0.0;
@@ -1145,9 +1181,9 @@ mod tests {
         match select_tiered_model(&cat, &buckets, &policy, now) {
             TierSelectionDecision::AllExhausted { earliest_reset_at_epoch_ms, exhausted_buckets, .. } => {
                 assert_eq!(earliest_reset_at_epoch_ms, Some(now + 15 * 60_000));
-                assert!(exhausted_buckets.contains(&"plan-alpha::opus".to_string()));
-                assert!(exhausted_buckets.contains(&"plan-alpha::neon".to_string()));
-                assert!(exhausted_buckets.contains(&"plan-codex::codex-shared".to_string()));
+                assert!(exhausted_buckets.contains(&"plan-alpha::bucket-beta".to_string()));
+                assert!(exhausted_buckets.contains(&"plan-alpha::bucket-gamma-1".to_string()));
+                assert!(exhausted_buckets.contains(&"plan-shared::bucket-shared".to_string()));
             }
             other => panic!("expected AllExhausted, got {other:?}"),
         }

@@ -4,6 +4,119 @@
     { "type": "acp_v1", "program": "/usr/local/bin/agent-acp", "args": ["acp"] }
   ],
   "model_tiering": {
+    "catalog": {
+      "source": "example-operator-catalog",
+      "models": [
+        {
+          "model_id": "model-n-xhigh",
+          "family": "family-gamma",
+          "intelligence_score": 62.0,
+          "input_usd_per_m": 3.0,
+          "output_usd_per_m": 15.0,
+          "est_cost_per_task_usd": 6.44,
+          "reasoning_effort": "xhigh"
+        },
+        {
+          "model_id": "model-a-xhigh",
+          "family": "family-alpha",
+          "intelligence_score": 64.0,
+          "input_usd_per_m": 8.0,
+          "output_usd_per_m": 40.0,
+          "est_cost_per_task_usd": 6.13,
+          "reasoning_effort": "xhigh"
+        },
+        {
+          "model_id": "model-s-high",
+          "family": "family-alpha",
+          "intelligence_score": 52.0,
+          "input_usd_per_m": 1.75,
+          "output_usd_per_m": 10.0,
+          "est_cost_per_task_usd": 2.4,
+          "reasoning_effort": "high"
+        },
+        {
+          "model_id": "model-n-high",
+          "family": "family-gamma",
+          "intelligence_score": 58.0,
+          "input_usd_per_m": 3.0,
+          "output_usd_per_m": 15.0,
+          "est_cost_per_task_usd": 3.8,
+          "reasoning_effort": "high"
+        },
+        {
+          "model_id": "model-o-max",
+          "family": "family-beta",
+          "intelligence_score": 59.0,
+          "input_usd_per_m": 4.0,
+          "output_usd_per_m": 20.0,
+          "est_cost_per_task_usd": 10.04,
+          "reasoning_effort": "max"
+        },
+        {
+          "model_id": "model-a-high",
+          "family": "family-alpha",
+          "intelligence_score": 59.0,
+          "input_usd_per_m": 8.0,
+          "output_usd_per_m": 40.0,
+          "est_cost_per_task_usd": 4.1,
+          "reasoning_effort": "high"
+        },
+        {
+          "model_id": "model-h-high",
+          "family": "family-gamma",
+          "intelligence_score": 46.0,
+          "input_usd_per_m": 0.75,
+          "output_usd_per_m": 3.5,
+          "est_cost_per_task_usd": 0.95,
+          "reasoning_effort": "high"
+        },
+        {
+          "model_id": "model-s-medium",
+          "family": "family-alpha",
+          "intelligence_score": 45.0,
+          "input_usd_per_m": 1.75,
+          "output_usd_per_m": 10.0,
+          "est_cost_per_task_usd": 1.4,
+          "reasoning_effort": "medium"
+        },
+        {
+          "model_id": "model-n-medium",
+          "family": "family-gamma",
+          "intelligence_score": 49.0,
+          "input_usd_per_m": 3.0,
+          "output_usd_per_m": 15.0,
+          "est_cost_per_task_usd": 2.1,
+          "reasoning_effort": "medium"
+        },
+        {
+          "model_id": "model-o-medium",
+          "family": "family-beta",
+          "intelligence_score": 48.0,
+          "input_usd_per_m": 4.0,
+          "output_usd_per_m": 20.0,
+          "est_cost_per_task_usd": 4.8,
+          "reasoning_effort": "medium"
+        },
+        {
+          "model_id": "model-l-max",
+          "family": "family-alpha",
+          "intelligence_score": 28.0,
+          "input_usd_per_m": 0.25,
+          "output_usd_per_m": 1.5,
+          "est_cost_per_task_usd": 0.18,
+          "reasoning_effort": "max"
+        },
+        {
+          "model_id": "model-h-low",
+          "family": "family-gamma",
+          "intelligence_score": 32.0,
+          "input_usd_per_m": 0.75,
+          "output_usd_per_m": 3.5,
+          "est_cost_per_task_usd": 0.32,
+          "reasoning_effort": "low"
+        }
+      ]
+    },
     "orchestrator_mode": {
       "enabled": true,
       "default_strategy": "maximize_plan_utilization",
@@ -32,49 +145,49 @@
     },
     "plan_buckets": [
       {
-        "plan_id": "acp-subscription",
-        "bucket_id": "opus",
+        "plan_id": "plan-alpha",
+        "bucket_id": "bucket-beta",
         "harness": "acp_v1",
         "payer": "native_subscription",
-        "models": ["claude-opus-5.5-max", "claude-opus-5.5-medium"],
+        "models": ["model-o-max", "model-o-medium"],
         "remaining_pct": 100.0,
         "window_duration_ms": 18000000,
         "max_concurrent": 4,
         "enabled": true
       },
       {
-        "plan_id": "acp-subscription",
-        "bucket_id": "neon",
+        "plan_id": "plan-alpha",
+        "bucket_id": "bucket-gamma-1",
         "harness": "acp_v1",
         "payer": "native_subscription",
-        "models": ["gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-4-neon-medium"],
+        "models": ["model-n-xhigh", "model-n-high", "model-n-medium"],
         "remaining_pct": 100.0,
         "window_duration_ms": 18000000,
         "max_concurrent": 4,
         "enabled": true
       },
       {
-        "plan_id": "acp-subscription",
-        "bucket_id": "hydrogen",
+        "plan_id": "plan-alpha",
+        "bucket_id": "bucket-gamma-2",
         "harness": "acp_v1",
         "payer": "native_subscription",
-        "models": ["gemini-4-hydrogen-high", "gemini-4-hydrogen-low"],
+        "models": ["model-h-high", "model-h-low"],
         "remaining_pct": 100.0,
         "window_duration_ms": 18000000,
         "max_concurrent": 8,
         "enabled": true
       },
       {
-        "plan_id": "codex-subscription",
-        "bucket_id": "codex-shared",
+        "plan_id": "plan-shared",
+        "bucket_id": "bucket-shared",
         "harness": "codex",
         "payer": "native_subscription",
         "models": [
-          "gpt-6.3-astra-xhigh",
-          "gpt-6.3-astra-high",
-          "gpt-6.2-sol-high",
-          "gpt-6.2-sol-medium",
-          "gpt-6-luna-max"
+          "model-a-xhigh",
+          "model-a-high",
+          "model-s-high",
+          "model-s-medium",
+          "model-l-max"
         ],
         "remaining_pct": 100.0,
         "window_duration_ms": 18000000,
