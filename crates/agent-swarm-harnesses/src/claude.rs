@@ -14,6 +14,7 @@
 use crate::acp::{McpTransport, classify_agent_failure, parse_mcp_servers};
 use crate::codex::{JsonlTurnContext, run_jsonl_turn};
 use crate::driver::{AgentHarnessDriver, LiveSession, SessionContext, TurnOutcome};
+use crate::read_policy::bounded_target_summary;
 use crate::redact::{allocate_mcp_env_var, scrub_error, scrub_event_kind};
 use agent_swarm_core::{
     HarnessCapabilities, HarnessKind, ProcessSpec, RedactedMap, Result, SessionId, SwarmError, SwarmEventKind, Usage,
@@ -296,8 +297,15 @@ impl ClaudeTurn {
                             let id = block.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
                             let title =
                                 self.redactor.redact(block.get("name").and_then(Value::as_str).unwrap_or("tool"));
+                            let target = bounded_target_summary(&title);
                             self.tool_titles.insert(id.clone(), title.clone());
-                            let _ = events.send(SwarmEventKind::ToolCall { id, title, status: "in_progress".into() });
+                            let _ = events.send(SwarmEventKind::ToolCall {
+                                id,
+                                title,
+                                status: "in_progress".into(),
+                                kind: None,
+                                target,
+                            });
                         }
                         _ => {}
                     }
@@ -311,8 +319,10 @@ impl ClaudeTurn {
                     let id = block.get("tool_use_id").and_then(Value::as_str).unwrap_or_default().to_owned();
                     let failed = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                     let title = self.tool_titles.get(&id).cloned().unwrap_or_default();
+                    let target = bounded_target_summary(&title);
                     let status = if failed { "failed" } else { "completed" };
-                    let _ = events.send(SwarmEventKind::ToolCall { id, title, status: status.into() });
+                    let _ =
+                        events.send(SwarmEventKind::ToolCall { id, title, status: status.into(), kind: None, target });
                 }
             }
             "result" => self.result = Some(event.clone()),

@@ -50,6 +50,9 @@ pub enum HarnessEntry {
         /// Program (default `codex`).
         #[serde(default)]
         program: Option<String>,
+        /// Extra `exec` options forwarded to the Codex CLI driver.
+        #[serde(default)]
+        extra_args: Vec<String>,
     },
     /// Claude Code CLI (BYOK).
     ClaudeCode {
@@ -459,8 +462,11 @@ pub fn register_cli_driver(reg: &mut HarnessRegistry, entry: &HarnessEntry) -> R
             acp_cfg.allowed_read_subpaths = allowed_read_subpaths.clone();
             reg.register(Arc::new(AcpV1Driver::new(acp_cfg)));
         }
-        HarnessEntry::Codex { program } => {
-            let cfg = program.as_ref().map_or_else(CodexConfig::default, |p| CodexConfig::new(p.clone()));
+        HarnessEntry::Codex { program, extra_args } => {
+            let mut cfg = program.as_ref().map_or_else(CodexConfig::default, |p| CodexConfig::new(p.clone()));
+            if !extra_args.is_empty() {
+                cfg = cfg.with_extra_args(extra_args.iter().cloned());
+            }
             reg.register(Arc::new(CodexDriver::new(cfg)));
         }
         HarnessEntry::ClaudeCode { program } => {
@@ -596,5 +602,27 @@ mod tests {
         let mt = ex.model_tiering.expect("model_tiering configured");
         assert!(!mt.catalog.models.is_empty());
         assert_eq!(mt.plan_buckets.len(), 4);
+    }
+
+    #[test]
+    fn codex_entry_forwards_extra_args_without_failing() {
+        let raw = r#"{
+            "harnesses": [{
+                "type": "codex",
+                "program": "/usr/local/bin/codex",
+                "extra_args": ["-c", "web_search=\"live\""]
+            }]
+        }"#;
+        let cfg: DaemonConfig = serde_json::from_str(raw).expect("valid codex config");
+        match &cfg.harnesses[0] {
+            HarnessEntry::Codex { program, extra_args } => {
+                assert_eq!(program.as_deref(), Some("/usr/local/bin/codex"));
+                assert_eq!(extra_args, &["-c", "web_search=\"live\""]);
+            }
+            other => panic!("unexpected harness entry: {other:?}"),
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let reg = cfg.registry(dir.path()).expect("registry builds with codex extra_args");
+        assert!(reg.kinds().iter().any(|k| k.as_wire() == "codex"));
     }
 }

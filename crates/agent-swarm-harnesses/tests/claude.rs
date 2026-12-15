@@ -52,7 +52,7 @@ async fn stream_json_parse_resume_and_cost() {
     assert!(
         events.iter().any(|e| matches!(e, SwarmEventKind::AgentThoughtChunk { text } if text == "considering: recall"))
     );
-    assert!(events.iter().any(|e| matches!(e, SwarmEventKind::ToolCall { id, title, status } if id == "toolu_1" && title == "Read" && status == "in_progress")));
+    assert!(events.iter().any(|e| matches!(e, SwarmEventKind::ToolCall { id, title, status, .. } if id == "toolu_1" && title == "Read" && status == "in_progress")));
     assert!(events.iter().any(
         |e| matches!(e, SwarmEventKind::ToolCall { title, status, .. } if title == "Read" && status == "completed")
     ));

@@ -356,6 +356,21 @@ mod tests {
         assert_eq!(waiter.await.unwrap(), Some(7));
     }
 
+    #[tokio::test]
+    async fn push_with_runs_hook_before_item_is_poppable() {
+        let q = PriorityQueue::new(4);
+        let mut hook_ahead = None;
+        let ahead = q
+            .push_with(2, "first", |pos| {
+                assert!(q.inner.try_lock().is_none(), "queue lock must be held while emitting Queued");
+                hook_ahead = Some(pos);
+            })
+            .unwrap();
+        assert_eq!(ahead, 0);
+        assert_eq!(hook_ahead, Some(0));
+        assert_eq!(q.try_pop(), Some("first"));
+    }
+
     #[test]
     fn per_tenant_wfq_prevents_noisy_tenant_starvation() {
         let q = PriorityQueue::new(32);

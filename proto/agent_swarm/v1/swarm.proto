@@ -407,11 +407,14 @@ message ToolCall {
   string title = 2;
   // pending | in_progress | completed | failed
   string status = 3;
+  optional string kind = 4;
+  optional string target = 5;
 }
 
 message PermissionDecision {
   string tool = 1;
   string decision = 2;
+  optional string tool_call_id = 3;
 }
 
 message UsageUpdate {

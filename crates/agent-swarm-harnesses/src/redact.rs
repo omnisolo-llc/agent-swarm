@@ -137,12 +137,17 @@ pub fn scrub_event_kind(redactor: &LeakRedactor, kind: SwarmEventKind) -> SwarmE
         SwarmEventKind::AgentThoughtChunk { text } => {
             SwarmEventKind::AgentThoughtChunk { text: redactor.redact_owned(text) }
         }
-        SwarmEventKind::ToolCall { id, title, status } => {
-            SwarmEventKind::ToolCall { id, title: redactor.redact_owned(title), status: redactor.redact_owned(status) }
-        }
-        SwarmEventKind::PermissionDecision { tool, decision } => SwarmEventKind::PermissionDecision {
+        SwarmEventKind::ToolCall { id, title, status, kind, target } => SwarmEventKind::ToolCall {
+            id: redactor.redact_owned(id),
+            title: redactor.redact_owned(title),
+            status: redactor.redact_owned(status),
+            kind: kind.map(|k| redactor.redact_owned(k)),
+            target: target.map(|t| redactor.redact_owned(t)),
+        },
+        SwarmEventKind::PermissionDecision { tool, decision, tool_call_id } => SwarmEventKind::PermissionDecision {
             tool: redactor.redact_owned(tool),
             decision: redactor.redact_owned(decision),
+            tool_call_id: tool_call_id.map(|id| redactor.redact_owned(id)),
         },
         SwarmEventKind::QuotaRotated { from_slot, to_slot, reason } => {
             SwarmEventKind::QuotaRotated { from_slot, to_slot, reason: redactor.redact_owned(reason) }

@@ -55,6 +55,12 @@ pub enum SwarmEventKind {
         title: String,
         /// Status (`pending`, `in_progress`, `completed`, `failed`).
         status: String,
+        /// Optional semantic kind (`read`, `search`, `mcp`, `execute`, `edit`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        /// Optional bounded, redacted target summary (`<= 256` bytes).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
     /// A permission request and the governance decision taken.
     PermissionDecision {
@@ -62,6 +68,9 @@ pub enum SwarmEventKind {
         tool: String,
         /// Decision option id (e.g. `allow_once`, `reject_once`).
         decision: String,
+        /// Optional correlated tool call id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
     },
     /// Usage update.
     UsageUpdate {
@@ -173,5 +182,30 @@ mod tests {
         assert_eq!(json["text"], "hi");
         let back: SwarmEvent = serde_json::from_value(json).unwrap();
         assert_eq!(back, b);
+    }
+
+    #[test]
+    fn tool_call_and_permission_decision_deserialize_legacy_and_extended_fields() {
+        let legacy_tc: SwarmEventKind =
+            serde_json::from_str(r#"{"type":"tool_call","id":"c1","title":"read","status":"completed"}"#).unwrap();
+        assert_eq!(
+            legacy_tc,
+            SwarmEventKind::ToolCall {
+                id: "c1".into(),
+                title: "read".into(),
+                status: "completed".into(),
+                kind: None,
+                target: None,
+            }
+        );
+
+        let ext_pd = SwarmEventKind::PermissionDecision {
+            tool: "read_file".into(),
+            decision: "allow_once".into(),
+            tool_call_id: Some("call-9".into()),
+        };
+        let encoded = serde_json::to_value(&ext_pd).unwrap();
+        assert_eq!(encoded["tool_call_id"], "call-9");
+        assert_eq!(serde_json::from_value::<SwarmEventKind>(encoded).unwrap(), ext_pd);
     }
 }

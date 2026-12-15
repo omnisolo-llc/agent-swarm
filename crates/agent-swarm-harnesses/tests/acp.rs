@@ -71,7 +71,7 @@ async fn permission_requests_are_granted_allow_once() {
     let events = drain(&mut rx);
     assert!(events.iter().any(|e| matches!(
         e,
-        SwarmEventKind::PermissionDecision { tool, decision } if tool == "write notes.txt" && decision == "allow_once"
+        SwarmEventKind::PermissionDecision { tool, decision, .. } if tool == "write notes.txt" && decision == "allow_once"
     )));
     let tool_events: Vec<(&str, &str)> = events
         .iter()

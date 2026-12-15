@@ -223,6 +223,8 @@ fn canonical_vectors() -> BTreeMap<String, String> {
                 id: "c1".into(),
                 title: "bash".into(),
                 status: "completed".into(),
+                kind: None,
+                target: None,
             })),
         },
         pb::SwarmEvent {
@@ -233,6 +235,7 @@ fn canonical_vectors() -> BTreeMap<String, String> {
             payload: Some(pb::swarm_event::Payload::PermissionDecision(pb::PermissionDecision {
                 tool: "fs".into(),
                 decision: "allow_once".into(),
+                tool_call_id: None,
             })),
         },
         pb::SwarmEvent {
