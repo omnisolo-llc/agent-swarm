@@ -141,6 +141,8 @@ impl DockerEngineClient {
         let DockerEngineExec { container_id, cmd, env, cwd, timeout } = req;
         let secrets = collect_env_secrets(env);
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(self.timeout_ms).max(100);
+        let mut docker = self.docker.clone();
+        docker.set_timeout(Duration::from_secs(timeout_ms.div_ceil(1000).max(1)));
         let env_list: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let create_opts = CreateExecOptions {
             attach_stdin: Some(false),
@@ -156,7 +158,7 @@ impl DockerEngineClient {
             .run_timed(
                 timeout_ms,
                 &secrets,
-                self.docker.create_exec(container_id, create_opts),
+                docker.create_exec(container_id, create_opts),
                 "docker API exec create failed",
             )
             .await?;
@@ -169,7 +171,7 @@ impl DockerEngineClient {
             .run_timed(
                 timeout_ms,
                 &secrets,
-                self.docker.start_exec(&exec_id, Some(start_opts)),
+                docker.start_exec(&exec_id, Some(start_opts)),
                 "docker API exec start failed",
             )
             .await?;
@@ -205,7 +207,7 @@ impl DockerEngineClient {
         }
 
         let inspect = self
-            .run_timed(timeout_ms, &secrets, self.docker.inspect_exec(&exec_id), "docker API exec inspect failed")
+            .run_timed(timeout_ms, &secrets, docker.inspect_exec(&exec_id), "docker API exec inspect failed")
             .await?;
         let exit_code = inspect
             .exit_code

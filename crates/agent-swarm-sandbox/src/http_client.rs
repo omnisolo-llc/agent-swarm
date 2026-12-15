@@ -29,7 +29,15 @@ pub(crate) enum HttpEndpoint {
 impl HttpEndpoint {
     /// Parse an `http://...`, `tcp://...`, or `unix://...` endpoint string.
     pub(crate) fn parse(raw: &str) -> Result<Self> {
+        if raw.chars().any(char::is_control) {
+            return Err(SwarmError::InvalidRequest("endpoint must not contain control characters".into()));
+        }
         let trimmed = raw.trim();
+        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(SwarmError::InvalidRequest(
+                "endpoint must not contain embedded whitespace or control characters".into(),
+            ));
+        }
         if let Some(rest) = trimmed.strip_prefix("unix://") {
             let path = rest.trim();
             if path.is_empty() {
@@ -125,7 +133,7 @@ pub(crate) async fn http_exchange<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
             .handshake(TokioIo::new(stream))
             .await
             .map_err(|e| SwarmError::Protocol(format!("HTTP/1.1 handshake failed: {e}")))?;
-        let conn_task = tokio::spawn(conn);
+        let _conn_guard = AbortOnDrop(tokio::spawn(conn).abort_handle());
         let resp = sender
             .send_request(req)
             .await
@@ -135,15 +143,27 @@ pub(crate) async fn http_exchange<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
             .collect()
             .await
             .map_err(|e| SwarmError::Protocol(format!("HTTP/1.1 response body error: {e}")))?;
-        conn_task.abort();
         Ok::<_, SwarmError>((status, collected.to_bytes().to_vec()))
     };
 
     tokio::time::timeout(Duration::from_millis(timeout_ms), io).await.map_err(|_| SwarmError::Timeout(timeout_ms))?
 }
 
-/// Append `segment` as a safely percent-encoded single path segment onto a base path.
-pub(crate) fn join_encoded_path(base: &str, segments: &[&str]) -> String {
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Append `segments` as safely percent-encoded single path segments onto a base path.
+pub(crate) fn join_encoded_path(base: &str, segments: &[&str]) -> Result<String> {
+    for seg in segments {
+        if seg.is_empty() || *seg == "." || *seg == ".." {
+            return Err(SwarmError::InvalidRequest(format!("invalid path segment `{seg}`")));
+        }
+    }
     let mut u = Url::parse("http://localhost").expect("static URL is valid");
     u.set_path(base);
     if let Ok(mut ps) = u.path_segments_mut() {
@@ -152,7 +172,7 @@ pub(crate) fn join_encoded_path(base: &str, segments: &[&str]) -> String {
             ps.push(seg);
         }
     }
-    u.path().to_owned()
+    Ok(u.path().to_owned())
 }
 
 #[cfg(test)]
@@ -195,6 +215,47 @@ mod tests {
         assert!(HttpEndpoint::parse("http://docker.local#frag").is_err());
         assert!(HttpEndpoint::parse("http://docker.local\\path").is_err());
         assert!(HttpEndpoint::parse("http://user:pass@docker.local").is_err());
+        assert!(HttpEndpoint::parse("http://127.0.0.1:8001/k8s\r\n-proxy").is_err());
+        assert!(HttpEndpoint::parse("http://127.0.0.1:8001/k8s\t-proxy").is_err());
+        assert!(HttpEndpoint::parse("http://127.0.0.1:8001/k8s -proxy").is_err());
+        assert!(HttpEndpoint::parse("unix:///tmp/docker\n.sock").is_err());
+        assert!(HttpEndpoint::parse("/tmp/docker\r.sock").is_err());
+    }
+
+    #[tokio::test]
+    async fn enforces_16mib_limited_cap_and_aborts_conn_task_on_timeout() {
+        // 1. Streaming > 16 MiB body must fail closed via `Limited`.
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut req_buf = [0u8; 512];
+            let _ = server.read(&mut req_buf).await;
+            let total_len = MAX_RESPONSE_BYTES + 1;
+            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\n\r\n");
+            let _ = server.write_all(hdr.as_bytes()).await;
+            let chunk = vec![b'a'; 64 * 1024];
+            let mut remaining = total_len;
+            while remaining > 0 {
+                let n = remaining.min(chunk.len());
+                if server.write_all(&chunk[..n]).await.is_err() {
+                    break;
+                }
+                remaining -= n;
+            }
+        });
+        let err = http_exchange(client, "GET", "localhost", "/", &[], None, 5_000).await.unwrap_err();
+        assert!(matches!(err, SwarmError::Protocol(_)), "expected Protocol on >16MiB body, got {err:?}");
+
+        // 2. Timeout must drop `AbortOnDrop` and abort `conn_task` immediately (closing peer stream).
+        let (client2, mut server2) = tokio::io::duplex(4096);
+        let peer_eof = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let _ = server2.read(&mut buf).await;
+            // Never send HTTP response; wait for client to drop stream via aborted `conn_task`.
+            tokio::time::timeout(Duration::from_millis(500), server2.read(&mut buf)).await
+        });
+        let timeout_err = http_exchange(client2, "GET", "localhost", "/", &[], None, 30).await.unwrap_err();
+        assert!(matches!(timeout_err, SwarmError::Timeout(30)), "got {timeout_err:?}");
+        assert_eq!(peer_eof.await.unwrap().unwrap().unwrap(), 0);
     }
 
     #[tokio::test]
@@ -227,8 +288,11 @@ mod tests {
     #[test]
     fn encodes_path_segments_safely() {
         assert_eq!(
-            join_encoded_path("/api/v1/namespaces/ns/pods", &["pod/1", "exec"]),
+            join_encoded_path("/api/v1/namespaces/ns/pods", &["pod/1", "exec"]).unwrap(),
             "/api/v1/namespaces/ns/pods/pod%2F1/exec"
         );
+        assert!(join_encoded_path("/api/v1/namespaces", &["", "exec"]).is_err());
+        assert!(join_encoded_path("/api/v1/namespaces", &[".", "exec"]).is_err());
+        assert!(join_encoded_path("/api/v1/namespaces", &["..", "exec"]).is_err());
     }
 }

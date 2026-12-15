@@ -173,3 +173,57 @@ async fn create_rejects_bad_ids_and_tiers_without_kubectl() {
     );
     assert!(pod_is_ready(&json!({"status":{"phase":"Succeeded"}})).is_err());
 }
+
+#[tokio::test]
+async fn k8s_api_validates_paths_and_enforces_response_size_cap() {
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+
+    // 1. `connect` rejects invalid namespace and api_version tokens; `exec_pod` rejects bad pod names.
+    for ns in ["..", "Bad_NS", "ns/sub", ""] {
+        let mut cfg = K8sConfig::on_demand_pods("http://127.0.0.1:8001", ns);
+        cfg.namespace = ns.into();
+        assert!(K8sApiClient::connect(&cfg).is_err(), "expected invalid namespace error for {ns:?}");
+    }
+    for bad_ver in ["../evil", "v1?foo=1", "a/b/c", "agents.x-k8s.io/v1 alpha", ""] {
+        let mut cfg = K8sConfig::on_demand_pods("http://127.0.0.1:8001", "sbx");
+        cfg.sandbox_api_version = bad_ver.into();
+        assert!(K8sApiClient::connect(&cfg).is_err(), "expected invalid sandbox_api_version for {bad_ver:?}");
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(|_req: http::Request<Incoming>| async move {
+                            let big = serde_json::json!({ "exit_code": 0, "stdout": "x".repeat(512), "stderr": "" });
+                            Ok::<_, std::convert::Infallible>(
+                                http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/json")
+                                    .body(http_body_util::Full::new(bytes::Bytes::from(big.to_string())))
+                                    .unwrap(),
+                            )
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let cfg = K8sConfig::on_demand_pods(format!("http://{addr}"), "sbx");
+    let api = K8sApiClient::connect_with_max_response_bytes(&cfg, 128).unwrap();
+    for bad_pod in ["", ".", "..", "pod/1", "pod%2f1", "BadPod"] {
+        assert!(api.exec_pod(bad_pod, &json!({}), 1000, &[]).await.is_err(), "expected pod rejection for {bad_pod:?}");
+    }
+    let big_err = api.exec_pod("pod-1", &json!({}), 2000, &[]).await.unwrap_err();
+    assert!(matches!(big_err, SwarmError::Sandbox(_)), "expected Sandbox error on oversized body, got {big_err:?}");
+    srv.abort();
+}

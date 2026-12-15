@@ -2,21 +2,134 @@
 
 use super::config::{
     K8S_LABEL_CREATED_AT_MS, K8S_LABEL_OWNER_HOST, K8S_LABEL_OWNER_PID, K8S_LABEL_TTL_S, K8sConfig, K8sOwnedObject,
-    K8sSandboxMode, K8sTransport, LiveKind, OwnedMeta, claim_sandbox_name, pod_is_ready,
+    K8sSandboxMode, K8sTransport, LiveKind, OwnedMeta, claim_sandbox_name, is_dns_label, pod_is_ready,
 };
 use crate::env_guard::redact_swarm_error;
-use crate::http_client::{HttpEndpoint, join_encoded_path};
+use crate::http_client::{HttpEndpoint, MAX_RESPONSE_BYTES, join_encoded_path};
 use crate::provider::ExecOutput;
 use agent_swarm_core::{Result, SwarmError};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
-use http::{Request, Uri};
+use http::{Request, Response, Uri};
+use http_body_util::Limited;
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use kube::api::{Api, ApiResource, DeleteParams, DynamicObject, GroupVersionKind, ListParams, PostParams};
+use kube::client::ClientBuilder;
 use kube::{Client, Config};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tower::{Layer, Service};
+
+#[derive(Clone, Copy)]
+struct ResponseLimitLayer {
+    max_bytes: usize,
+}
+
+impl<S> Layer<S> for ResponseLimitLayer {
+    type Service = ResponseLimitService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ResponseLimitService { inner, max_bytes: self.max_bytes }
+    }
+}
+
+#[derive(Clone)]
+struct ResponseLimitService<S> {
+    inner: S,
+    max_bytes: usize,
+}
+
+impl<S, Req, B> Service<Req> for ResponseLimitService<S>
+where
+    S: Service<Req, Response = Response<B>>,
+    S::Future: Send + 'static,
+    B: Send + 'static,
+{
+    type Response = Response<Limited<B>>;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Req) -> Self::Future {
+        let fut = self.inner.call(req);
+        let max_bytes = self.max_bytes;
+        Box::pin(async move { Ok(fut.await?.map(|body| Limited::new(body, max_bytes))) })
+    }
+}
+
+fn build_kube_config(cfg: &K8sConfig, token: Option<&str>) -> Result<Config> {
+    if !is_dns_label(&cfg.namespace) {
+        return Err(SwarmError::InvalidRequest(format!("invalid k8s namespace `{}`", cfg.namespace)));
+    }
+    validate_k8s_api_version(&cfg.sandbox_api_version, "sandbox_api_version")?;
+    validate_k8s_api_version(&cfg.extensions_api_version, "extensions_api_version")?;
+    let K8sTransport::HttpApi { api_server, .. } = &cfg.transport else {
+        return Err(SwarmError::Unsupported("k8s HTTP API transport is not configured".into()));
+    };
+    let (authority, base_path) = match HttpEndpoint::parse(api_server)? {
+        HttpEndpoint::Tcp { authority, base_path } => (authority, base_path),
+        HttpEndpoint::Unix { .. } => {
+            return Err(SwarmError::Unsupported(format!(
+                "k8s HTTP API endpoint `{api_server}` must use http:// or tcp://"
+            )));
+        }
+    };
+    let uri_str = format!("http://{authority}{base_path}");
+    let uri: Uri = uri_str
+        .parse()
+        .map_err(|e| SwarmError::InvalidRequest(format!("invalid k8s api_server `{api_server}`: {e}")))?;
+    let mut config = Config::new(uri);
+    config.default_namespace = cfg.namespace.clone();
+    config.connect_timeout = Some(Duration::from_millis(cfg.cli_timeout_ms));
+    // Per-RPC `self.timed(timeout_ms, ...)` bounds every request (including `exec_pod` with
+    // longer exec timeouts), so leave connector read/write timeouts unset.
+    config.read_timeout = None;
+    config.write_timeout = None;
+    config.default_retry = false;
+    if let Some(tok) = token {
+        let mut hdr = HeaderValue::from_str(&format!("Bearer {tok}"))
+            .map_err(|_| SwarmError::InvalidRequest("k8s bearer token contains invalid HTTP header bytes".into()))?;
+        hdr.set_sensitive(true);
+        config.headers.push((AUTHORIZATION, hdr));
+    }
+    Ok(config)
+}
+
+pub(super) fn validate_k8s_api_version(api_version: &str, label: &str) -> Result<()> {
+    if api_version.is_empty()
+        || api_version.contains("..")
+        || api_version.contains(['?', '#', '\\', '%'])
+        || api_version.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(SwarmError::InvalidRequest(format!("invalid k8s {label} `{api_version}`")));
+    }
+    let valid_token = |s: &str, allow_dot: bool| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || (allow_dot && b == b'.'))
+            && !s.starts_with(['.', '-'])
+            && !s.ends_with(['.', '-'])
+    };
+    match api_version.split_once('/') {
+        Some((group, version)) => {
+            if version.contains('/') || !valid_token(group, true) || !valid_token(version, false) {
+                return Err(SwarmError::InvalidRequest(format!("invalid k8s {label} `{api_version}`")));
+            }
+        }
+        None => {
+            if !valid_token(api_version, false) {
+                return Err(SwarmError::InvalidRequest(format!("invalid k8s {label} `{api_version}`")));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Connected `kube::Client` for `K8sTransport::HttpApi`.
 pub(super) struct K8sApiClient {
@@ -29,16 +142,8 @@ pub(super) struct K8sApiClient {
 
 impl K8sApiClient {
     pub(super) fn connect(cfg: &K8sConfig) -> Result<Option<Self>> {
-        let K8sTransport::HttpApi { api_server, bearer_token_env, exec_wrapper } = &cfg.transport else {
+        let K8sTransport::HttpApi { bearer_token_env, exec_wrapper, .. } = &cfg.transport else {
             return Ok(None);
-        };
-        let (authority, base_path) = match HttpEndpoint::parse(api_server)? {
-            HttpEndpoint::Tcp { authority, base_path } => (authority, base_path),
-            HttpEndpoint::Unix { .. } => {
-                return Err(SwarmError::Unsupported(format!(
-                    "k8s HTTP API endpoint `{api_server}` must use http:// or tcp://"
-                )));
-            }
         };
         let token = match bearer_token_env {
             Some(var) => Some(
@@ -47,28 +152,13 @@ impl K8sApiClient {
             ),
             None => None,
         };
-        let uri_str = format!("http://{authority}{base_path}");
-        let uri: Uri = uri_str
-            .parse()
-            .map_err(|e| SwarmError::InvalidRequest(format!("invalid k8s api_server `{api_server}`: {e}")))?;
-        let mut config = Config::new(uri);
-        config.default_namespace = cfg.namespace.clone();
-        let timeout = Duration::from_millis(cfg.cli_timeout_ms);
-        config.connect_timeout = Some(timeout);
-        config.read_timeout = Some(timeout);
-        config.write_timeout = Some(timeout);
-        config.default_retry = false;
-        if let Some(tok) = token.as_deref() {
-            let mut hdr = HeaderValue::from_str(&format!("Bearer {tok}")).map_err(|_| {
-                SwarmError::InvalidRequest("k8s bearer token contains invalid HTTP header bytes".into())
+        let config = build_kube_config(cfg, token.as_deref())?;
+        let client = ClientBuilder::try_from(config)
+            .map(|b| b.with_layer(&ResponseLimitLayer { max_bytes: MAX_RESPONSE_BYTES }).build())
+            .map_err(|e| {
+                let secrets: Vec<String> = token.iter().cloned().collect();
+                redact_swarm_error(SwarmError::Sandbox(format!("failed to construct k8s client: {e}")), &secrets)
             })?;
-            hdr.set_sensitive(true);
-            config.headers.push((AUTHORIZATION, hdr));
-        }
-        let client = Client::try_from(config).map_err(|e| {
-            let secrets: Vec<String> = token.iter().cloned().collect();
-            redact_swarm_error(SwarmError::Sandbox(format!("failed to construct k8s client: {e}")), &secrets)
-        })?;
         Ok(Some(Self {
             client,
             namespace: cfg.namespace.clone(),
@@ -76,6 +166,21 @@ impl K8sApiClient {
             token,
             has_exec_wrapper: exec_wrapper.is_some(),
         }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn connect_with_max_response_bytes(cfg: &K8sConfig, max_response_bytes: usize) -> Result<Self> {
+        let config = build_kube_config(cfg, None)?;
+        let client = ClientBuilder::try_from(config)
+            .map(|b| b.with_layer(&ResponseLimitLayer { max_bytes: max_response_bytes }).build())
+            .map_err(|e| SwarmError::Sandbox(format!("failed to construct k8s client: {e}")))?;
+        Ok(Self {
+            client,
+            namespace: cfg.namespace.clone(),
+            timeout_ms: cfg.cli_timeout_ms,
+            token: None,
+            has_exec_wrapper: false,
+        })
     }
 
     fn all_secrets(&self, extra: &[String]) -> Vec<String> {
@@ -259,7 +364,10 @@ impl K8sApiClient {
         timeout_ms: u64,
         secrets: &[String],
     ) -> Result<ExecOutput> {
-        let path = join_encoded_path("/api/v1/namespaces", &[&self.namespace, "pods", pod, "exec"]);
+        if !is_dns_label(pod) {
+            return Err(SwarmError::InvalidRequest(format!("invalid k8s pod name `{pod}`")));
+        }
+        let path = join_encoded_path("/api/v1/namespaces", &[&self.namespace, "pods", pod, "exec"])?;
         let payload = serde_json::to_vec(body)?;
         let req = Request::post(path)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))

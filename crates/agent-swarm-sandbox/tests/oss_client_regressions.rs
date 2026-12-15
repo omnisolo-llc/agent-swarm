@@ -49,6 +49,7 @@ struct DockerLoopbackState {
     exec_exit_code: i64,
     next_delete_404: bool,
     fail_exec_create_with: Option<String>,
+    exec_create_delay_ms: u64,
 }
 
 async fn handle_docker_req(
@@ -101,7 +102,14 @@ async fn handle_docker_req(
             json_resp(StatusCode::OK, Value::Array(rows))
         }
         ("POST", "/v1.45/containers/cid-1/exec") => {
-            if let Some(msg) = st.lock().unwrap().fail_exec_create_with.take() {
+            let (fail_msg, delay_ms) = {
+                let mut g = st.lock().unwrap();
+                (g.fail_exec_create_with.take(), g.exec_create_delay_ms)
+            };
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            if let Some(msg) = fail_msg {
                 json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({ "message": msg }))
             } else {
                 json_resp(StatusCode::CREATED, json!({ "Id": "exec-1" }))
@@ -194,6 +202,15 @@ async fn docker_bollard_supports_unix_socket_demux_lifecycle_and_validation() {
     p.reset_slot(&h).await.unwrap();
     p.destroy(&h).await.unwrap();
 
+    // Exec timeout > cli_timeout_ms (e.g. 2500ms exec with 100ms cli_timeout_ms -> 1s client_timeout) must NOT abort at 1s.
+    let mut slow_cfg = DockerConfig::on_demand(format!("unix://{}", sock.display()), "agent-llm-net");
+    slow_cfg.cli_timeout_ms = 100;
+    let slow_p = DockerProvider::new(slow_cfg);
+    st.lock().unwrap().exec_create_delay_ms = 1200;
+    let slow_out = slow_p.exec(&h, ProcessSpec::new("/bin/sh"), Duration::from_millis(2500)).await.unwrap();
+    assert_eq!(slow_out.exit_code, 7);
+    st.lock().unwrap().exec_create_delay_ms = 0;
+
     // Idempotent 404 destroy.
     st.lock().unwrap().next_delete_404 = true;
     p.destroy(&h).await.unwrap();
@@ -227,6 +244,7 @@ struct K8sLoopbackState {
     np_conflict_once: bool,
     claim_polls: usize,
     fail_exec_with: Option<String>,
+    exec_delay_ms: u64,
 }
 
 async fn handle_k8s_req(
@@ -304,7 +322,14 @@ async fn handle_k8s_req(
             json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "bound-pod-1" }, "status": { "phase": "Running", "conditions": [{ "type": "Ready", "status": "True" }] } }),
         ),
         ("POST", "/api/v1/namespaces/sbx/pods/bound-pod-1/exec") => {
-            if let Some(msg) = st.lock().unwrap().fail_exec_with.take() {
+            let (fail_msg, delay_ms) = {
+                let mut g = st.lock().unwrap();
+                (g.fail_exec_with.take(), g.exec_delay_ms)
+            };
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            if let Some(msg) = fail_msg {
                 json_resp(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({ "status": "Failure", "code": 500, "message": msg }),
@@ -375,6 +400,9 @@ async fn k8s_kube_client_handles_crds_claims_bearer_redaction_and_base_path() {
 
     // Claim mode polls until bound, waits for Pod readiness, executes with base_path intact, and redacts bearer token on error.
     cfg.mode = K8sSandboxMode::Claim { template: "coder".into() };
+    let mut slow_cfg = cfg.clone();
+    slow_cfg.cli_timeout_ms = 100;
+    let slow_claimer = K8sAgentSandboxProvider::new(slow_cfg);
     let claimer = K8sAgentSandboxProvider::new(cfg);
     let hc = claimer
         .create(&SandboxSpec {
@@ -387,6 +415,12 @@ async fn k8s_kube_client_handles_crds_claims_bearer_redaction_and_base_path() {
     assert_eq!(hc.native_id.as_deref(), Some("bound-pod-1"));
     let ex = claimer.exec(&hc, ProcessSpec::new("true"), Duration::from_secs(5)).await.unwrap();
     assert_eq!(ex.stdout, "ok");
+
+    // Exec timeout > cli_timeout_ms (2000ms exec with 100ms cli_timeout_ms) must NOT be cut off by connector read_timeout.
+    st.lock().unwrap().exec_delay_ms = 300;
+    let slow_ex = slow_claimer.exec(&hc, ProcessSpec::new("true"), Duration::from_millis(2000)).await.unwrap();
+    assert_eq!(slow_ex.stdout, "ok");
+    st.lock().unwrap().exec_delay_ms = 0;
 
     st.lock().unwrap().fail_exec_with = Some(format!("rejected token {bearer_canary}"));
     let err = claimer.exec(&hc, ProcessSpec::new("true"), Duration::from_secs(5)).await.unwrap_err();
