@@ -1,7 +1,7 @@
 # @omnisolo/agent-swarm
 
 Zero-dependency TypeScript Protobuf client for
-[agent-swarm](https://github.com/omnisolo-llc/agent-swarm)'s `agent-swarmd`
+[agent-swarm](https://github.com/omnisolo-llc/omni-agent-swarm)'s `agent-swarmd`
 HTTP/Protobuf API (`application/x-protobuf` with JSON/SSE compatibility). ESM,
 strict types, global `fetch` + built-in Protobuf and streaming SSE parsers.
 Licensed under `Apache-2.0`. Node >= 20.3 (or any runtime with `fetch`,

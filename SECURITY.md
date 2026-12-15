@@ -15,7 +15,7 @@
 
 Report security issues privately via GitHub's private vulnerability reporting
 flow (**Security -> Advisories -> Report a vulnerability** on
-`https://github.com/omnisolo-llc/agent-swarm/security/advisories/new`).
+`https://github.com/omnisolo-llc/omni-agent-swarm/security/advisories/new`).
 
 Please include:
 

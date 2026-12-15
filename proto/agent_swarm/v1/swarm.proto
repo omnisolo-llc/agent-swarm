@@ -19,7 +19,7 @@ package agent_swarm.v1;
 
 option java_multiple_files = true;
 option java_package = "dev.omnisolo.agentswarm.v1";
-option go_package = "github.com/omnisolo-llc/agent-swarm/gen/go/agent_swarm/v1;agentswarmv1";
+option go_package = "github.com/omnisolo-llc/omni-agent-swarm/gen/go/agent_swarm/v1;agentswarmv1";
 
 // ---------------------------------------------------------------------------
 // Enums

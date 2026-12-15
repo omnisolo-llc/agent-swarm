@@ -33,5 +33,5 @@ vendors' own terms (bring your own key / license).
 ## Contact
 
 Questions about trademark use: open an issue at
-<https://github.com/omnisolo-llc/agent-swarm/issues> with the label
+<https://github.com/omnisolo-llc/omni-agent-swarm/issues> with the label
 `trademark`.
