@@ -1069,11 +1069,14 @@ export function encodeSwarmEvent(ev: SwarmEvent): Uint8Array {
       sub.stringField(1, ev.id);
       sub.stringField(2, ev.title);
       sub.stringField(3, ev.status);
+      if (ev.kind !== undefined) sub.stringField(4, ev.kind, true);
+      if (ev.target !== undefined) sub.stringField(5, ev.target, true);
       w.bytesField(15, sub.finish(), true);
       break;
     case "permission_decision":
       sub.stringField(1, ev.tool);
       sub.stringField(2, ev.decision);
+      if (ev.tool_call_id !== undefined) sub.stringField(3, ev.tool_call_id, true);
       w.bytesField(16, sub.finish(), true);
       break;
     case "usage_update":
@@ -1152,20 +1155,38 @@ export function decodeSwarmEvent(buf: Uint8Array): SwarmEvent {
       let id = "";
       let title = "";
       let status = "";
+      let kind: string | undefined;
+      let target: string | undefined;
       for (const sf of iterFields(expectBytes(f))) {
         if (sf.fieldNo === 1) id = decodeStr(sf);
         else if (sf.fieldNo === 2) title = decodeStr(sf);
         else if (sf.fieldNo === 3) status = decodeStr(sf);
+        else if (sf.fieldNo === 4) kind = decodeStr(sf);
+        else if (sf.fieldNo === 5) target = decodeStr(sf);
       }
-      Object.assign(header, { type: "tool_call", id, title, status });
+      Object.assign(header, {
+        type: "tool_call",
+        id,
+        title,
+        status,
+        ...(kind !== undefined ? { kind } : {}),
+        ...(target !== undefined ? { target } : {}),
+      });
     } else if (f.fieldNo === 16) {
       let tool = "";
       let decision = "";
+      let tool_call_id: string | undefined;
       for (const sf of iterFields(expectBytes(f))) {
         if (sf.fieldNo === 1) tool = decodeStr(sf);
         else if (sf.fieldNo === 2) decision = decodeStr(sf);
+        else if (sf.fieldNo === 3) tool_call_id = decodeStr(sf);
       }
-      Object.assign(header, { type: "permission_decision", tool, decision });
+      Object.assign(header, {
+        type: "permission_decision",
+        tool,
+        decision,
+        ...(tool_call_id !== undefined ? { tool_call_id } : {}),
+      });
     } else if (f.fieldNo === 17) {
       let usage = decodeUsage(new Uint8Array(0));
       for (const sf of iterFields(expectBytes(f))) if (sf.fieldNo === 1) usage = decodeUsage(expectBytes(sf));

@@ -308,6 +308,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/tasks", post(submit_task))
         .route("/v1/tasks/{id}", get(get_task))
         .route("/v1/tasks/{id}/events", get(task_events))
+        .route("/v1/tasks/{id}/trajectory", get(get_task_trajectory))
         .route("/v1/tasks/{id}/cancel", post(cancel_task))
         .route("/v1/sessions/{id}/cancel", post(cancel_session))
         .route("/v1/sessions/{id}/capsule", get(export_capsule))
@@ -457,6 +458,30 @@ async fn get_task(State(state): State<AppState>, Path(id): Path<String>, headers
         WireFormat::Protobuf => pb_response(StatusCode::OK, &proto::task_snapshot_to_pb(&snap)),
         WireFormat::Json => Json(snap).into_response(),
     })
+}
+
+async fn get_task_trajectory(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Response, ApiError> {
+    let task_id = TaskId::new(id.clone());
+    let snap = state
+        .orchestrator
+        .task(&task_id)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "TASK_NOT_FOUND", format!("task `{id}` not found")))?;
+    let replay = state.orchestrator.subscribe(&task_id, 0).map(|(events, _rx)| events).unwrap_or_default();
+    let mut doc = agent_swarm_core::project_trajectory(
+        &replay,
+        snap.result.as_ref(),
+        agent_swarm_core::TrajectoryProjectionOptions::default(),
+    );
+    if doc.task_id.is_empty() {
+        doc.task_id = id;
+    }
+    if doc.session_id.is_none() {
+        doc.session_id = snap.session_id.map(|s| s.as_str().to_owned());
+    }
+    Ok(Json(doc).into_response())
 }
 
 #[derive(Debug, Deserialize)]

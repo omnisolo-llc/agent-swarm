@@ -217,8 +217,8 @@ export type SwarmEventPayload =
   | { type: "session_started"; session_id: string; reused: boolean }
   | { type: "agent_message_chunk"; text: string }
   | { type: "agent_thought_chunk"; text: string }
-  | { type: "tool_call"; id: string; title: string; status: string }
-  | { type: "permission_decision"; tool: string; decision: string }
+  | { type: "tool_call"; id: string; title: string; status: string; kind?: string; target?: string }
+  | { type: "permission_decision"; tool: string; decision: string; tool_call_id?: string }
   | { type: "usage_update"; usage: Usage }
   | { type: "quota_rotated"; from_slot: string; to_slot: string; reason: string }
   | { type: "harness_fallback"; from: HarnessKind; to: HarnessKind; reason: string }

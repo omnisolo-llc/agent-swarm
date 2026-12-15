@@ -326,8 +326,11 @@ class SwarmEvent(TypedDict, total=False):
     id: str
     title: str
     status: str
+    kind: Optional[str]
+    target: Optional[str]
     tool: str
     decision: str
+    tool_call_id: Optional[str]
     usage: Usage
     from_slot: str
     to_slot: str

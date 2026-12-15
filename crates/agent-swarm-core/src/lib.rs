@@ -32,6 +32,7 @@ pub mod redact;
 pub mod sandbox;
 pub mod task;
 pub mod time;
+pub mod trajectory;
 pub mod worktree;
 pub mod worktree_batch;
 
@@ -83,6 +84,10 @@ pub use sandbox::{
 };
 pub use task::{PayerMode, TaskRequest, TaskResult, TaskStatus, Usage};
 pub use time::now_ms;
+pub use trajectory::{
+    DEFAULT_MAX_ENTRIES, DEFAULT_MAX_ENTRY_BYTES, DEFAULT_MAX_TEXT_BYTES, PermissionOutcome, TRAJECTORY_SCHEMA_VERSION,
+    TrajectoryDocument, TrajectoryEntry, TrajectoryProjectionOptions, TrajectorySummary, project_trajectory,
+};
 pub use worktree::{
     ProvisionedWorktree, SparseCheckoutMode, WorktreeConfig, WorktreeLocationMode, is_sensitive_worktree_include,
     resolve_worktree_path, sanitize_worktree_component, validate_worktree_include_path,

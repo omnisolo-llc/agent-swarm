@@ -500,4 +500,32 @@ describe("TypeScript Proto3 Wire Codec", () => {
     expect(encodeTaskResult(resZeroTools)).toEqual(encodeTaskResult(baseRes));
     expect(decodeTaskResult(encodeTaskResult(resZeroTools))).toEqual(baseRes);
   });
+
+  it("round-trips ToolCall kind/target and PermissionDecision tool_call_id", () => {
+    const tc = {
+      seq: 3,
+      task_id: "tsk_1",
+      session_id: "ses_1",
+      ts_ms: 1700000000000,
+      type: "tool_call" as const,
+      id: "tc_42",
+      title: "web_search",
+      status: "completed",
+      kind: "search",
+      target: "NVDA",
+    };
+    expect(decodeSwarmEvent(encodeSwarmEvent(tc))).toEqual(tc);
+
+    const perm = {
+      seq: 4,
+      task_id: "tsk_1",
+      session_id: "ses_1",
+      ts_ms: 1700000000001,
+      type: "permission_decision" as const,
+      tool: "web_search",
+      decision: "allow_once",
+      tool_call_id: "tc_42",
+    };
+    expect(decodeSwarmEvent(encodeSwarmEvent(perm))).toEqual(perm);
+  });
 });

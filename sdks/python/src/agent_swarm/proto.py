@@ -1020,10 +1020,16 @@ def encode_swarm_event(ev: Mapping[str, Any]) -> bytes:
         _emit_string_field(sub, 1, str(ev.get("id", "")))
         _emit_string_field(sub, 2, str(ev.get("title", "")))
         _emit_string_field(sub, 3, str(ev.get("status", "")))
+        if ev.get("kind") is not None:
+            _emit_string_field(sub, 4, str(ev["kind"]), force=True)
+        if ev.get("target") is not None:
+            _emit_string_field(sub, 5, str(ev["target"]), force=True)
         _emit_bytes_field(out, 15, bytes(sub), force=True)
     elif ev_type == "permission_decision":
         _emit_string_field(sub, 1, str(ev.get("tool", "")))
         _emit_string_field(sub, 2, str(ev.get("decision", "")))
+        if ev.get("tool_call_id") is not None:
+            _emit_string_field(sub, 3, str(ev["tool_call_id"]), force=True)
         _emit_bytes_field(out, 16, bytes(sub), force=True)
     elif ev_type == "usage_update":
         if ev.get("usage") is not None:
@@ -1109,6 +1115,8 @@ def decode_swarm_event(buf: bytes) -> Dict[str, Any]:
             ev["text"] = text
         elif fn == 15:
             tid, title, status = "", "", ""
+            tc_kind: Optional[str] = None
+            tc_target: Optional[str] = None
             for sfn, swt, sval in _iter_fields(_expect_bytes(wt, val)):
                 if sfn == 1:
                     tid = _decode_str(swt, sval)
@@ -1116,15 +1124,30 @@ def decode_swarm_event(buf: bytes) -> Dict[str, Any]:
                     title = _decode_str(swt, sval)
                 elif sfn == 3:
                     status = _decode_str(swt, sval)
-            ev.update({"type": "tool_call", "id": tid, "title": title, "status": status})
+                elif sfn == 4:
+                    tc_kind = _decode_str(swt, sval)
+                elif sfn == 5:
+                    tc_target = _decode_str(swt, sval)
+            tc_obj: dict[str, object] = {"type": "tool_call", "id": tid, "title": title, "status": status}
+            if tc_kind is not None:
+                tc_obj["kind"] = tc_kind
+            if tc_target is not None:
+                tc_obj["target"] = tc_target
+            ev.update(tc_obj)
         elif fn == 16:
             tool, decision = "", ""
+            perm_tc_id: Optional[str] = None
             for sfn, swt, sval in _iter_fields(_expect_bytes(wt, val)):
                 if sfn == 1:
                     tool = _decode_str(swt, sval)
                 elif sfn == 2:
                     decision = _decode_str(swt, sval)
-            ev.update({"type": "permission_decision", "tool": tool, "decision": decision})
+                elif sfn == 3:
+                    perm_tc_id = _decode_str(swt, sval)
+            perm_obj: dict[str, object] = {"type": "permission_decision", "tool": tool, "decision": decision}
+            if perm_tc_id is not None:
+                perm_obj["tool_call_id"] = perm_tc_id
+            ev.update(perm_obj)
         elif fn == 17:
             usage = decode_usage(b"")
             for sfn, swt, sval in _iter_fields(_expect_bytes(wt, val)):
