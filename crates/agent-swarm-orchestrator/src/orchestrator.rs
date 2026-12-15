@@ -1297,7 +1297,12 @@ impl SwarmOrchestrator {
         {
             let pressure = LocalPressure::from_pool_status(&self.pool_status());
             if matches!(burst.evaluate(&pressure), BurstDecision::OffloadRemote { .. }) {
-                match burst.dispatch(req.clone(), &pressure).await {
+                let dispatched = tokio::select! {
+                    biased;
+                    _ = record.cancel.cancelled() => Err(SwarmError::Cancelled),
+                    res = burst.dispatch(req.clone(), &pressure) => res,
+                };
+                match dispatched {
                     Ok(BurstDispatchOutcome::Offloaded { mut result, .. }) => {
                         result.task_id = req.task_id.clone();
                         self.metrics.inc_counter("agent_swarm_burst_offloads_total", &[], 1);

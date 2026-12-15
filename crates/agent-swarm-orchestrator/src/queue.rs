@@ -67,10 +67,10 @@ impl<T> TenantBucket<T> {
         let step_ms = aging_step.as_millis().max(1) as u64;
         let entries: Vec<Entry<T>> = std::mem::take(&mut self.heap).into_vec();
         let mut best_idx = 0usize;
-        let mut best_key = (i64::MIN, ReverseSeq(u64::MAX));
+        let mut best_key = (i64::MIN, std::cmp::Reverse(u64::MAX));
         for (idx, e) in entries.iter().enumerate() {
             let age_boost = (now.saturating_duration_since(e.enqueued_at).as_millis() as u64 / step_ms) as i64;
-            let key = (i64::from(e.priority).saturating_add(age_boost), ReverseSeq(e.seq));
+            let key = (i64::from(e.priority).saturating_add(age_boost), std::cmp::Reverse(e.seq));
             if idx == 0 || key > best_key {
                 best_key = key;
                 best_idx = idx;
@@ -95,9 +95,6 @@ impl<T> TenantBucket<T> {
         chosen
     }
 }
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct ReverseSeq(u64);
 
 struct Inner<T> {
     tenants: HashMap<String, TenantBucket<T>>,
@@ -250,6 +247,8 @@ impl<T> PriorityQueue<T> {
     pub async fn pop(&self) -> Option<T> {
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let mut inner = self.inner.lock();
                 if let Some(item) = Self::pop_locked(&mut inner) {
@@ -383,5 +382,15 @@ mod tests {
         // `aged-low` gained >= 5 age steps (effective 5 > 2), so it runs first.
         assert_eq!(q.try_pop(), Some("aged-low"));
         assert_eq!(q.try_pop(), Some("fresh-high"));
+    }
+
+    #[test]
+    fn mixed_priority_fifo_tie_break_within_tenant() {
+        let q = PriorityQueue::new(16).with_aging_step(Duration::from_secs(60));
+        q.push(5, "a").unwrap();
+        q.push(5, "b").unwrap();
+        q.push(0, "c").unwrap();
+        let popped: Vec<_> = std::iter::from_fn(|| q.try_pop()).collect();
+        assert_eq!(popped, vec!["a", "b", "c"]);
     }
 }
