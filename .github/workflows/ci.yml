@@ -24,6 +24,17 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --locked
 
+  msrv:
+    name: msrv
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install protobuf-compiler
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+      # Keep in sync with `rust-version` in the root Cargo.toml.
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: cargo check --workspace --all-targets --locked
+
   egress-guard-c:
     name: egress-guard-c
     runs-on: ubuntu-latest

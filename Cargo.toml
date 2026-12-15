@@ -18,7 +18,7 @@ exclude = []
 [workspace.package]
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 license = "Apache-2.0"
 authors = ["OmniSolo LLC and agent-swarm contributors"]
 repository = "https://github.com/omnisolo-llc/omni-agent-swarm"
@@ -89,6 +89,9 @@ unsafe_op_in_unsafe_fn = "deny"
 [workspace.lints.clippy]
 dbg_macro = "warn"
 todo = "warn"
+# The accurate 1.95 MSRV makes `collapsible_if` start suggesting let-chains across ~40
+# existing files; adopt that style rewrite separately from the MSRV alignment.
+collapsible_if = "allow"
 
 [profile.release]
 lto = "thin"
