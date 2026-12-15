@@ -65,7 +65,7 @@ cargo test --workspace -j 16
 cargo deny check
 ```
 
-- Edition 2024, MSRV `1.85` (see root `Cargo.toml`).
+- Edition 2024, MSRV `1.95` (see root `Cargo.toml`; guarded by `crates/agent-swarm-core/tests/workspace_msrv.rs` and the `msrv` CI job).
 - Keep `cargo` jobs `<= 16`.
 - Non-Rust SDKs (`sdks/python`, `sdks/ts`) are thin Protobuf wire adapters over `proto/agent_swarm/v1/swarm.proto`.
 - Tests must be hermetic: no network, no real third-party agent binaries.
