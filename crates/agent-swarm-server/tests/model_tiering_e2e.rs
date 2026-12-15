@@ -4,7 +4,7 @@
 
 use agent_swarm_core::{HarnessKind, PayerMode};
 use agent_swarm_orchestrator::{OrchestratorModeConfig, TieredTaskDispatcher};
-use agent_swarm_quota::{ModelCatalog, PlanQuotaBucket};
+use agent_swarm_quota::{ModelCatalog, ModelSpec, PlanQuotaBucket, TierScoreThresholds};
 use agent_swarm_server::config::{DaemonConfig, ModelTieringConfig};
 use agent_swarm_server::{AppState, router};
 use serde_json::{Value, json};
@@ -13,14 +13,155 @@ use std::time::Duration;
 
 const TOKEN: &str = "0123456789abcdef-tiering-test-token";
 
+fn sample_neutral_catalog() -> ModelCatalog {
+    ModelCatalog {
+        source: "operator-test-catalog".into(),
+        thresholds: TierScoreThresholds::default(),
+        models: vec![
+            ModelSpec {
+                model_id: "model-n-xhigh".into(),
+                family: "family-gamma".into(),
+                aliases: vec![],
+                intelligence_score: 62.0,
+                input_usd_per_m: 3.00,
+                output_usd_per_m: 15.00,
+                est_cost_per_task_usd: Some(6.44),
+                tier_override: None,
+                reasoning_effort: Some("xhigh".into()),
+            },
+            ModelSpec {
+                model_id: "model-a-xhigh".into(),
+                family: "family-alpha".into(),
+                aliases: vec![],
+                intelligence_score: 64.0,
+                input_usd_per_m: 8.00,
+                output_usd_per_m: 40.00,
+                est_cost_per_task_usd: Some(6.13),
+                tier_override: None,
+                reasoning_effort: Some("xhigh".into()),
+            },
+            ModelSpec {
+                model_id: "model-s-high".into(),
+                family: "family-alpha".into(),
+                aliases: vec![],
+                intelligence_score: 52.0,
+                input_usd_per_m: 1.75,
+                output_usd_per_m: 10.00,
+                est_cost_per_task_usd: Some(2.40),
+                tier_override: None,
+                reasoning_effort: Some("high".into()),
+            },
+            ModelSpec {
+                model_id: "model-n-high".into(),
+                family: "family-gamma".into(),
+                aliases: vec![],
+                intelligence_score: 58.0,
+                input_usd_per_m: 3.00,
+                output_usd_per_m: 15.00,
+                est_cost_per_task_usd: Some(3.80),
+                tier_override: None,
+                reasoning_effort: Some("high".into()),
+            },
+            ModelSpec {
+                model_id: "model-o-max".into(),
+                family: "family-beta".into(),
+                aliases: vec![],
+                intelligence_score: 59.0,
+                input_usd_per_m: 4.00,
+                output_usd_per_m: 20.00,
+                est_cost_per_task_usd: Some(10.04),
+                tier_override: None,
+                reasoning_effort: Some("max".into()),
+            },
+            ModelSpec {
+                model_id: "model-a-high".into(),
+                family: "family-alpha".into(),
+                aliases: vec![],
+                intelligence_score: 59.0,
+                input_usd_per_m: 8.00,
+                output_usd_per_m: 40.00,
+                est_cost_per_task_usd: Some(4.10),
+                tier_override: None,
+                reasoning_effort: Some("high".into()),
+            },
+            ModelSpec {
+                model_id: "model-h-high".into(),
+                family: "family-gamma".into(),
+                aliases: vec![],
+                intelligence_score: 46.0,
+                input_usd_per_m: 0.75,
+                output_usd_per_m: 3.50,
+                est_cost_per_task_usd: Some(0.95),
+                tier_override: None,
+                reasoning_effort: Some("high".into()),
+            },
+            ModelSpec {
+                model_id: "model-s-medium".into(),
+                family: "family-alpha".into(),
+                aliases: vec![],
+                intelligence_score: 45.0,
+                input_usd_per_m: 1.75,
+                output_usd_per_m: 10.00,
+                est_cost_per_task_usd: Some(1.40),
+                tier_override: None,
+                reasoning_effort: Some("medium".into()),
+            },
+            ModelSpec {
+                model_id: "model-n-medium".into(),
+                family: "family-gamma".into(),
+                aliases: vec![],
+                intelligence_score: 49.0,
+                input_usd_per_m: 3.00,
+                output_usd_per_m: 15.00,
+                est_cost_per_task_usd: Some(2.10),
+                tier_override: None,
+                reasoning_effort: Some("medium".into()),
+            },
+            ModelSpec {
+                model_id: "model-o-medium".into(),
+                family: "family-beta".into(),
+                aliases: vec![],
+                intelligence_score: 48.0,
+                input_usd_per_m: 4.00,
+                output_usd_per_m: 20.00,
+                est_cost_per_task_usd: Some(4.80),
+                tier_override: None,
+                reasoning_effort: Some("medium".into()),
+            },
+            ModelSpec {
+                model_id: "model-l-max".into(),
+                family: "family-alpha".into(),
+                aliases: vec![],
+                intelligence_score: 28.0,
+                input_usd_per_m: 0.25,
+                output_usd_per_m: 1.50,
+                est_cost_per_task_usd: Some(0.18),
+                tier_override: None,
+                reasoning_effort: Some("max".into()),
+            },
+            ModelSpec {
+                model_id: "model-h-low".into(),
+                family: "family-gamma".into(),
+                aliases: vec![],
+                intelligence_score: 32.0,
+                input_usd_per_m: 0.75,
+                output_usd_per_m: 3.50,
+                est_cost_per_task_usd: Some(0.32),
+                tier_override: None,
+                reasoning_effort: Some("low".into()),
+            },
+        ],
+    }
+}
+
 fn sample_plan_buckets(now_ms: u64) -> Vec<PlanQuotaBucket> {
     vec![
         PlanQuotaBucket {
             plan_id: "plan-alpha".into(),
-            bucket_id: "opus".into(),
+            bucket_id: "bucket-beta".into(),
             harness: HarnessKind::AcpV1,
             payer: PayerMode::NativeSubscription,
-            models: vec!["claude-opus-5.5-max".into(), "claude-opus-5.5-medium".into()],
+            models: vec!["model-o-max".into(), "model-o-medium".into()],
             remaining_pct: 60.0,
             reset_at_epoch_ms: Some(now_ms + 3 * 3_600_000),
             window_duration_ms: Some(5 * 3_600_000),
@@ -32,10 +173,10 @@ fn sample_plan_buckets(now_ms: u64) -> Vec<PlanQuotaBucket> {
         },
         PlanQuotaBucket {
             plan_id: "plan-alpha".into(),
-            bucket_id: "neon".into(),
+            bucket_id: "bucket-gamma-1".into(),
             harness: HarnessKind::AcpV1,
             payer: PayerMode::NativeSubscription,
-            models: vec!["gemini-4-neon-xhigh".into(), "gemini-4-neon-high".into(), "gemini-4-neon-medium".into()],
+            models: vec!["model-n-xhigh".into(), "model-n-high".into(), "model-n-medium".into()],
             remaining_pct: 55.0,
             reset_at_epoch_ms: Some(now_ms + 4 * 3_600_000),
             window_duration_ms: Some(5 * 3_600_000),
@@ -47,10 +188,10 @@ fn sample_plan_buckets(now_ms: u64) -> Vec<PlanQuotaBucket> {
         },
         PlanQuotaBucket {
             plan_id: "plan-alpha".into(),
-            bucket_id: "hydrogen".into(),
+            bucket_id: "bucket-gamma-2".into(),
             harness: HarnessKind::AcpV1,
             payer: PayerMode::NativeSubscription,
-            models: vec!["gemini-4-hydrogen-high".into(), "gemini-4-hydrogen-low".into()],
+            models: vec!["model-h-high".into(), "model-h-low".into()],
             remaining_pct: 90.0,
             reset_at_epoch_ms: Some(now_ms + 4 * 3_600_000),
             window_duration_ms: Some(5 * 3_600_000),
@@ -61,16 +202,16 @@ fn sample_plan_buckets(now_ms: u64) -> Vec<PlanQuotaBucket> {
             cost_multiplier: 1.0,
         },
         PlanQuotaBucket {
-            plan_id: "codex-plan".into(),
-            bucket_id: "codex-shared".into(),
+            plan_id: "plan-shared".into(),
+            bucket_id: "bucket-shared".into(),
             harness: HarnessKind::Codex,
             payer: PayerMode::NativeSubscription,
             models: vec![
-                "gpt-6.3-astra-xhigh".into(),
-                "gpt-6.3-astra-high".into(),
-                "gpt-6.2-sol-high".into(),
-                "gpt-6.2-sol-medium".into(),
-                "gpt-6-luna-max".into(),
+                "model-a-xhigh".into(),
+                "model-a-high".into(),
+                "model-s-high".into(),
+                "model-s-medium".into(),
+                "model-l-max".into(),
             ],
             remaining_pct: 80.0,
             reset_at_epoch_ms: Some(now_ms + 60_000),
@@ -96,7 +237,7 @@ async fn model_tiering_orchestrator_mode_and_reset_scheduler_http_e2e() {
     let cfg = DaemonConfig {
         state_dir: Some(dir.path().to_path_buf()),
         model_tiering: Some(ModelTieringConfig {
-            catalog: ModelCatalog::default_artificial_analysis_index(),
+            catalog: sample_neutral_catalog(),
             orchestrator_mode: mode,
             plan_buckets: sample_plan_buckets(now),
         }),
@@ -121,10 +262,10 @@ async fn model_tiering_orchestrator_mode_and_reset_scheduler_http_e2e() {
     let resp = http.get(format!("{base}/v1/models/tiers")).header("authorization", &auth).send().await.unwrap();
     assert_eq!(resp.status(), 200);
     let tiers_body: Value = resp.json().await.unwrap();
-    assert_eq!(tiers_body["tiers"]["l4"][0]["model_id"], "gemini-4-neon-xhigh");
-    assert_eq!(tiers_body["tiers"]["l3"][0]["model_id"], "gpt-6.2-sol-high");
-    assert_eq!(tiers_body["tiers"]["l2"][0]["model_id"], "gemini-4-hydrogen-high");
-    assert_eq!(tiers_body["tiers"]["l1"][0]["model_id"], "gpt-6-luna-max");
+    assert_eq!(tiers_body["tiers"]["l4"][0]["model_id"], "model-n-xhigh");
+    assert_eq!(tiers_body["tiers"]["l3"][0]["model_id"], "model-s-high");
+    assert_eq!(tiers_body["tiers"]["l2"][0]["model_id"], "model-h-high");
+    assert_eq!(tiers_body["tiers"]["l1"][0]["model_id"], "model-l-max");
     assert_eq!(tiers_body["utilization"]["enabled_bucket_count"], 4);
 
     // 3. POST /v1/models/plan-workflow plans L4 planner, L2 executors, and L3 reviewer.
@@ -143,7 +284,7 @@ async fn model_tiering_orchestrator_mode_and_reset_scheduler_http_e2e() {
     assert_eq!(wf["reviewer"]["decision"]["outcome"], "selected");
     assert_eq!(wf["reviewer"]["decision"]["primary"]["tier"], "l3");
 
-    // 4. POST /v1/models/select with explicit L1 chooses gpt-6-luna-max (cheapest L1).
+    // 4. POST /v1/models/select with explicit L1 chooses model-l-max (cheapest L1).
     let resp = http
         .post(format!("{base}/v1/models/select"))
         .header("authorization", &auth)
@@ -153,9 +294,9 @@ async fn model_tiering_orchestrator_mode_and_reset_scheduler_http_e2e() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     let sel: Value = resp.json().await.unwrap();
-    assert_eq!(sel["primary"]["model_id"], "gpt-6-luna-max");
+    assert_eq!(sel["primary"]["model_id"], "model-l-max");
 
-    // 5. POST /v1/quota/scheduler/tick after codex-shared reset (+5s) emits PrewarmWindow ping using gpt-6-luna-max.
+    // 5. POST /v1/quota/scheduler/tick after bucket-shared reset (+5s) emits PrewarmWindow ping using model-l-max.
     let resp = http
         .post(format!("{base}/v1/quota/scheduler/tick"))
         .header("authorization", &auth)
@@ -168,9 +309,9 @@ async fn model_tiering_orchestrator_mode_and_reset_scheduler_http_e2e() {
     let actions = tick["actions"].as_array().unwrap();
     assert!(
         actions.iter().any(|a| {
-            a["action"] == "prewarm_window" && a["bucket_id"] == "codex-shared" && a["ping_model"] == "gpt-6-luna-max"
+            a["action"] == "prewarm_window" && a["bucket_id"] == "bucket-shared" && a["ping_model"] == "model-l-max"
         }),
-        "expected prewarm_window for codex-shared, got {actions:?}"
+        "expected prewarm_window for bucket-shared, got {actions:?}"
     );
 
     // 6. Verify direct TieredTaskDispatcher accessor works with custom DaemonConfig.

@@ -590,17 +590,81 @@ impl QuotaResetScheduler {
 mod tests {
     use super::*;
     use crate::auto_retry::evaluate_probe_text;
-    use crate::model_tiers::{ModelTier, TierFallbackDirection};
+    use crate::model_tiers::{ModelSpec, ModelTier, TierFallbackDirection, TierScoreThresholds};
     use agent_swarm_core::PayerMode;
+
+    fn sample_catalog() -> ModelCatalog {
+        ModelCatalog {
+            source: "test-catalog".into(),
+            thresholds: TierScoreThresholds::default(),
+            models: vec![
+                ModelSpec {
+                    model_id: "model-s-high".into(),
+                    family: "family-alpha".into(),
+                    aliases: vec![],
+                    intelligence_score: 52.0,
+                    input_usd_per_m: 1.75,
+                    output_usd_per_m: 10.00,
+                    est_cost_per_task_usd: Some(2.40),
+                    tier_override: None,
+                    reasoning_effort: Some("high".into()),
+                },
+                ModelSpec {
+                    model_id: "model-n-high".into(),
+                    family: "family-gamma".into(),
+                    aliases: vec![],
+                    intelligence_score: 58.0,
+                    input_usd_per_m: 3.00,
+                    output_usd_per_m: 15.00,
+                    est_cost_per_task_usd: Some(3.80),
+                    tier_override: None,
+                    reasoning_effort: Some("high".into()),
+                },
+                ModelSpec {
+                    model_id: "model-a-high".into(),
+                    family: "family-alpha".into(),
+                    aliases: vec![],
+                    intelligence_score: 59.0,
+                    input_usd_per_m: 8.00,
+                    output_usd_per_m: 40.00,
+                    est_cost_per_task_usd: Some(4.10),
+                    tier_override: None,
+                    reasoning_effort: Some("high".into()),
+                },
+                ModelSpec {
+                    model_id: "model-n-medium".into(),
+                    family: "family-gamma".into(),
+                    aliases: vec![],
+                    intelligence_score: 49.0,
+                    input_usd_per_m: 3.00,
+                    output_usd_per_m: 15.00,
+                    est_cost_per_task_usd: Some(2.10),
+                    tier_override: None,
+                    reasoning_effort: Some("medium".into()),
+                },
+                ModelSpec {
+                    model_id: "model-l-max".into(),
+                    family: "family-alpha".into(),
+                    aliases: vec![],
+                    intelligence_score: 28.0,
+                    input_usd_per_m: 0.25,
+                    output_usd_per_m: 1.50,
+                    est_cost_per_task_usd: Some(0.18),
+                    tier_override: None,
+                    reasoning_effort: Some("max".into()),
+                },
+            ],
+        }
+    }
 
     fn sample_buckets(now: u64) -> Vec<PlanQuotaBucket> {
         vec![
             PlanQuotaBucket {
                 plan_id: "plan-alpha".into(),
-                bucket_id: "neon".into(),
+                bucket_id: "bucket-gamma".into(),
                 harness: HarnessKind::AcpV1,
                 payer: PayerMode::NativeSubscription,
-                models: vec!["gemini-4-neon-high".into(), "gemini-4-neon-medium".into()],
+                models: vec!["model-n-high".into(), "model-n-medium".into()],
                 remaining_pct: 50.0,
                 reset_at_epoch_ms: Some(now + 60_000),
                 window_duration_ms: Some(5 * 3_600_000),
@@ -611,11 +675,11 @@ mod tests {
                 cost_multiplier: 1.0,
             },
             PlanQuotaBucket {
-                plan_id: "plan-codex".into(),
-                bucket_id: "codex-shared".into(),
+                plan_id: "plan-shared".into(),
+                bucket_id: "bucket-shared".into(),
                 harness: HarnessKind::Codex,
                 payer: PayerMode::NativeSubscription,
-                models: vec!["gpt-6.3-astra-high".into(), "gpt-6.2-sol-high".into(), "gpt-6-luna-max".into()],
+                models: vec!["model-a-high".into(), "model-s-high".into(), "model-l-max".into()],
                 remaining_pct: 70.0,
                 reset_at_epoch_ms: Some(now + 120_000),
                 window_duration_ms: Some(5 * 3_600_000),
@@ -631,7 +695,7 @@ mod tests {
     #[test]
     fn immediate_cross_plan_fallback_when_sibling_bucket_is_healthy() {
         let now = 1_765_000_000_000;
-        let cat = ModelCatalog::default_artificial_analysis_index();
+        let cat = sample_catalog();
         let buckets = sample_buckets(now);
         let mut sched = QuotaResetScheduler::new(ResetPrewarmConfig::default());
         sched.sync_buckets(&buckets, &cat);
@@ -642,12 +706,12 @@ mod tests {
             ..Default::default()
         };
 
-        // codex-shared exhausts -> immediately falls back to gemini-4-neon-high without waiting for reset.
+        // bucket-shared exhausts -> immediately falls back to model-n-high without waiting for reset.
         let disp = sched.handle_exhaustion(
             &ExhaustionEvent {
                 task_id: "task-1",
-                exhausted_plan_id: "plan-codex",
-                exhausted_bucket_id: "codex-shared",
+                exhausted_plan_id: "plan-shared",
+                exhausted_bucket_id: "bucket-shared",
                 reset_at_epoch_ms: Some(now + 300_000),
                 reason: "429 quota reached",
             },
@@ -664,7 +728,7 @@ mod tests {
                 ..
             }) => {
                 assert_eq!(task_id, "task-1");
-                assert_eq!(to_model_id, "gemini-4-neon-high");
+                assert_eq!(to_model_id, "model-n-high");
                 assert_eq!(to_plan_id, "plan-alpha");
             }
             other => panic!("expected ImmediateFallback, got {other:?}"),
@@ -674,7 +738,7 @@ mod tests {
     #[test]
     fn deferred_probe_resume_and_reset_time_prewarm_lifecycle() {
         let now = 1_765_000_000_000;
-        let cat = ModelCatalog::default_artificial_analysis_index();
+        let cat = sample_catalog();
         let mut buckets = sample_buckets(now);
         buckets[0].remaining_pct = 0.0;
         buckets[1].remaining_pct = 0.0;
@@ -699,7 +763,7 @@ mod tests {
             &ExhaustionEvent {
                 task_id: "task-42",
                 exhausted_plan_id: "plan-alpha",
-                exhausted_bucket_id: "neon",
+                exhausted_bucket_id: "bucket-gamma",
                 reset_at_epoch_ms: Some(now + 60_000),
                 reason: "quota exhausted",
             },
@@ -716,32 +780,32 @@ mod tests {
         // Before reset: nothing due.
         assert!(sched.tick(now + 59_999).is_empty());
 
-        // At reset boundary: emits a deduplicated ProbeRecovery for plan-alpha::neon.
+        // At reset boundary: emits a deduplicated ProbeRecovery for plan-alpha::bucket-gamma.
         let actions = sched.tick(now + 60_000);
         assert_eq!(actions.len(), 1);
         assert!(matches!(
             &actions[0],
             ScheduledQuotaAction::ProbeRecovery { plan_id, bucket_id, waiting_task_ids, .. }
-            if plan_id == "plan-alpha" && bucket_id == "neon" && waiting_task_ids == &vec!["task-42".to_string()]
+            if plan_id == "plan-alpha" && bucket_id == "bucket-gamma" && waiting_task_ids == &vec!["task-42".to_string()]
         ));
 
         // Probe succeeds -> emits ResumeTask and resets next rolling window boundary.
         let eval = evaluate_probe_text(true, "ok", now + 60_100);
-        let resumed = sched.apply_probe_result("plan-alpha", "neon", eval, now + 60_100);
+        let resumed = sched.apply_probe_result("plan-alpha", "bucket-gamma", eval, now + 60_100);
         assert_eq!(resumed.len(), 1);
         assert!(
             matches!(&resumed[0], ScheduledQuotaAction::ResumeTask { task_id, attempt: 1, .. } if task_id == "task-42")
         );
         sched.mark_task_resumed("task-42");
 
-        // When plan-codex::codex-shared hits reset + delay (no waiting task): emits PrewarmWindow ping using cheapest model!
+        // When plan-shared::bucket-shared hits reset + delay (no waiting task): emits PrewarmWindow ping using cheapest model!
         let prewarm_actions = sched.tick(now + 125_000);
         assert_eq!(prewarm_actions.len(), 1);
         match &prewarm_actions[0] {
             ScheduledQuotaAction::PrewarmWindow { plan_id, bucket_id, ping_model, trigger_reset_at_ms, .. } => {
-                assert_eq!(plan_id, "plan-codex");
-                assert_eq!(bucket_id, "codex-shared");
-                assert_eq!(ping_model, "gpt-6-luna-max");
+                assert_eq!(plan_id, "plan-shared");
+                assert_eq!(bucket_id, "bucket-shared");
+                assert_eq!(ping_model, "model-l-max");
                 assert_eq!(*trigger_reset_at_ms, now + 120_000);
                 sched.record_prewarm_sent(plan_id, bucket_id, *trigger_reset_at_ms, now + 125_000);
             }
