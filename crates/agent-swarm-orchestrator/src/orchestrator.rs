@@ -1,6 +1,9 @@
 //! The swarm orchestrator: glue between policy routing, warm pool, quota and harnesses.
 
+use crate::burst::{BurstDecision, BurstDispatchOutcome, ElasticBurstController, LocalPressure};
+use crate::concurrency::AdaptiveConcurrencyLimiter;
 use crate::config::OrchestratorConfig;
+use crate::lifecycle::{RecoveryGuardContext, check_recovery_guards};
 use crate::mcp_proxy::{McpProxyHub, McpRouteGuard};
 use crate::queue::PriorityQueue;
 use crate::router::{RouteDecision, SessionLookup, SessionPolicyRouter};
@@ -31,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::{Notify, Semaphore, broadcast};
+use tokio::sync::{Notify, broadcast};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -116,6 +119,7 @@ pub struct SwarmOrchestratorBuilder {
     auth_pool: Option<Arc<AuthPool>>,
     ledger: Option<Arc<UsageLedger>>,
     tiered_dispatcher: Option<Arc<TieredTaskDispatcher>>,
+    burst_controller: Option<Arc<ElasticBurstController>>,
     config: OrchestratorConfig,
 }
 
@@ -152,6 +156,13 @@ impl SwarmOrchestratorBuilder {
     #[must_use]
     pub fn tiered_dispatcher(mut self, dispatcher: Arc<TieredTaskDispatcher>) -> Self {
         self.tiered_dispatcher = Some(dispatcher);
+        self
+    }
+
+    /// Optional elastic burst offload controller.
+    #[must_use]
+    pub fn burst_controller(mut self, controller: Arc<ElasticBurstController>) -> Self {
+        self.burst_controller = Some(controller);
         self
     }
 
@@ -229,7 +240,7 @@ impl SwarmOrchestratorBuilder {
         let orch = Arc::new(SwarmOrchestrator {
             kv: KvPrefixRouter::new(cfg.kv_prefix_bytes),
             queue: PriorityQueue::new(cfg.queue_capacity),
-            permits: Arc::new(Semaphore::new(cfg.max_concurrent.max(1))),
+            limiter: AdaptiveConcurrencyLimiter::new(cfg.max_concurrent.max(1)),
             registry: self.registry,
             providers,
             auth_pool,
@@ -241,6 +252,7 @@ impl SwarmOrchestratorBuilder {
                     Vec::new(),
                 ))
             }),
+            burst_controller: self.burst_controller,
             metrics: Arc::new(MetricsRegistry::default()),
             state: Arc::new(Mutex::new(State::default())),
             tasks: Mutex::new(Tasks::default()),
@@ -270,12 +282,13 @@ pub struct SwarmOrchestrator {
     auth_pool: Arc<AuthPool>,
     ledger: Arc<UsageLedger>,
     tiered_dispatcher: Arc<TieredTaskDispatcher>,
+    burst_controller: Option<Arc<ElasticBurstController>>,
     kv: KvPrefixRouter,
     metrics: Arc<MetricsRegistry>,
     state: Arc<Mutex<State>>,
     tasks: Mutex<Tasks>,
     queue: PriorityQueue<QueuedTask>,
-    permits: Arc<Semaphore>,
+    limiter: Arc<AdaptiveConcurrencyLimiter>,
     slot_freed: Arc<Notify>,
     fences: FenceCounter,
     sentinel: Mutex<Option<SentinelHandle>>,
@@ -1123,11 +1136,27 @@ impl SwarmOrchestrator {
             tasks.map.insert(req.task_id.clone(), Arc::clone(&record));
             tasks.order.push_back(req.task_id.clone());
         }
+        if let Some(ref burst) = self.burst_controller {
+            let pressure = LocalPressure::from_pool_status(&self.pool_status());
+            if let BurstDecision::RejectBackpressure { .. } = burst.evaluate(&pressure) {
+                let mut tasks = self.tasks.lock();
+                tasks.map.remove(&req.task_id);
+                tasks.order.retain(|t| t != &req.task_id);
+                self.metrics.inc_counter("agent_swarm_tasks_rejected_total", &[("reason", "QUEUE_FULL")], 1);
+                return Err(scrub_error(&redactor, SwarmError::QueueFull { capacity: self.cfg.queue_capacity }));
+            }
+        }
         let priority = req.priority;
         let task_id = req.task_id.clone();
-        match self.queue.push_with(priority, QueuedTask { req, record: Arc::clone(&record) }, |position| {
-            record.emit(SwarmEventKind::Queued { position });
-        }) {
+        let tenant_id = req.tenant_id.clone();
+        match self.queue.push_for_tenant_with(
+            tenant_id.as_deref(),
+            priority,
+            QueuedTask { req, record: Arc::clone(&record) },
+            |position| {
+                record.emit(SwarmEventKind::Queued { position });
+            },
+        ) {
             Ok(_) => {
                 self.metrics.inc_counter("agent_swarm_tasks_submitted_total", &[], 1);
                 self.trim_tasks();
@@ -1204,9 +1233,45 @@ impl SwarmOrchestrator {
 
     // ------------------------------------------------------------- dispatcher
 
+    /// Snapshot of `(in_flight, effective_limit, current_limit, memory_pressure_pct)`.
+    #[must_use]
+    pub fn concurrency_snapshot(&self) -> (usize, usize, usize, u8) {
+        self.limiter.snapshot()
+    }
+
+    fn verify_recovery_guards(&self, failed_slot: &str, req: &TaskRequest, record: &TaskRecord) -> Result<()> {
+        let now = now_ms();
+        let statuses = self.auth_pool.status(now);
+        let failed_provider = statuses.iter().find(|s| s.slot_id == failed_slot).map(|s| s.provider.as_str());
+        let target_remaining_pct = statuses
+            .iter()
+            .filter(|s| {
+                s.slot_id != failed_slot
+                    && failed_provider.is_none_or(|p| s.provider == p)
+                    && s.cooldown_until_ms.is_none_or(|t| t <= now)
+            })
+            .map(|s| (100.0 - s.used_pct).clamp(0.0, 100.0))
+            .reduce(f64::max);
+        let flag = |k: &str| req.metadata.get(k).is_some_and(|v| v == "true" || v == "1");
+        let ctx = RecoveryGuardContext {
+            is_arena_pool: flag("arena_pool"),
+            awaiting_permission: flag("awaiting_permission"),
+            awaiting_question_answer: flag("awaiting_question_answer"),
+            turn_manually_stopped: record.cancel.is_cancelled(),
+            target_remaining_pct,
+            last_retry_at_ms: None,
+            min_retry_cooldown_ms: 0,
+            now_ms: now,
+        };
+        check_recovery_guards(&ctx).map_err(|refusals| {
+            tracing::warn!(slot = failed_slot, ?refusals, "auto-recovery refused by lifecycle guards");
+            SwarmError::QuotaExhausted { retry_after_ms: None }
+        })
+    }
+
     async fn dispatch_loop(self: Arc<Self>) {
         loop {
-            let Ok(permit) = Arc::clone(&self.permits).acquire_owned().await else { return };
+            let Some(permit) = self.limiter.acquire().await else { return };
             let Some(qt) = self.queue.pop().await else { return };
             if qt.record.cancel.is_cancelled() {
                 qt.record.finish(Err(SwarmError::Cancelled));
@@ -1226,7 +1291,37 @@ impl SwarmOrchestrator {
         let timeout_ms =
             req.timeout_ms.unwrap_or(self.cfg.default_task_timeout_ms).min(self.cfg.max_task_timeout_ms).max(1);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let outcome = self.execute(&req, &record, deadline, timeout_ms).await;
+        let started = Instant::now();
+        let outcome = if let Some(burst) =
+            self.burst_controller.as_ref().filter(|_| !matches!(req.policy, SessionPolicy::ReuseSession { .. }))
+        {
+            let pressure = LocalPressure::from_pool_status(&self.pool_status());
+            if matches!(burst.evaluate(&pressure), BurstDecision::OffloadRemote { .. }) {
+                let dispatched = tokio::select! {
+                    biased;
+                    _ = record.cancel.cancelled() => Err(SwarmError::Cancelled),
+                    res = burst.dispatch(req.clone(), &pressure) => res,
+                };
+                match dispatched {
+                    Ok(BurstDispatchOutcome::Offloaded { mut result, .. }) => {
+                        result.task_id = req.task_id.clone();
+                        self.metrics.inc_counter("agent_swarm_burst_offloads_total", &[], 1);
+                        Ok(result)
+                    }
+                    Ok(BurstDispatchOutcome::LocalPending(local_req)) => {
+                        self.execute(&local_req, &record, deadline, timeout_ms).await
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                self.execute(&req, &record, deadline, timeout_ms).await
+            }
+        } else {
+            self.execute(&req, &record, deadline, timeout_ms).await
+        };
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let overloaded = matches!(&outcome, Err(SwarmError::NoCapacity(_) | SwarmError::Timeout(_)));
+        self.limiter.record_sample(elapsed_ms, overloaded);
         let status = match &outcome {
             Ok(_) => "completed",
             Err(SwarmError::Cancelled) => "cancelled",
@@ -1361,6 +1456,10 @@ impl SwarmOrchestrator {
             match self.auth_pool.acquire_slot(auth_slot_id, now_ms()) {
                 Ok(lease) => AuthLeaseGuard::new(&self.auth_pool, Some(lease)),
                 Err(SwarmError::QuotaExhausted { .. }) => {
+                    if let Err(refusal) = self.verify_recovery_guards(auth_slot_id, req, record) {
+                        slot_guard.release_active();
+                        return Err(refusal);
+                    }
                     // Bound credential slot entered cooldown since the previous
                     // turn: carry context into a fresh session on a healthy
                     // credential slot via a capsule.
@@ -1453,6 +1552,14 @@ impl SwarmOrchestrator {
                     // Credential exhausted mid-session: carry context into a fresh
                     // session on the next credential slot via a capsule.
                     self.auth_pool.mark_exhausted(slot, &frame, now_ms());
+                    if let Err(refusal) = self.verify_recovery_guards(slot, req, record) {
+                        if !sup.is_alive() {
+                            slot_guard.discard_active().await;
+                        } else {
+                            slot_guard.release_active();
+                        }
+                        return Err(refusal);
+                    }
                     let capsule = tokio::time::timeout(self.close_budget(), sup.export_capsule(fence))
                         .await
                         .ok()
@@ -2987,6 +3094,11 @@ impl SwarmOrchestrator {
                     .count();
                 self.metrics.set_gauge("agent_swarm_slots", &[("state", state)], n as f64);
             }
+            let (in_flight, eff_limit, cur_limit, mem_pct) = self.limiter.snapshot();
+            self.metrics.set_gauge("agent_swarm_concurrency_in_flight", &[], in_flight as f64);
+            self.metrics.set_gauge("agent_swarm_concurrency_effective_limit", &[], eff_limit as f64);
+            self.metrics.set_gauge("agent_swarm_concurrency_limit", &[], cur_limit as f64);
+            self.metrics.set_gauge("agent_swarm_memory_pressure_pct", &[], f64::from(mem_pct));
         }
         let quota = self.quota_status();
         render_prometheus(&self.metrics, &quota.auth_slots, &quota.ledger)
@@ -3196,6 +3308,10 @@ impl SwarmOrchestrator {
         }
         self.slot_freed.notify_waiters();
         report.warmed = self.warm_up().await?;
+        let scheduled_actions = self.tiered_dispatcher.tick_scheduler(now_ms());
+        if !scheduled_actions.is_empty() {
+            self.metrics.inc_counter("agent_swarm_tiered_scheduler_actions_total", &[], scheduled_actions.len() as u64);
+        }
         for p in &self.providers {
             report.orphans_reaped += p.reap_orphans().await.unwrap_or(0);
         }
@@ -3207,6 +3323,7 @@ impl SwarmOrchestrator {
     /// every sandbox.
     pub async fn shutdown(&self, grace: Duration) {
         self.queue.close();
+        self.limiter.close();
         while let Some(q) = self.queue.try_pop() {
             q.record.finish(Err(SwarmError::Cancelled));
         }

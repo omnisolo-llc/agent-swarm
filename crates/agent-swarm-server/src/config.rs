@@ -41,6 +41,9 @@ pub enum HarnessEntry {
         /// Extra workspace directories passed in ACP `session/new`/`session/load`.
         #[serde(default)]
         additional_dirs: Vec<String>,
+        /// Explicit subdirectories (or canonical paths) the ACP `fs/read_text_file` bridge may read outside workspace.
+        #[serde(default)]
+        allowed_read_subpaths: Vec<String>,
     },
     /// Codex CLI.
     Codex {
@@ -450,9 +453,10 @@ impl DaemonConfig {
 /// Register a real CLI harness driver (binaries are operator-supplied, never bundled).
 pub fn register_cli_driver(reg: &mut HarnessRegistry, entry: &HarnessEntry) -> Result<()> {
     match entry {
-        HarnessEntry::AcpV1 { program, args, additional_dirs } => {
+        HarnessEntry::AcpV1 { program, args, additional_dirs, allowed_read_subpaths } => {
             let mut acp_cfg = AcpV1Config::new(program.clone(), args.clone());
             acp_cfg.additional_dirs = additional_dirs.clone();
+            acp_cfg.allowed_read_subpaths = allowed_read_subpaths.clone();
             reg.register(Arc::new(AcpV1Driver::new(acp_cfg)));
         }
         HarnessEntry::Codex { program } => {
@@ -548,5 +552,29 @@ mod tests {
         let lease = pool.acquire("acp_v1", 1_000).expect("acquire first slot");
         assert_eq!(lease.slot_id, "acct-a");
         assert_eq!(lease.config_env.get("AGENT_PROFILE_DIR").map(String::as_str), Some("/var/tmp/slots/acct-a"));
+    }
+
+    #[test]
+    fn acp_v1_forwards_allowed_read_subpaths_to_driver_config() {
+        let raw = r#"{
+            "harnesses": [{
+                "type": "acp_v1",
+                "program": "/usr/local/bin/agent",
+                "args": ["acp"],
+                "additional_dirs": ["/srv/extra"],
+                "allowed_read_subpaths": [".agents/skills", "/usr/share/doc/manual"]
+            }]
+        }"#;
+        let cfg: DaemonConfig = serde_json::from_str(raw).expect("valid acp_v1 config");
+        match &cfg.harnesses[0] {
+            HarnessEntry::AcpV1 { allowed_read_subpaths, additional_dirs, .. } => {
+                assert_eq!(additional_dirs, &["/srv/extra"]);
+                assert_eq!(allowed_read_subpaths, &[".agents/skills", "/usr/share/doc/manual"]);
+            }
+            other => panic!("unexpected harness entry: {other:?}"),
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let reg = cfg.registry(dir.path()).expect("registry builds with allowed_read_subpaths");
+        assert!(reg.kinds().iter().any(|k| k.as_wire() == "acp_v1"));
     }
 }
