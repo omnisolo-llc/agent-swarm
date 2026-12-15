@@ -162,7 +162,9 @@ async fn spawn_loopback_docker_proxy() -> (String, Arc<LoopbackDockerState>) {
     async fn start_exec(
         State(st): State<Arc<LoopbackDockerState>>,
         AxumPath(eid): AxumPath<String>,
-    ) -> (StatusCode, Vec<u8>) {
+        req: axum::extract::Request,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
         let env_list = st
             .execs
             .lock()
@@ -176,7 +178,26 @@ async fn spawn_loopback_docker_proxy() -> (String, Arc<LoopbackDockerState>) {
         framed.extend_from_slice(&[1, 0, 0, 0]);
         framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         framed.extend_from_slice(payload.as_bytes());
-        (StatusCode::OK, framed)
+        let wants_upgrade =
+            req.headers().get("upgrade").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("tcp"));
+        if wants_upgrade {
+            let on_upgrade = hyper::upgrade::on(req);
+            tokio::spawn(async move {
+                if let Ok(upgraded) = on_upgrade.await {
+                    let mut io = hyper_util::rt::TokioIo::new(upgraded);
+                    let _ = io.write_all(&framed).await;
+                    let _ = io.shutdown().await;
+                }
+            });
+            return axum::response::Response::builder()
+                .status(StatusCode::SWITCHING_PROTOCOLS)
+                .header("connection", "Upgrade")
+                .header("upgrade", "tcp")
+                .header("content-type", "application/vnd.docker.multiplexed-stream")
+                .body(axum::body::Body::empty())
+                .unwrap();
+        }
+        (StatusCode::OK, framed).into_response()
     }
 
     async fn inspect_exec(
@@ -633,7 +654,7 @@ async fn spawn_loopback_k8s_api() -> (String, Arc<LoopbackK8sState>) {
     ) -> (StatusCode, Json<Value>) {
         st.pods_live.lock().unwrap().remove(&name);
         st.pods_deleted.lock().unwrap().push(name);
-        (StatusCode::OK, Json(json!({ "status": "Success" })))
+        (StatusCode::OK, Json(json!({ "apiVersion": "v1", "kind": "Status", "status": "Success" })))
     }
 
     async fn exec_pod(AxumPath((_ns, name)): AxumPath<(String, String)>, Json(body): Json<Value>) -> Json<Value> {
@@ -662,7 +683,7 @@ async fn spawn_loopback_k8s_api() -> (String, Arc<LoopbackK8sState>) {
     ) -> (StatusCode, Json<Value>) {
         st.netpols_live.lock().unwrap().remove(&name);
         st.netpols_deleted.lock().unwrap().push(name);
-        (StatusCode::OK, Json(json!({ "status": "Success" })))
+        (StatusCode::OK, Json(json!({ "apiVersion": "v1", "kind": "Status", "status": "Success" })))
     }
 
     let app = Router::new()

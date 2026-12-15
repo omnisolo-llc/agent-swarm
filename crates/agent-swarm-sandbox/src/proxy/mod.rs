@@ -1,0 +1,603 @@
+//! Sentinel egress proxy: a lightweight HTTP/1.1 forward proxy that enforces
+//! an [`EgressPolicy`] (private / link-local / metadata ranges and blocked
+//! domains), swaps surrogate tokens for real credentials just-in-time on
+//! plain `http://` requests, and masks real credentials echoed back in
+//! responses.
+//!
+//! * `CONNECT host:port` tunnels are policy-checked, then relayed opaquely
+//!   (no swapping inside TLS).
+//! * Absolute-form `http://` requests are rewritten to origin-form, stripped
+//!   of hop-by-hop headers and `Proxy-Authorization`, and sent with
+//!   `Connection: close` (one request per connection).
+//! * DNS is resolved once by the proxy and every resolved address must pass
+//!   the policy; the connection is made to exactly those checked addresses
+//!   (no re-resolution, so DNS rebinding cannot bypass the check).
+//! * A surrogate is only swapped when the target host is in its scope
+//!   (`surrogate_scopes`), or, for unscoped surrogates, when an
+//!   `allowed_hosts` allowlist is configured; otherwise the surrogate is
+//!   forwarded untouched and is worthless to the receiver.
+
+use crate::redact::{LeakRedactor, MIN_SECRET_LEN};
+use agent_swarm_core::{Result, SwarmError};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::{JoinHandle, JoinSet};
+
+/// Domains blocked by default (restricted example domains, internal service/worker
+/// gateways, and generic cloud metadata host names). Subdomains are blocked too.
+pub const DEFAULT_BLOCKED_DOMAINS: &[&str] = &[
+    "broker.example.com",
+    "paper-api.broker.example.com",
+    "internal-api.example.com",
+    "api-gateway",
+    "*-api-gateway",
+    "worker-gateway",
+    "*-worker-gateway",
+    "service-router",
+    "*-service-router",
+    "metadata",
+    "metadata.internal",
+    "instance-data",
+    "localhost",
+];
+
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+const MAX_HEADERS: usize = 128;
+const HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "te",
+    "trailer",
+    "upgrade",
+];
+
+// ---------------------------------------------------------------------------
+// CIDR + address classification
+// ---------------------------------------------------------------------------
+
+/// An IPv4 or IPv6 network in CIDR notation (`10.0.0.0/8`, `::1/128`), backed by [`ipnet::IpNet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Cidr {
+    net: ipnet::IpNet,
+}
+
+impl Cidr {
+    /// Construct, validating the prefix length.
+    pub fn new(addr: IpAddr, prefix: u8) -> Result<Self> {
+        let net = ipnet::IpNet::new(addr, prefix)
+            .map_err(|_| SwarmError::InvalidRequest(format!("invalid prefix /{prefix} for {addr}")))?;
+        Ok(Self { net })
+    }
+
+    /// Whether `ip` (IPv4-mapped IPv6 is canonicalised) lies in this network.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        self.net.contains(&ip.to_canonical())
+    }
+}
+
+impl FromStr for Cidr {
+    type Err = SwarmError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let s = s.trim();
+        let net = if s.contains('/') {
+            s.parse::<ipnet::IpNet>().map_err(|_| SwarmError::InvalidRequest(format!("invalid CIDR `{s}`")))?
+        } else {
+            let addr: IpAddr =
+                s.parse().map_err(|_| SwarmError::InvalidRequest(format!("invalid CIDR address `{s}`")))?;
+            ipnet::IpNet::from(addr)
+        };
+        Ok(Self { net })
+    }
+}
+
+impl fmt::Display for Cidr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.net.fmt(f)
+    }
+}
+
+impl Serialize for Cidr {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Cidr {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+fn v4_forbidden(ip: Ipv4Addr) -> Option<&'static str> {
+    let o = ip.octets();
+    match o {
+        [0, ..] => Some("this-network range 0.0.0.0/8"),
+        [10, ..] => Some("private range 10.0.0.0/8"),
+        [100, b, ..] if (b & 0xC0) == 64 => Some("carrier-grade NAT range 100.64.0.0/10"),
+        [127, ..] => Some("loopback range 127.0.0.0/8"),
+        [169, 254, ..] => Some("link-local / instance-metadata range 169.254.0.0/16"),
+        [172, b, ..] if (b & 0xF0) == 16 => Some("private range 172.16.0.0/12"),
+        [192, 168, ..] => Some("private range 192.168.0.0/16"),
+        [192, 0, 0, _] => Some("protocol-assignment range 192.0.0.0/24"),
+        [198, b, ..] if (b & 0xFE) == 18 => Some("benchmarking range 198.18.0.0/15"),
+        [a, ..] if a >= 224 => Some("multicast / reserved range"),
+        _ => None,
+    }
+}
+
+fn v6_forbidden(ip: Ipv6Addr) -> Option<&'static str> {
+    let seg = ip.segments();
+    if ip.is_unspecified() {
+        return Some("unspecified address ::");
+    }
+    if ip.is_loopback() {
+        return Some("loopback address ::1");
+    }
+    if (seg[0] & 0xFE00) == 0xFC00 {
+        return Some("unique-local range fc00::/7");
+    }
+    if (seg[0] & 0xFFC0) == 0xFE80 {
+        return Some("link-local range fe80::/10");
+    }
+    if (seg[0] & 0xFFC0) == 0xFEC0 {
+        return Some("site-local range fec0::/10");
+    }
+    if (seg[0] & 0xFF00) == 0xFF00 {
+        return Some("multicast range ff00::/8");
+    }
+    let embedded = |hi: u16, lo: u16| Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
+    // NAT64 well-known prefix 64:ff9b::/96 and IPv4-compatible ::/96.
+    if (seg[0] == 0x64 && seg[1] == 0xFF9B && seg[2..6].iter().all(|s| *s == 0)) || seg[..6].iter().all(|s| *s == 0) {
+        return v4_forbidden(embedded(seg[6], seg[7])).map(|_| "IPv6-embedded forbidden IPv4 address");
+    }
+    // 6to4 2002::/16 embeds an IPv4 address in bits 16..48.
+    if seg[0] == 0x2002 {
+        return v4_forbidden(embedded(seg[1], seg[2])).map(|_| "6to4-embedded forbidden IPv4 address");
+    }
+    None
+}
+
+/// Why `ip` is never a legitimate egress target, or `None` when it is public.
+///
+/// IPv4-mapped IPv6 addresses are classified by their IPv4 address.
+pub fn forbidden_ip_reason(ip: IpAddr) -> Option<&'static str> {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4_forbidden(v4),
+        IpAddr::V6(v6) => v6_forbidden(v6),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Egress policy
+// ---------------------------------------------------------------------------
+
+/// Trim whitespace, optional `[...]` brackets, and trailing dots without allocating.
+fn trim_host_slice(host: &str) -> &str {
+    let h = host.trim();
+    let h = h.strip_prefix('[').and_then(|x| x.strip_suffix(']')).unwrap_or(h);
+    h.trim_end_matches('.')
+}
+
+/// Lower-case, strip brackets / trailing dot.
+pub fn normalize_host(host: &str) -> String {
+    trim_host_slice(host).to_ascii_lowercase()
+}
+
+/// Whether `host` equals `pattern`, is a subdomain of it (`*.` prefix
+/// optional), or matches a leading-wildcard label suffix (`*-suffix`).
+pub fn domain_matches(host: &str, pattern: &str) -> bool {
+    let h = trim_host_slice(host);
+    let p = trim_host_slice(pattern);
+    if h.is_empty() || p.is_empty() {
+        return false;
+    }
+    if let Some(sub) = p.strip_prefix("*.") {
+        if sub.is_empty() {
+            return false;
+        }
+        let hb = h.as_bytes();
+        let pb = sub.as_bytes();
+        return (hb.len() == pb.len() && hb.eq_ignore_ascii_case(pb))
+            || (hb.len() > pb.len()
+                && hb[hb.len() - pb.len() - 1] == b'.'
+                && hb[hb.len() - pb.len()..].eq_ignore_ascii_case(pb));
+    }
+    if let Some(tail) = p.strip_prefix('*') {
+        if tail.is_empty() {
+            return false;
+        }
+        let tb = tail.as_bytes();
+        let ends_ic = |s: &str| {
+            let sb = s.as_bytes();
+            sb.len() >= tb.len() && sb[sb.len() - tb.len()..].eq_ignore_ascii_case(tb)
+        };
+        return ends_ic(h) || h.split('.').any(ends_ic);
+    }
+    let hb = h.as_bytes();
+    let pb = p.as_bytes();
+    (hb.len() == pb.len() && hb.eq_ignore_ascii_case(pb))
+        || (hb.len() > pb.len()
+            && hb[hb.len() - pb.len() - 1] == b'.'
+            && hb[hb.len() - pb.len()..].eq_ignore_ascii_case(pb))
+}
+
+/// Pure egress decision function.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressPolicy {
+    /// Blocked domains (subdomains included).
+    pub blocked_domains: Vec<String>,
+    /// Optional allowlist; when set only matching hosts are reachable.
+    pub allowed_hosts: Option<Vec<String>>,
+    /// Hosts restricted to read-only HTTP methods (`GET`, `HEAD`, `OPTIONS`).
+    #[serde(default)]
+    pub read_only_hosts: Vec<String>,
+    /// Networks exempt from the forbidden-address check (tests only).
+    pub allow_private: Vec<Cidr>,
+}
+
+impl EgressPolicy {
+    /// Policy with [`DEFAULT_BLOCKED_DOMAINS`].
+    pub fn with_defaults() -> Self {
+        Self { blocked_domains: DEFAULT_BLOCKED_DOMAINS.iter().map(|s| (*s).to_owned()).collect(), ..Self::default() }
+    }
+
+    /// Host-name level checks (run before any DNS lookup).
+    pub fn check_host(&self, host: &str) -> Result<()> {
+        let h = normalize_host(host);
+        if h.is_empty() {
+            return Err(SwarmError::EgressBlocked("empty host".into()));
+        }
+        if let Ok(ip) = h.parse::<IpAddr>() {
+            self.check_ip(ip)?;
+        }
+        if let Some(d) = self.blocked_domains.iter().find(|d| domain_matches(&h, d)) {
+            return Err(SwarmError::EgressBlocked(format!("host `{h}` matches blocked domain `{d}`")));
+        }
+        if let Some(allow) = &self.allowed_hosts {
+            let matched = allow.iter().any(|a| domain_matches(&h, a));
+            crate::cedar_guard::check_default_egress(&h, matched)?;
+        }
+        Ok(())
+    }
+
+    /// Address-level check.
+    pub fn check_ip(&self, ip: IpAddr) -> Result<()> {
+        if self.allow_private.iter().any(|c| c.contains(ip)) {
+            return Ok(());
+        }
+        match forbidden_ip_reason(ip) {
+            Some(reason) => Err(SwarmError::EgressBlocked(format!("address {ip} is in {reason}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// Enforce read-only HTTP methods (`GET`, `HEAD`, `OPTIONS`) on any host
+    /// listed in `read_only_hosts`.
+    pub fn check_method(&self, host: &str, method: &str) -> Result<()> {
+        let h = normalize_host(host);
+        if self.read_only_hosts.iter().any(|p| domain_matches(&h, p)) {
+            let upper = method.to_ascii_uppercase();
+            if !matches!(upper.as_str(), "GET" | "HEAD" | "OPTIONS") {
+                return Err(SwarmError::EgressBlocked(format!(
+                    "host `{h}` is read-only; HTTP method `{upper}` is forbidden"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Full decision for `host:port` resolving to `resolved` (all must pass).
+    pub fn check(&self, host: &str, port: u16, resolved: &[IpAddr]) -> Result<()> {
+        if port == 0 {
+            return Err(SwarmError::EgressBlocked("port 0".into()));
+        }
+        self.check_host(host)?;
+        let literal = normalize_host(host).parse::<IpAddr>().ok();
+        if resolved.is_empty() && literal.is_none() {
+            return Err(SwarmError::EgressBlocked(format!("host `{host}` resolved to no addresses")));
+        }
+        for ip in resolved {
+            self.check_ip(*ip)?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+/// Sentinel proxy configuration.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SentinelConfig {
+    /// Listen address (`127.0.0.1:0` picks a free port).
+    pub listen: SocketAddr,
+    /// Surrogate token -> real credential. Redacted from `Debug` and omitted
+    /// during serialization.
+    #[serde(default, skip_serializing)]
+    pub surrogates: BTreeMap<String, String>,
+    /// Surrogate token -> hosts (domain suffixes) where it may be swapped.
+    pub surrogate_scopes: BTreeMap<String, Vec<String>>,
+    /// Blocked domains (subdomains included).
+    pub blocked_domains: Vec<String>,
+    /// Optional egress allowlist.
+    pub allowed_hosts: Option<Vec<String>>,
+    /// Hosts restricted to read-only HTTP methods (`GET`, `HEAD`, `OPTIONS`).
+    #[serde(default)]
+    pub read_only_hosts: Vec<String>,
+    /// Networks exempt from the private-address block (tests only).
+    pub allow_private_for_tests: Vec<Cidr>,
+    /// Upstream connect timeout.
+    pub connect_timeout_ms: u64,
+    /// Timeout for reading a request head.
+    pub header_timeout_ms: u64,
+    /// Maximum concurrent client connections.
+    pub max_connections: usize,
+}
+
+impl Default for SentinelConfig {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            surrogates: BTreeMap::new(),
+            surrogate_scopes: BTreeMap::new(),
+            blocked_domains: DEFAULT_BLOCKED_DOMAINS.iter().map(|s| (*s).to_owned()).collect(),
+            allowed_hosts: None,
+            read_only_hosts: Vec::new(),
+            allow_private_for_tests: Vec::new(),
+            connect_timeout_ms: 10_000,
+            header_timeout_ms: 30_000,
+            max_connections: 1024,
+        }
+    }
+}
+
+impl fmt::Debug for SentinelConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SentinelConfig")
+            .field("listen", &self.listen)
+            .field("surrogates", &format_args!("<{} redacted>", self.surrogates.len()))
+            .field("surrogate_scopes", &self.surrogate_scopes.keys().count())
+            .field("blocked_domains", &self.blocked_domains)
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("read_only_hosts", &self.read_only_hosts)
+            .field("allow_private_for_tests", &self.allow_private_for_tests)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("header_timeout_ms", &self.header_timeout_ms)
+            .field("max_connections", &self.max_connections)
+            .finish()
+    }
+}
+
+impl SentinelConfig {
+    /// Register a surrogate for `real`, swappable only towards `hosts`.
+    #[must_use]
+    pub fn with_surrogate(
+        mut self,
+        surrogate: impl Into<String>,
+        real: impl Into<String>,
+        hosts: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let surrogate = surrogate.into();
+        self.surrogate_scopes.insert(surrogate.clone(), hosts.into_iter().map(Into::into).collect());
+        self.surrogates.insert(surrogate, real.into());
+        self
+    }
+
+    /// The pure egress policy derived from this configuration.
+    pub fn policy(&self) -> EgressPolicy {
+        EgressPolicy {
+            blocked_domains: self.blocked_domains.clone(),
+            allowed_hosts: self.allowed_hosts.clone(),
+            read_only_hosts: self.read_only_hosts.clone(),
+            allow_private: self.allow_private_for_tests.clone(),
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        let bad = |s: &str| s.bytes().any(|b| b.is_ascii_control() || b == b' ');
+        for (sur, real) in &self.surrogates {
+            if sur.len() < MIN_SECRET_LEN || real.len() < MIN_SECRET_LEN {
+                return Err(SwarmError::InvalidRequest(format!(
+                    "surrogates and credentials must be at least {MIN_SECRET_LEN} bytes"
+                )));
+            }
+            if bad(sur) || bad(real) {
+                return Err(SwarmError::InvalidRequest(
+                    "surrogates/credentials must not contain whitespace or control bytes".into(),
+                ));
+            }
+            if sur == real {
+                return Err(SwarmError::InvalidRequest("surrogate must differ from the real credential".into()));
+            }
+        }
+        if self.max_connections == 0 {
+            return Err(SwarmError::InvalidRequest("max_connections must be > 0".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Generate a fresh random surrogate token.
+pub fn new_surrogate_token() -> String {
+    format!("swarm_sur_{}", uuid::Uuid::new_v4().simple())
+}
+
+// ---------------------------------------------------------------------------
+// Runtime
+// ---------------------------------------------------------------------------
+
+/// Counters exposed by a running proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SentinelStats {
+    /// Requests / tunnels forwarded upstream.
+    pub forwarded: u64,
+    /// Requests / tunnels rejected by policy.
+    pub blocked: u64,
+    /// Surrogate occurrences swapped for real credentials.
+    pub swapped: u64,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    forwarded: AtomicU64,
+    blocked: AtomicU64,
+    swapped: AtomicU64,
+}
+
+#[derive(Debug)]
+struct SwapRule {
+    surrogate: Vec<u8>,
+    real: Vec<u8>,
+    scope: Option<Vec<String>>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    policy: EgressPolicy,
+    surrogates: Vec<SwapRule>,
+    allowlisted: bool,
+    header_redactor: LeakRedactor,
+    error_redactor: LeakRedactor,
+    reals: Arc<Vec<Vec<u8>>>,
+    connect_timeout: Duration,
+    header_timeout: Duration,
+    counters: Counters,
+}
+
+/// Entry point for starting the proxy.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SentinelProxy;
+
+/// A running proxy; dropping it also stops the proxy.
+#[derive(Debug)]
+pub struct SentinelHandle {
+    /// Bound listen address.
+    pub local_addr: SocketAddr,
+    stop: watch::Sender<bool>,
+    task: Option<JoinHandle<()>>,
+    inner: Arc<Inner>,
+}
+
+impl SentinelHandle {
+    /// `http://host:port` URL for `HTTP_PROXY` / `NetworkMode::ProxyOnly`.
+    pub fn proxy_url(&self) -> String {
+        format!("http://{}", self.local_addr)
+    }
+
+    /// Snapshot of the proxy counters.
+    pub fn stats(&self) -> SentinelStats {
+        let c = &self.inner.counters;
+        SentinelStats {
+            forwarded: c.forwarded.load(Ordering::Relaxed),
+            blocked: c.blocked.load(Ordering::Relaxed),
+            swapped: c.swapped.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Stop accepting, abort live connections and wait for the accept loop.
+    pub async fn shutdown(mut self) {
+        let _ = self.stop.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for SentinelHandle {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+impl SentinelProxy {
+    /// Validate `cfg`, bind the listener and start serving.
+    pub async fn bind(cfg: SentinelConfig) -> Result<SentinelHandle> {
+        cfg.validate()?;
+        let listener = TcpListener::bind(cfg.listen).await?;
+        Self::serve_listener(cfg, listener)
+    }
+
+    /// Synchronous variant of [`SentinelProxy::bind`] for builders running inside
+    /// an active Tokio runtime.
+    pub fn bind_in_runtime(cfg: SentinelConfig) -> Result<SentinelHandle> {
+        cfg.validate()?;
+        let std_listener = std::net::TcpListener::bind(cfg.listen)?;
+        std_listener.set_nonblocking(true)?;
+        let listener = TcpListener::from_std(std_listener)?;
+        Self::serve_listener(cfg, listener)
+    }
+
+    fn serve_listener(cfg: SentinelConfig, listener: TcpListener) -> Result<SentinelHandle> {
+        let local_addr = listener.local_addr()?;
+        let reals: Vec<Vec<u8>> = cfg.surrogates.values().map(|r| r.as_bytes().to_vec()).collect();
+        let inner = Arc::new(Inner {
+            policy: cfg.policy(),
+            surrogates: cfg
+                .surrogates
+                .iter()
+                .map(|(s, r)| SwapRule {
+                    surrogate: s.as_bytes().to_vec(),
+                    real: r.as_bytes().to_vec(),
+                    scope: cfg.surrogate_scopes.get(s).cloned(),
+                })
+                .collect(),
+            allowlisted: cfg.allowed_hosts.is_some(),
+            header_redactor: LeakRedactor::exact_only(cfg.surrogates.values()),
+            error_redactor: LeakRedactor::new(cfg.surrogates.values().chain(cfg.surrogates.keys())),
+            reals: Arc::new(reals),
+            connect_timeout: Duration::from_millis(cfg.connect_timeout_ms.max(1)),
+            header_timeout: Duration::from_millis(cfg.header_timeout_ms.max(1)),
+            counters: Counters::default(),
+        });
+        let (stop, mut stop_rx) = watch::channel(false);
+        let limit = Arc::new(Semaphore::new(cfg.max_connections));
+        let served = Arc::clone(&inner);
+        let task = tokio::spawn(async move {
+            let mut conns = JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { continue };
+                        let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
+                            let _ = write_error(&mut stream, 503, "proxy at connection capacity").await;
+                            continue;
+                        };
+                        let inner = Arc::clone(&served);
+                        conns.spawn(async move {
+                            let _permit = permit;
+                            if let Err(e) = handle_conn(&inner, stream).await {
+                                let safe = inner.error_redactor.redact(&e.to_string());
+                                tracing::debug!(error = %safe, "sentinel connection ended with error");
+                            }
+                        });
+                    }
+                    Some(_) = conns.join_next(), if !conns.is_empty() => {}
+                }
+            }
+            conns.shutdown().await;
+        });
+        Ok(SentinelHandle { local_addr, stop, task: Some(task), inner })
+    }
+}
+
+mod http;
+#[cfg(test)]
+mod tests;
+
+use self::http::{handle_conn, write_error};

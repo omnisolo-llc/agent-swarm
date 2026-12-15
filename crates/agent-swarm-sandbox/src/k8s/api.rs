@@ -1,0 +1,371 @@
+//! Kubernetes REST API adapter backed by [`kube`] and [`k8s_openapi`].
+
+use super::config::{
+    K8S_LABEL_CREATED_AT_MS, K8S_LABEL_OWNER_HOST, K8S_LABEL_OWNER_PID, K8S_LABEL_TTL_S, K8sConfig, K8sOwnedObject,
+    K8sSandboxMode, K8sTransport, LiveKind, OwnedMeta, claim_sandbox_name, pod_is_ready,
+};
+use crate::env_guard::redact_swarm_error;
+use crate::http_client::{HttpEndpoint, join_encoded_path};
+use crate::provider::ExecOutput;
+use agent_swarm_core::{Result, SwarmError};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use http::{Request, Uri};
+use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::networking::v1::NetworkPolicy;
+use kube::api::{Api, ApiResource, DeleteParams, DynamicObject, GroupVersionKind, ListParams, PostParams};
+use kube::{Client, Config};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// Connected `kube::Client` for `K8sTransport::HttpApi`.
+pub(super) struct K8sApiClient {
+    client: Client,
+    namespace: String,
+    timeout_ms: u64,
+    token: Option<String>,
+    pub(super) has_exec_wrapper: bool,
+}
+
+impl K8sApiClient {
+    pub(super) fn connect(cfg: &K8sConfig) -> Result<Option<Self>> {
+        let K8sTransport::HttpApi { api_server, bearer_token_env, exec_wrapper } = &cfg.transport else {
+            return Ok(None);
+        };
+        let (authority, base_path) = match HttpEndpoint::parse(api_server)? {
+            HttpEndpoint::Tcp { authority, base_path } => (authority, base_path),
+            HttpEndpoint::Unix { .. } => {
+                return Err(SwarmError::Unsupported(format!(
+                    "k8s HTTP API endpoint `{api_server}` must use http:// or tcp://"
+                )));
+            }
+        };
+        let token = match bearer_token_env {
+            Some(var) => Some(
+                std::env::var(var)
+                    .map_err(|_| SwarmError::Unsupported(format!("k8s bearer token env var `{var}` is not set")))?,
+            ),
+            None => None,
+        };
+        let uri_str = format!("http://{authority}{base_path}");
+        let uri: Uri = uri_str
+            .parse()
+            .map_err(|e| SwarmError::InvalidRequest(format!("invalid k8s api_server `{api_server}`: {e}")))?;
+        let mut config = Config::new(uri);
+        config.default_namespace = cfg.namespace.clone();
+        let timeout = Duration::from_millis(cfg.cli_timeout_ms);
+        config.connect_timeout = Some(timeout);
+        config.read_timeout = Some(timeout);
+        config.write_timeout = Some(timeout);
+        config.default_retry = false;
+        if let Some(tok) = token.as_deref() {
+            let mut hdr = HeaderValue::from_str(&format!("Bearer {tok}")).map_err(|_| {
+                SwarmError::InvalidRequest("k8s bearer token contains invalid HTTP header bytes".into())
+            })?;
+            hdr.set_sensitive(true);
+            config.headers.push((AUTHORIZATION, hdr));
+        }
+        let client = Client::try_from(config).map_err(|e| {
+            let secrets: Vec<String> = token.iter().cloned().collect();
+            redact_swarm_error(SwarmError::Sandbox(format!("failed to construct k8s client: {e}")), &secrets)
+        })?;
+        Ok(Some(Self {
+            client,
+            namespace: cfg.namespace.clone(),
+            timeout_ms: cfg.cli_timeout_ms,
+            token,
+            has_exec_wrapper: exec_wrapper.is_some(),
+        }))
+    }
+
+    fn all_secrets(&self, extra: &[String]) -> Vec<String> {
+        let mut out = extra.to_vec();
+        if let Some(tok) = self.token.as_deref() {
+            out.push(tok.to_owned());
+        }
+        out
+    }
+
+    fn map_err(&self, err: kube::Error, context: &str, extra_secrets: &[String]) -> SwarmError {
+        redact_swarm_error(SwarmError::Sandbox(format!("{context}: {err}")), &self.all_secrets(extra_secrets))
+    }
+
+    async fn timed<T>(
+        &self,
+        timeout_ms: u64,
+        fut: impl std::future::Future<Output = std::result::Result<T, kube::Error>>,
+    ) -> Result<std::result::Result<T, kube::Error>> {
+        tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await.map_err(|_| SwarmError::Timeout(timeout_ms))
+    }
+
+    fn dynamic_api(&self, api_version: &str, kind: &str, plural: &str) -> Api<DynamicObject> {
+        let (group, version) = api_version.split_once('/').unwrap_or(("", api_version));
+        let gvk = GroupVersionKind::gvk(group, version, kind);
+        let ar = ApiResource::from_gvk_with_plural(&gvk, plural);
+        Api::namespaced_with(self.client.clone(), &self.namespace, &ar)
+    }
+
+    pub(super) async fn create_network_policy(&self, np: &NetworkPolicy, secrets: &[String]) -> Result<()> {
+        let api: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), &self.namespace);
+        match self.timed(self.timeout_ms, api.create(&PostParams::default(), np)).await? {
+            Ok(_) => Ok(()),
+            Err(e) if is_api_status(&e, 409) => Ok(()),
+            Err(e) => Err(self.map_err(e, "k8s API create NetworkPolicy failed", secrets)),
+        }
+    }
+
+    pub(super) async fn create_pod(&self, pod: &Pod, secrets: &[String]) -> Result<()> {
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        self.timed(self.timeout_ms, api.create(&PostParams::default(), pod))
+            .await?
+            .map(|_| ())
+            .map_err(|e| self.map_err(e, "k8s API create Pod failed", secrets))
+    }
+
+    pub(super) async fn create_dynamic(
+        &self,
+        api_version: &str,
+        kind: &str,
+        plural: &str,
+        doc: &Value,
+        secrets: &[String],
+    ) -> Result<()> {
+        let obj: DynamicObject = serde_json::from_value(doc.clone())?;
+        let api = self.dynamic_api(api_version, kind, plural);
+        self.timed(self.timeout_ms, api.create(&PostParams::default(), &obj))
+            .await?
+            .map(|_| ())
+            .map_err(|e| self.map_err(e, &format!("k8s API create {kind} failed"), secrets))
+    }
+
+    pub(super) async fn delete_resources(&self, cfg: &K8sConfig, id: &str, kind: LiveKind) -> Result<()> {
+        let dp = DeleteParams::default();
+        match kind {
+            LiveKind::Pod => {
+                let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+                let pod_res = self.delete_ignore_404(pods.delete(id, &dp), &format!("pod/{id}")).await;
+                let nps: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), &self.namespace);
+                let np_res = self
+                    .delete_ignore_404(nps.delete(&format!("{id}-egress"), &dp), &format!("networkpolicy/{id}-egress"))
+                    .await;
+                pod_res.and(np_res)
+            }
+            LiveKind::Sandbox => {
+                let sbx = self.dynamic_api(&cfg.sandbox_api_version, "Sandbox", "sandboxes");
+                let sbx_res = self.delete_ignore_404(sbx.delete(id, &dp), &format!("sandbox/{id}")).await;
+                let nps: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), &self.namespace);
+                let np_res = self
+                    .delete_ignore_404(nps.delete(&format!("{id}-egress"), &dp), &format!("networkpolicy/{id}-egress"))
+                    .await;
+                sbx_res.and(np_res)
+            }
+            LiveKind::Claim => {
+                let claims = self.dynamic_api(&cfg.extensions_api_version, "SandboxClaim", "sandboxclaims");
+                self.delete_ignore_404(claims.delete(id, &dp), &format!("sandboxclaim/{id}")).await
+            }
+        }
+    }
+
+    async fn delete_ignore_404<T>(
+        &self,
+        fut: impl std::future::Future<Output = std::result::Result<T, kube::Error>>,
+        label: &str,
+    ) -> Result<()> {
+        match self.timed(self.timeout_ms, fut).await? {
+            Ok(_) => Ok(()),
+            Err(e) if is_api_status(&e, 404) => Ok(()),
+            Err(e) => Err(self.map_err(e, &format!("k8s API DELETE {label} failed"), &[])),
+        }
+    }
+
+    pub(super) async fn wait_pod_ready(&self, name: &str, ready_timeout_s: u64) -> Result<()> {
+        let secs = ready_timeout_s.max(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        loop {
+            let pod = self
+                .timed(self.timeout_ms, api.get(name))
+                .await?
+                .map_err(|e| self.map_err(e, &format!("k8s API GET pod/{name} failed"), &[]))?;
+            match typed_pod_is_ready(&pod) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(reason) => return Err(SwarmError::Sandbox(format!("pod/{name} failed readiness: {reason}"))),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(SwarmError::Timeout(secs * 1000));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    pub(super) async fn wait_dynamic_ready(
+        &self,
+        api_version: &str,
+        kind: &str,
+        plural: &str,
+        name: &str,
+        ready_timeout_s: u64,
+    ) -> Result<()> {
+        let secs = ready_timeout_s.max(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        let api = self.dynamic_api(api_version, kind, plural);
+        loop {
+            let obj = self
+                .timed(self.timeout_ms, api.get(name))
+                .await?
+                .map_err(|e| self.map_err(e, &format!("k8s API GET {plural}/{name} failed"), &[]))?;
+            match pod_is_ready(&obj.data) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(reason) => return Err(SwarmError::Sandbox(format!("{plural}/{name} failed readiness: {reason}"))),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(SwarmError::Timeout(secs * 1000));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    pub(super) async fn wait_claim_bound(
+        &self,
+        api_version: &str,
+        name: &str,
+        ready_timeout_s: u64,
+        secrets: &[String],
+    ) -> Result<String> {
+        let secs = ready_timeout_s.max(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        let api = self.dynamic_api(api_version, "SandboxClaim", "sandboxclaims");
+        loop {
+            let obj = self
+                .timed(self.timeout_ms, api.get(name))
+                .await?
+                .map_err(|e| self.map_err(e, "k8s API claim lookup failed", secrets))?;
+            if let Some(bound) = claim_sandbox_name(&obj.data) {
+                return Ok(bound);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(SwarmError::Timeout(secs * 1000));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    pub(super) async fn exec_pod(
+        &self,
+        pod: &str,
+        body: &Value,
+        timeout_ms: u64,
+        secrets: &[String],
+    ) -> Result<ExecOutput> {
+        let path = join_encoded_path("/api/v1/namespaces", &[&self.namespace, "pods", pod, "exec"]);
+        let payload = serde_json::to_vec(body)?;
+        let req = Request::post(path)
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .body(payload)
+            .map_err(|e| SwarmError::InvalidRequest(format!("failed to build k8s exec request: {e}")))?;
+        self.timed(timeout_ms, self.client.request::<ExecOutput>(req))
+            .await?
+            .map_err(|e| self.map_err(e, "k8s API pod exec failed", secrets))
+    }
+
+    pub(super) async fn list_owned(&self, cfg: &K8sConfig, selector: &str) -> Result<Vec<OwnedMeta>> {
+        let lp = ListParams::default().labels(selector);
+        match &cfg.mode {
+            K8sSandboxMode::Pod => {
+                let api: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+                let list = self
+                    .timed(self.timeout_ms, api.list(&lp))
+                    .await?
+                    .map_err(|e| self.map_err(e, "k8s API list failed", &[]))?;
+                Ok(list
+                    .items
+                    .into_iter()
+                    .filter_map(|p| owned_meta_from("pod", p.metadata.name?, p.metadata.labels.as_ref()))
+                    .collect())
+            }
+            K8sSandboxMode::Direct => {
+                let api = self.dynamic_api(&cfg.sandbox_api_version, "Sandbox", "sandboxes");
+                let list = self
+                    .timed(self.timeout_ms, api.list(&lp))
+                    .await?
+                    .map_err(|e| self.map_err(e, "k8s API list failed", &[]))?;
+                Ok(list
+                    .items
+                    .into_iter()
+                    .filter_map(|o| {
+                        let kind = o
+                            .types
+                            .as_ref()
+                            .filter(|t| !t.kind.is_empty())
+                            .map_or_else(|| "sandbox".to_owned(), |t| t.kind.to_ascii_lowercase());
+                        owned_meta_from(&kind, o.metadata.name?, o.metadata.labels.as_ref())
+                    })
+                    .collect())
+            }
+            K8sSandboxMode::Claim { .. } => {
+                let api = self.dynamic_api(&cfg.extensions_api_version, "SandboxClaim", "sandboxclaims");
+                let list = self
+                    .timed(self.timeout_ms, api.list(&lp))
+                    .await?
+                    .map_err(|e| self.map_err(e, "k8s API list failed", &[]))?;
+                Ok(list
+                    .items
+                    .into_iter()
+                    .filter_map(|o| {
+                        let kind = o
+                            .types
+                            .as_ref()
+                            .filter(|t| !t.kind.is_empty())
+                            .map_or_else(|| "sandboxclaim".to_owned(), |t| t.kind.to_ascii_lowercase());
+                        owned_meta_from(&kind, o.metadata.name?, o.metadata.labels.as_ref())
+                    })
+                    .collect())
+            }
+        }
+    }
+}
+
+fn owned_meta_from(kind: &str, name: String, labels: Option<&BTreeMap<String, String>>) -> Option<OwnedMeta> {
+    let label = |k: &str| labels.and_then(|m| m.get(k)).cloned().unwrap_or_default();
+    Some(OwnedMeta {
+        obj: K8sOwnedObject {
+            kind: kind.to_owned(),
+            name,
+            owner_pid: label(K8S_LABEL_OWNER_PID).parse().ok(),
+            owner_host: label(K8S_LABEL_OWNER_HOST),
+        },
+        created_at_ms: label(K8S_LABEL_CREATED_AT_MS).parse().ok(),
+        ttl_s: label(K8S_LABEL_TTL_S).parse().ok(),
+    })
+}
+
+fn typed_pod_is_ready(pod: &Pod) -> std::result::Result<bool, String> {
+    let Some(status) = pod.status.as_ref() else {
+        return Ok(false);
+    };
+    let phase = status.phase.as_deref().unwrap_or("");
+    if phase == "Failed" || phase == "Succeeded" {
+        let reason = status.message.as_deref().or(status.reason.as_deref()).unwrap_or(if phase == "Succeeded" {
+            "pod exited prematurely"
+        } else {
+            "pod failed"
+        });
+        return Err(reason.to_owned());
+    }
+    if let Some(conds) = status.conditions.as_deref().filter(|c| !c.is_empty()) {
+        return Ok(conds.iter().any(|c| c.type_ == "Ready" && c.status == "True"));
+    }
+    Ok(phase == "Running")
+}
+
+fn is_api_status(err: &kube::Error, code: u16) -> bool {
+    matches!(
+        err,
+        kube::Error::Api(s)
+            if s.code == code
+                || (code == 404 && s.reason.eq_ignore_ascii_case("NotFound"))
+                || (code == 409 && s.reason.eq_ignore_ascii_case("AlreadyExists"))
+    )
+}
