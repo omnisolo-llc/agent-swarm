@@ -593,15 +593,20 @@ pub fn event_to_pb(ev: &SwarmEvent) -> pb::SwarmEvent {
         SwarmEventKind::AgentThoughtChunk { text } => {
             pb::swarm_event::Payload::AgentThoughtChunk(pb::AgentThoughtChunk { text: text.clone() })
         }
-        SwarmEventKind::ToolCall { id, title, status } => pb::swarm_event::Payload::ToolCall(pb::ToolCall {
-            id: id.clone(),
-            title: title.clone(),
-            status: status.clone(),
-        }),
-        SwarmEventKind::PermissionDecision { tool, decision } => {
+        SwarmEventKind::ToolCall { id, title, status, kind, target } => {
+            pb::swarm_event::Payload::ToolCall(pb::ToolCall {
+                id: id.clone(),
+                title: title.clone(),
+                status: status.clone(),
+                kind: kind.clone(),
+                target: target.clone(),
+            })
+        }
+        SwarmEventKind::PermissionDecision { tool, decision, tool_call_id } => {
             pb::swarm_event::Payload::PermissionDecision(pb::PermissionDecision {
                 tool: tool.clone(),
                 decision: decision.clone(),
+                tool_call_id: tool_call_id.clone(),
             })
         }
         SwarmEventKind::UsageUpdate { usage } => {

@@ -1,12 +1,12 @@
 //! Harness driver and live session traits.
 
 use crate::read_policy::{
-    extract_request_paths, is_local_filesystem_search_tool, is_path_within_roots, normalize_root,
+    extract_request_paths, extract_web_search_paths, is_path_within_roots, is_web_search_tool, normalize_root,
 };
 use crate::redact::{RedactedMcpList, extend_redactor};
 use agent_swarm_core::{
-    FenceToken, HarnessCapabilities, HarnessKind, IdentityWrapper, LossReport, ProcessWrapper, RedactedMap, Result,
-    SessionCapsule, SessionId, SwarmEventKind, Usage,
+    FenceToken, HarnessCapabilities, HarnessKind, IdentityWrapper, LossReport, PermissionMode, ProcessWrapper,
+    RedactedMap, Result, SessionCapsule, SessionId, SwarmEventKind, Usage,
 };
 use agent_swarm_sandbox::LeakRedactor;
 use async_trait::async_trait;
@@ -160,13 +160,39 @@ impl AllowReadOnlyAndMcpPolicy {
         .flatten()
         .collect();
 
-        // Fail closed before any allow decision if any candidate contains shell
-        // metacharacters or explicit execution/mutation tool tokens. When `kind`
-        // is explicitly `search` or `fetch`, allow bare `&`, `<`, `>` in query
-        // strings / URLs while still blocking `&&`, `|`, `;`, backticks, `$(`,
-        // newlines, and unsafe tokens.
+        let structured_tool_ids: Vec<&str> = [
+            request.raw.get("name").and_then(serde_json::Value::as_str),
+            request.raw.get("toolName").and_then(serde_json::Value::as_str),
+            request.raw.get("serverName").and_then(serde_json::Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        let title_for_web_check = request.raw.get("title").and_then(serde_json::Value::as_str).unwrap_or(&request.tool);
+        let is_web_search =
+            kind.as_deref() == Some("search") && is_web_search_tool(Some("search"), title_for_web_check, &request.raw);
+
+        // Fail closed before any allow decision if any checked candidate contains
+        // shell metacharacters or explicit execution/mutation tool tokens. When
+        // `kind == "search"` is a verified external web search:
+        // - inspect `structured_tool_ids` (`name`, `toolName`, `serverName`) with the
+        //   full token + pipe check;
+        // - inspect free-form query text (`request.tool`, `title`) for shell-injection
+        //   metacharacters (`;`, `` ` ``, `$(`, `&&`, newlines) and shell/exec
+        //   tools (`bash`, `sh`, `curl`, etc.), while permitting normal prose
+        //   search words ("move", "write", "edit", "delete") and single `|`.
         let allow_query_angle_chars = matches!(kind.as_deref(), Some("search" | "fetch"));
-        if candidates.iter().any(|c| contains_unsafe_shell_or_exec_token(c, allow_query_angle_chars)) {
+        if is_web_search {
+            if structured_tool_ids.iter().any(|c| contains_unsafe_shell_or_exec_token(c, true))
+                || [Some(request.tool.as_str()), request.raw.get("title").and_then(serde_json::Value::as_str)]
+                    .into_iter()
+                    .flatten()
+                    .any(contains_unsafe_web_query_injection)
+            {
+                return false;
+            }
+        } else if candidates.iter().any(|c| contains_unsafe_shell_or_exec_token(c, allow_query_angle_chars)) {
             return false;
         }
 
@@ -198,20 +224,24 @@ impl AllowReadOnlyAndMcpPolicy {
                     .all(|p| is_path_within_roots(p, self.workdir.as_deref(), &self.allowed_read_roots))
             }
             Some("search") => {
-                let extracted = extract_request_paths(Some("search"), &request.tool, &request.raw);
-                if extracted.malformed {
-                    return false;
-                }
-                if !extracted.paths.is_empty() {
+                if is_web_search {
+                    let extracted = extract_web_search_paths(&request.tool, &request.raw);
+                    if extracted.malformed {
+                        return false;
+                    }
                     return extracted
                         .paths
                         .iter()
                         .all(|p| is_path_within_roots(p, self.workdir.as_deref(), &self.allowed_read_roots));
                 }
-                if is_local_filesystem_search_tool(&candidates) {
-                    return !self.allowed_read_roots.is_empty();
+                let extracted = extract_request_paths(Some("search"), &request.tool, &request.raw);
+                if extracted.malformed || extracted.paths.is_empty() {
+                    return false;
                 }
-                true
+                extracted
+                    .paths
+                    .iter()
+                    .all(|p| is_path_within_roots(p, self.workdir.as_deref(), &self.allowed_read_roots))
             }
             Some("fetch" | "think") => {
                 let extracted = extract_request_paths(kind.as_deref(), &request.tool, &request.raw);
@@ -388,13 +418,21 @@ fn contains_unsafe_shell_or_exec_token(raw: &str, allow_query_angle_chars: bool)
     if !allow_query_angle_chars && raw.contains(['&', '>', '<']) {
         return true;
     }
+    has_matching_token(raw, is_explicit_unsafe_tool_token)
+}
+
+fn contains_unsafe_web_query_injection(raw: &str) -> bool {
+    raw.contains([';', '`', '\n', '\r']) || raw.contains("$(") || raw.contains("&&") || raw.contains("||")
+}
+
+fn has_matching_token(raw: &str, pred: fn(&str) -> bool) -> bool {
     raw.split(|c: char| c.is_whitespace() || matches!(c, ':' | '(' | ')' | '/' | ',' | '='))
         .map(str::trim)
         .filter(|tok| !tok.is_empty())
-        .any(|tok| is_explicit_unsafe_tool_token(&tok.to_ascii_lowercase()))
+        .any(|tok| pred(&tok.to_ascii_lowercase()))
 }
 
-fn is_explicit_unsafe_tool_token(token: &str) -> bool {
+fn is_explicit_exec_tool_token(token: &str) -> bool {
     matches!(
         token,
         "bash"
@@ -413,26 +451,33 @@ fn is_explicit_unsafe_tool_token(token: &str) -> bool {
             | "execute_command"
             | "run_command"
             | "command_execution"
-            | "write"
-            | "write_file"
-            | "write_to_file"
-            | "edit"
-            | "edit_file"
-            | "replace_file_content"
-            | "multi_replace_file_content"
-            | "patch"
-            | "apply_patch"
-            | "delete"
-            | "delete_file"
-            | "remove"
-            | "move"
-            | "rm"
-            | "mv"
-            | "chmod"
-            | "chown"
             | "curl"
             | "wget"
     )
+}
+
+fn is_explicit_unsafe_tool_token(token: &str) -> bool {
+    is_explicit_exec_tool_token(token)
+        || matches!(
+            token,
+            "write"
+                | "write_file"
+                | "write_to_file"
+                | "edit"
+                | "edit_file"
+                | "replace_file_content"
+                | "multi_replace_file_content"
+                | "patch"
+                | "apply_patch"
+                | "delete"
+                | "delete_file"
+                | "remove"
+                | "move"
+                | "rm"
+                | "mv"
+                | "chmod"
+                | "chown"
+        )
 }
 
 impl PermissionHook for AllowReadOnlyAndMcpPolicy {
@@ -474,6 +519,8 @@ pub struct SessionContext {
     pub mcp_servers: Vec<serde_json::Value>,
     /// Additional workspace directories passed to ACP `session/new`/`session/load`.
     pub additional_dirs: Vec<String>,
+    /// Governance permission mode configured for the runtime (e.g. `ReadOnlyAndMcp`).
+    pub permission_mode: PermissionMode,
     /// Outbound leak redactor seeded by the orchestrator (plus harness-local secrets).
     pub redactor: Option<LeakRedactor>,
 }
@@ -487,6 +534,7 @@ impl fmt::Debug for SessionContext {
             .field("model", &self.model)
             .field("wrapper", &self.wrapper)
             .field("permission_hook", &self.permission_hook)
+            .field("permission_mode", &self.permission_mode)
             .field("mcp_servers", &RedactedMcpList(&self.mcp_servers))
             .field("additional_dirs", &self.additional_dirs)
             .field("has_redactor", &self.redactor.is_some())
@@ -504,10 +552,18 @@ impl SessionContext {
             model: None,
             wrapper: Arc::new(IdentityWrapper),
             permission_hook: Arc::new(AllowOncePolicy),
+            permission_mode: PermissionMode::AllowOnce,
             mcp_servers: Vec::new(),
             additional_dirs: Vec::new(),
             redactor: None,
         }
+    }
+
+    /// Set the governance permission mode forwarded to harness drivers.
+    #[must_use]
+    pub fn with_permission_mode(mut self, mode: PermissionMode) -> Self {
+        self.permission_mode = mode;
+        self
     }
 
     /// Set additional directories passed to ACP sessions.

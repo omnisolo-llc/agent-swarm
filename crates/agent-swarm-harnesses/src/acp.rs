@@ -23,7 +23,7 @@ use crate::driver::{
     AgentHarnessDriver, LiveSession, PermissionHook, PermissionOption, PermissionRequest, SessionContext, TurnOutcome,
 };
 use crate::process::ManagedChild;
-use crate::read_policy::{is_local_filesystem_search_tool, payload_has_local_path_args};
+use crate::read_policy::{bounded_target_summary, extract_request_paths, is_web_search_tool};
 use crate::redact::{scrub_error, scrub_event_kind};
 use agent_swarm_core::{
     HarnessCapabilities, HarnessKind, MAX_RECORDED_TOOL_NAMES, ProcessSpec, RedactedMap, Result, SessionId, SwarmError,
@@ -37,7 +37,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -325,13 +325,20 @@ struct RpcError {
 
 type RpcReply = std::result::Result<Value, RpcError>;
 
+const MAX_RECENT_LATE_TOOL_IDS: usize = 128;
+
 /// Per-turn streaming accumulator.
 struct TurnBuffer {
     active: bool,
+    accept_late_tool_updates: bool,
     text: String,
     saw_tool_call: bool,
     quota_signal: Option<QuotaFrame>,
     tool_titles: HashMap<String, String>,
+    tool_kinds: HashMap<String, Option<String>>,
+    tool_targets: HashMap<String, Option<String>>,
+    recent_turn_tools: VecDeque<String>,
+    recent_turn_meta: HashMap<String, (String, Option<String>, Option<String>)>,
     seen_tool_ids: BTreeSet<String>,
     tool_calls_count: u32,
     tool_names: Vec<String>,
@@ -346,10 +353,15 @@ impl TurnBuffer {
     fn new(redactor: &LeakRedactor) -> Self {
         Self {
             active: false,
+            accept_late_tool_updates: false,
             text: String::new(),
             saw_tool_call: false,
             quota_signal: None,
             tool_titles: HashMap::new(),
+            tool_kinds: HashMap::new(),
+            tool_targets: HashMap::new(),
+            recent_turn_tools: VecDeque::new(),
+            recent_turn_meta: HashMap::new(),
             seen_tool_ids: BTreeSet::new(),
             tool_calls_count: 0,
             tool_names: Vec::new(),
@@ -464,10 +476,15 @@ impl RpcPeer {
     fn begin_turn(&self) {
         let mut turn = self.turn.lock();
         turn.active = true;
+        turn.accept_late_tool_updates = false;
         turn.text.clear();
         turn.saw_tool_call = false;
         turn.quota_signal = None;
         turn.tool_titles.clear();
+        turn.tool_kinds.clear();
+        turn.tool_targets.clear();
+        turn.recent_turn_tools.clear();
+        turn.recent_turn_meta.clear();
         turn.seen_tool_ids.clear();
         turn.tool_calls_count = 0;
         turn.tool_names.clear();
@@ -498,7 +515,25 @@ impl RpcPeer {
         ) = {
             let mut turn = self.turn.lock();
             turn.active = false;
+            turn.accept_late_tool_updates = true;
+            turn.recent_turn_tools.clear();
+            turn.recent_turn_meta.clear();
+            let seen_ids: Vec<String> = turn.seen_tool_ids.iter().cloned().collect();
+            for id in seen_ids {
+                if turn.recent_turn_tools.len() >= MAX_RECENT_LATE_TOOL_IDS
+                    && let Some(evicted) = turn.recent_turn_tools.pop_front()
+                {
+                    turn.recent_turn_meta.remove(&evicted);
+                }
+                let title = turn.tool_titles.get(&id).cloned().unwrap_or_default();
+                let kind = turn.tool_kinds.get(&id).cloned().unwrap_or(None);
+                let target = turn.tool_targets.get(&id).cloned().unwrap_or(None);
+                turn.recent_turn_tools.push_back(id.clone());
+                turn.recent_turn_meta.insert(id, (title, kind, target));
+            }
             turn.tool_titles.clear();
+            turn.tool_kinds.clear();
+            turn.tool_targets.clear();
             turn.seen_tool_ids.clear();
             turn.seen_tool_names.clear();
             turn.counted_search_ids.clear();
@@ -609,6 +644,12 @@ impl RpcPeer {
 
     fn decide_permission(&self, params: &Value) -> Value {
         let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+        let tool_call_id = tool_call
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let tool = tool_call
             .get("title")
             .and_then(Value::as_str)
@@ -655,7 +696,7 @@ impl RpcPeer {
                         "ACP permission request rejected"
                     );
                 }
-                self.emit(SwarmEventKind::PermissionDecision { tool, decision });
+                self.emit(SwarmEventKind::PermissionDecision { tool, decision, tool_call_id });
                 json!({ "outcome": { "outcome": "selected", "optionId": option.option_id } })
             }
             None => {
@@ -668,7 +709,7 @@ impl RpcPeer {
                     name = %req_name,
                     "ACP permission request cancelled"
                 );
-                self.emit(SwarmEventKind::PermissionDecision { tool, decision: "cancelled".into() });
+                self.emit(SwarmEventKind::PermissionDecision { tool, decision: "cancelled".into(), tool_call_id });
                 json!({ "outcome": { "outcome": "cancelled" } })
             }
         }
@@ -684,7 +725,24 @@ impl RpcPeer {
         let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or_default();
         let mut turn = self.turn.lock();
         if !turn.active {
-            // History replay during `session/load` and idle-time updates are not turn output.
+            // History replay during `session/load` and idle updates are ignored, except late
+            // completion/failure `tool_call_update`s for calls issued in the just-finished turn.
+            if kind == "tool_call_update" && turn.accept_late_tool_updates {
+                let id = update.get("toolCallId").and_then(Value::as_str).unwrap_or_default().to_owned();
+                if let Some((cached_title, cached_kind, cached_target)) = turn.recent_turn_meta.get(&id).cloned() {
+                    let explicit_title = update.get("title").and_then(Value::as_str);
+                    let title = explicit_title.map(str::to_owned).unwrap_or(cached_title);
+                    let acp_kind = update.get("kind").and_then(Value::as_str);
+                    let semantic_kind = derive_acp_tool_kind(acp_kind, &title, update).or(cached_kind);
+                    let target = extract_acp_tool_target(&self.redactor, update, explicit_title)
+                        .or(cached_target)
+                        .or_else(|| bounded_target_summary(&self.redactor.redact(&title)));
+                    let status = update.get("status").and_then(Value::as_str).unwrap_or("in_progress").to_owned();
+                    turn.recent_turn_meta.insert(id.clone(), (title.clone(), semantic_kind.clone(), target.clone()));
+                    drop(turn);
+                    self.emit(SwarmEventKind::ToolCall { id, title, status, kind: semantic_kind, target });
+                }
+            }
             return;
         }
         let event = match kind {
@@ -704,7 +762,8 @@ impl RpcPeer {
             "tool_call" | "tool_call_update" => {
                 turn.saw_tool_call = true;
                 let id = update.get("toolCallId").and_then(Value::as_str).unwrap_or_default().to_owned();
-                let title = match update.get("title").and_then(Value::as_str) {
+                let explicit_title = update.get("title").and_then(Value::as_str);
+                let title = match explicit_title {
                     Some(title) => {
                         turn.tool_titles.insert(id.clone(), title.to_owned());
                         title.to_owned()
@@ -731,9 +790,20 @@ impl RpcPeer {
                         turn.web_searches_count = turn.web_searches_count.saturating_add(1);
                     }
                 }
+                let semantic_kind = derive_acp_tool_kind(acp_kind, &title, update)
+                    .or_else(|| turn.tool_kinds.get(&id).cloned().flatten());
+                if let Some(ref k) = semantic_kind {
+                    turn.tool_kinds.insert(id.clone(), Some(k.clone()));
+                }
+                let target = extract_acp_tool_target(&self.redactor, update, explicit_title)
+                    .or_else(|| turn.tool_targets.get(&id).cloned().flatten())
+                    .or_else(|| bounded_target_summary(&self.redactor.redact(&title)));
+                if let Some(ref t) = target {
+                    turn.tool_targets.insert(id.clone(), Some(t.clone()));
+                }
                 let default_status = if kind == "tool_call" { "pending" } else { "in_progress" };
                 let status = update.get("status").and_then(Value::as_str).unwrap_or(default_status).to_owned();
-                Some(SwarmEventKind::ToolCall { id, title, status })
+                Some(SwarmEventKind::ToolCall { id, title, status, kind: semantic_kind, target })
             }
             _ => None,
         };
@@ -742,6 +812,63 @@ impl RpcPeer {
             self.emit(event);
         }
     }
+}
+
+fn derive_acp_tool_kind(acp_kind: Option<&str>, title: &str, update: &Value) -> Option<String> {
+    if is_web_search_tool(acp_kind, title, update) {
+        return Some("search".into());
+    }
+    let has_mcp_marker = update.get("serverName").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+        || [update.get("name").and_then(Value::as_str), update.get("toolName").and_then(Value::as_str)]
+            .into_iter()
+            .flatten()
+            .any(|n| n == "call_mcp_tool" || n.starts_with("mcp__") || n.starts_with("mcp_"));
+    if has_mcp_marker {
+        return Some("mcp".into());
+    }
+    let raw = acp_kind?.trim().to_ascii_lowercase();
+    let mapped = match raw.as_str() {
+        "read" => "read",
+        "search" => "search",
+        "edit" | "write" | "patch" | "delete" | "move" | "remove" => "edit",
+        "execute" | "shell" | "bash" | "terminal" | "command" => "execute",
+        "fetch" | "think" | "other" => raw.as_str(),
+        "" => return None,
+        other => other,
+    };
+    Some(mapped.to_owned())
+}
+
+fn extract_acp_tool_target(redactor: &LeakRedactor, update: &Value, explicit_title: Option<&str>) -> Option<String> {
+    let extracted = extract_request_paths(None, "", update);
+    if let Some(path) = extracted.paths.first() {
+        return bounded_target_summary(&redactor.redact(path));
+    }
+    for pointer in [
+        "/rawInput/query",
+        "/rawInput/Query",
+        "/rawInput/q",
+        "/args/query",
+        "/args/q",
+        "/rawInput/ToolName",
+        "/rawInput/toolName",
+        "/args/ToolName",
+        "/args/toolName",
+    ] {
+        if let Some(v) = update.pointer(pointer).and_then(Value::as_str)
+            && !v.trim().is_empty()
+        {
+            return bounded_target_summary(&redactor.redact(v));
+        }
+    }
+    for key in ["toolName", "name"] {
+        if let Some(v) = update.get(key).and_then(Value::as_str)
+            && !v.trim().is_empty()
+        {
+            return bounded_target_summary(&redactor.redact(v));
+        }
+    }
+    explicit_title.map(str::trim).filter(|t| !t.is_empty()).and_then(|t| bounded_target_summary(&redactor.redact(t)))
 }
 
 fn collect_additional_dirs(cfg_dirs: &[String], ctx_dirs: &[String]) -> Vec<String> {
@@ -754,41 +881,6 @@ fn collect_additional_dirs(cfg_dirs: &[String], ctx_dirs: &[String]) -> Vec<Stri
         }
     }
     out
-}
-
-fn is_web_search_tool(acp_kind: Option<&str>, title: &str, update: &Value) -> bool {
-    let candidates: Vec<&str> =
-        [Some(title), update.get("name").and_then(Value::as_str), update.get("toolName").and_then(Value::as_str)]
-            .into_iter()
-            .flatten()
-            .collect();
-
-    if is_local_filesystem_search_tool(&candidates) || payload_has_local_path_args(update) {
-        return false;
-    }
-
-    let explicit_web = candidates.iter().any(|c| {
-        let lower = c.to_ascii_lowercase();
-        lower.contains("web_search")
-            || lower.contains("search_web")
-            || lower.contains("websearch")
-            || lower.contains("web search")
-            || lower.contains("internet_search")
-    });
-    if explicit_web {
-        return true;
-    }
-
-    if acp_kind.is_some_and(|k| k.trim().eq_ignore_ascii_case("search")) {
-        let has_query_arg = [update.get("rawInput"), update.get("args"), Some(update)]
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_object)
-            .any(|m| m.keys().any(|k| matches!(k.to_ascii_lowercase().as_str(), "query" | "q" | "search_query")));
-        return has_query_arg;
-    }
-
-    false
 }
 
 fn content_text(update: &Value) -> Option<String> {
@@ -1559,5 +1651,72 @@ mod tests {
             assert!(!line.contains(canary), "unredacted secret leaked into tracing log: {line}");
             assert!(line.contains("[REDACTED]"), "expected redaction marker in tracing log: {line}");
         }
+    }
+
+    #[tokio::test]
+    async fn late_tool_call_update_after_turn_end_emits_completion_while_session_load_replay_stays_ignored() {
+        let (mut child, io) = ManagedChild::spawn(&ProcessSpec::new("/bin/cat")).await.unwrap();
+        let (events, mut rx) = broadcast::channel(32);
+        let peer = RpcPeer::new(
+            io.stdin,
+            events,
+            Arc::new(crate::driver::AllowOncePolicy),
+            SessionId::new("s-late"),
+            LeakRedactor::default(),
+        );
+        *peer.acp_session_id.lock() = Some("acp-s1".into());
+
+        // Before first prompt (e.g. session/load replay), tool_call_update must stay ignored.
+        peer.apply_update(&json!({
+            "sessionId": "acp-s1",
+            "update": { "sessionUpdate": "tool_call_update", "toolCallId": "replay-1", "status": "completed", "title": "old" }
+        }));
+        assert!(rx.try_recv().is_err(), "pre-turn session/load replay must be ignored");
+
+        // Active turn issues call-42, then prompt completes (end_turn).
+        peer.begin_turn();
+        peer.apply_update(&json!({
+            "sessionId": "acp-s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-42",
+                "kind": "read",
+                "title": "read_file",
+                "rawInput": { "Path": "SKILL.md" },
+                "status": "in_progress"
+            }
+        }));
+        let _finished = peer.end_turn();
+
+        // Late tool_call_update for call-42 arriving right after turn end must still emit completed!
+        peer.apply_update(&json!({
+            "sessionId": "acp-s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-42",
+                "status": "completed"
+            }
+        }));
+        // Unknown ID after turn end stays ignored.
+        peer.apply_update(&json!({
+            "sessionId": "acp-s1",
+            "update": { "sessionUpdate": "tool_call_update", "toolCallId": "unknown-99", "status": "completed" }
+        }));
+
+        let first = rx.try_recv().unwrap();
+        let second = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err(), "unknown post-turn update must not emit");
+        assert!(matches!(
+            first,
+            SwarmEventKind::ToolCall { ref id, ref status, ref kind, ref target, .. }
+            if id == "call-42" && status == "in_progress" && kind.as_deref() == Some("read") && target.as_deref() == Some("SKILL.md")
+        ));
+        assert!(matches!(
+            second,
+            SwarmEventKind::ToolCall { ref id, ref title, ref status, ref kind, ref target }
+            if id == "call-42" && title == "read_file" && status == "completed" && kind.as_deref() == Some("read") && target.as_deref() == Some("SKILL.md")
+        ));
+
+        child.terminate(Duration::from_millis(100)).await;
     }
 }

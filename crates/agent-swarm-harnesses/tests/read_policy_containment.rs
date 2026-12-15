@@ -160,6 +160,48 @@ fn read_policy_contains_paths_defeats_traversal_symlinks_and_sibling_slots() {
             "fetch file:// outside root",
             mk("fetch", json!({"kind": "fetch", "rawInput": {"url": "file:///etc/passwd"}})),
         ),
+        (
+            "unrecognized read verb with /etc/passwd in title",
+            mk("read_file", json!({"kind": "read", "title": "Reading /etc/passwd"})),
+        ),
+        (
+            "unrecognized read verb with multi-word title and no path",
+            mk("read_file", json!({"kind": "read", "title": "Reading secret"})),
+        ),
+        (
+            "unrecognized search title with /etc",
+            mk("search", json!({"kind": "search", "title": "Search \"x\" in /etc"})),
+        ),
+        ("find glob with trailing in /etc", mk("find", json!({"kind": "search", "title": "Find *.md in /etc"}))),
+        (
+            "read title with unquoted whitespace and traversal",
+            mk("File /ws/a b/../..", json!({"kind": "read", "title": "File /ws/a b/../.."})),
+        ),
+        (
+            "codebase_search TargetDirectories outside root",
+            mk(
+                "codebase_search",
+                json!({"kind": "search", "name": "codebase_search", "rawInput": {"Query": "token", "TargetDirectories": ["/etc"]}}),
+            ),
+        ),
+        (
+            "find_by_name SearchDirectory outside root",
+            mk(
+                "find_by_name",
+                json!({"kind": "search", "name": "find_by_name", "rawInput": {"SearchDirectory": "/etc", "Pattern": "*"}}),
+            ),
+        ),
+        (
+            "kind=search with unknown rawInput key",
+            mk("search", json!({"kind": "search", "rawInput": {"Query": "x", "UnknownDir": "/etc"}})),
+        ),
+        (
+            "web_search title smuggling file:// URI",
+            mk(
+                "web_search",
+                json!({"kind": "search", "name": "web_search", "title": "file:///etc/passwd", "rawInput": {"query": "x"}}),
+            ),
+        ),
     ];
     for (label, req) in blocked_cases {
         assert_eq!(policy.decide(&req).as_deref(), Some("reject"), "must block {label}");
@@ -291,4 +333,159 @@ for line in sys.stdin:
     assert_eq!(outcome.tool_calls_count, 2);
     assert_eq!(outcome.web_searches_count, 1, "local grep_search must not be counted as web search");
     session.close().await.unwrap();
+}
+
+#[test]
+fn allow_read_only_policy_permits_web_search_queries_while_blocking_unsafe_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = AllowReadOnlyAndMcpPolicy::new(["docs"]).with_workdir(dir.path());
+
+    // Free-form search queries containing shell-blocklist words ("move", "write") or "|" must pass when verified web search.
+    assert_eq!(
+        policy
+            .decide(&mk(
+                "Fed rate move December",
+                json!({
+                    "kind": "search",
+                    "name": "web_search",
+                    "title": "Fed rate move December",
+                    "rawInput": { "query": "Fed rate move December" }
+                })
+            ))
+            .as_deref(),
+        Some("once")
+    );
+    assert_eq!(
+        policy
+            .decide(&mk(
+                "earnings write-down | guidance",
+                json!({
+                    "kind": "search",
+                    "name": "search_web",
+                    "title": "earnings write-down | guidance",
+                    "rawInput": { "query": "earnings write-down | guidance" }
+                })
+            ))
+            .as_deref(),
+        Some("once")
+    );
+    assert_eq!(
+        policy
+            .decide(&mk(
+                "web_search: Fed rate move December",
+                json!({
+                    "kind": "search",
+                    "title": "web_search: Fed rate move December",
+                    "rawInput": { "query": "Fed rate move December" }
+                })
+            ))
+            .as_deref(),
+        Some("once")
+    );
+    for (tool, title, query) in [
+        ("600519.SH", "600519.SH", "600519.SH"),
+        ("NC", "NC", "NC"),
+        ("node.js", "node.js", "node.js"),
+        ("AAPL P/E", "AAPL P/E", "AAPL P/E"),
+        ("https://example.com/a", "https://example.com/a", "https://example.com/a"),
+    ] {
+        assert_eq!(
+            policy
+                .decide(&mk(
+                    tool,
+                    json!({
+                        "kind": "search",
+                        "name": "web_search",
+                        "title": title,
+                        "rawInput": { "query": query }
+                    })
+                ))
+                .as_deref(),
+            Some("once"),
+            "must allow verified web search for {title}"
+        );
+    }
+    assert_eq!(
+        policy
+            .decide(&mk(
+                "\"Reg FD filing AAPL\" on Web",
+                json!({
+                    "kind": "search",
+                    "title": "\"Reg FD filing AAPL\" on Web",
+                    "rawInput": { "query": "Reg FD filing AAPL" }
+                })
+            ))
+            .as_deref(),
+        Some("once")
+    );
+    assert_eq!(
+        policy
+            .decide(&mk(
+                "\"how to find AAPL CIK\" on Web",
+                json!({
+                    "kind": "search",
+                    "name": "search_web",
+                    "title": "\"how to find AAPL CIK\" on Web",
+                    "rawInput": { "query": "how to find AAPL CIK" }
+                })
+            ))
+            .as_deref(),
+        Some("once")
+    );
+    assert_eq!(
+        policy
+            .decide(&mk(
+                "\"Reg FD\" on Web",
+                json!({
+                    "kind": "search",
+                    "name": "find_by_name",
+                    "title": "\"Reg FD\" on Web",
+                    "rawInput": { "query": "Reg FD" }
+                })
+            ))
+            .as_deref(),
+        Some("reject")
+    );
+    assert_eq!(
+        policy.decide(&mk("find /etc", json!({ "kind": "search", "title": "find /etc" }))).as_deref(),
+        Some("reject")
+    );
+    assert_eq!(
+        policy
+            .decide(&mk(
+                "600519.SH || whoami",
+                json!({
+                    "kind": "search",
+                    "name": "web_search",
+                    "title": "600519.SH || whoami",
+                    "rawInput": { "query": "600519.SH || whoami" }
+                })
+            ))
+            .as_deref(),
+        Some("reject")
+    );
+
+    // Execution tools, disguised shell tool names under kind="search", and outside local grep_search paths stay rejected.
+    assert_eq!(
+        policy.decide(&mk("sh -c 'rm -rf'", json!({ "kind": "execute", "title": "sh -c 'rm -rf'" }))).as_deref(),
+        Some("reject")
+    );
+    assert_eq!(
+        policy
+            .decide(&mk(
+                "web_search: hello",
+                json!({ "kind": "search", "name": "bash", "title": "web_search: hello", "rawInput": { "query": "hello" } })
+            ))
+            .as_deref(),
+        Some("reject")
+    );
+    assert_eq!(
+        policy
+            .decide(&mk(
+                "grep_search",
+                json!({ "kind": "search", "name": "grep_search", "rawInput": { "SearchPath": "/etc/passwd" } })
+            ))
+            .as_deref(),
+        Some("reject")
+    );
 }

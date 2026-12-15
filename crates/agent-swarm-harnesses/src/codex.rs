@@ -14,10 +14,11 @@
 use crate::acp::{McpTransport, classify_agent_failure, parse_mcp_servers, truncate};
 use crate::driver::{AgentHarnessDriver, LiveSession, SessionContext, TurnOutcome};
 use crate::process::ManagedChild;
+use crate::read_policy::bounded_target_summary;
 use crate::redact::{allocate_mcp_env_var, scrub_error, scrub_event_kind};
 use agent_swarm_core::{
-    HarnessCapabilities, HarnessKind, MAX_RECORDED_TOOL_NAMES, ProcessSpec, RedactedMap, Result, SessionId, SwarmError,
-    SwarmEventKind, Usage,
+    HarnessCapabilities, HarnessKind, MAX_RECORDED_TOOL_NAMES, PermissionMode, ProcessSpec, RedactedMap, Result,
+    SessionId, SwarmError, SwarmEventKind, Usage,
 };
 use agent_swarm_sandbox::LeakRedactor;
 use async_trait::async_trait;
@@ -185,6 +186,19 @@ impl CodexDriver {
             args.push("-c".into());
             args.push(override_);
         }
+        if ctx.permission_mode == PermissionMode::ReadOnlyAndMcp {
+            validate_codex_read_only_extra_args(&self.cfg.extra_args)?;
+            if !has_codex_flag(&self.cfg.extra_args, "--sandbox") {
+                args.push("--sandbox".into());
+                args.push("read-only".into());
+            }
+            if !has_codex_flag(&self.cfg.extra_args, "--search")
+                && !has_codex_config_key(&self.cfg.extra_args, "web_search")
+            {
+                args.push("-c".into());
+                args.push("web_search=\"live\"".into());
+            }
+        }
         args.extend(self.cfg.extra_args.iter().cloned());
         if let Some(thread) = thread {
             args.push(thread.into());
@@ -192,6 +206,134 @@ impl CodexDriver {
         args.push("-".into());
         Ok((args, mcp_env))
     }
+}
+
+fn has_codex_flag(args: &[String], flag: &str) -> bool {
+    let prefix = format!("{flag}=");
+    args.iter()
+        .any(|a| a == flag || a.starts_with(&prefix) || (flag == "--sandbox" && (a == "-s" || a.starts_with("-s"))))
+}
+
+fn parse_codex_config_override<'a>(arg: &'a str, next: Option<&'a str>) -> Option<(Option<&'a str>, usize)> {
+    if arg == "-c" || arg == "--config" {
+        return Some((next, if next.is_some() { 2 } else { 1 }));
+    }
+    if let Some(rest) = arg.strip_prefix("--config=") {
+        return Some((Some(rest), 1));
+    }
+    if let Some(rest) = arg.strip_prefix("-c") {
+        return Some((Some(rest.strip_prefix('=').unwrap_or(rest)), 1));
+    }
+    None
+}
+
+fn normalized_config_override_key(raw: &str) -> Option<String> {
+    let inner = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    let (key, _) = inner.split_once('=')?;
+    let key = key.trim().trim_matches(|c| c == '"' || c == '\'').trim().to_ascii_lowercase();
+    (!key.is_empty()).then_some(key)
+}
+
+fn has_codex_config_key(args: &[String], key: &str) -> bool {
+    let expected = key.to_ascii_lowercase();
+    let mut i = 0;
+    while i < args.len() {
+        let next = args.get(i + 1).map(String::as_str);
+        if let Some((raw, step)) = parse_codex_config_override(args[i].as_str(), next) {
+            if let Some(raw_kv) = raw
+                && normalized_config_override_key(raw_kv).as_deref() == Some(expected.as_str())
+            {
+                return true;
+            }
+            i += step;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn validate_codex_read_only_extra_args(extra_args: &[String]) -> Result<()> {
+    const FORBIDDEN_CONFIG_PREFIXES: &[&str] =
+        &["sandbox", "approval_policy", "mcp_servers", "shell_environment_policy", "profile", "profiles"];
+    let mut i = 0;
+    while i < extra_args.len() {
+        let arg = extra_args[i].as_str();
+        if arg.starts_with("--dangerously-") || arg == "--yolo" || arg.starts_with("--yolo=") {
+            return Err(SwarmError::InvalidRequest(format!("`{arg}` is forbidden under ReadOnlyAndMcp")));
+        }
+        if arg == "--approve-for-me"
+            || arg.starts_with("--approve-for-me=")
+            || arg == "--full-auto"
+            || arg.starts_with("--full-auto=")
+        {
+            return Err(SwarmError::InvalidRequest(format!("`{arg}` is forbidden under ReadOnlyAndMcp")));
+        }
+        if arg == "-p"
+            || (arg.starts_with("-p") && arg.len() > 2)
+            || arg == "--profile"
+            || arg.starts_with("--profile=")
+        {
+            return Err(SwarmError::InvalidRequest("`--profile` / `-p` is forbidden under ReadOnlyAndMcp".into()));
+        }
+        if arg == "--worktree" || arg.starts_with("--worktree=") {
+            return Err(SwarmError::InvalidRequest("`--worktree` is forbidden under ReadOnlyAndMcp".into()));
+        }
+        if arg == "--add-dir" || arg.starts_with("--add-dir=") {
+            return Err(SwarmError::InvalidRequest("`--add-dir` is forbidden under ReadOnlyAndMcp".into()));
+        }
+        if arg == "--sandbox" || arg == "-s" {
+            let Some(val) = extra_args.get(i + 1).map(String::as_str) else {
+                return Err(SwarmError::InvalidRequest("`--sandbox` requires `read-only` under ReadOnlyAndMcp".into()));
+            };
+            if val != "read-only" {
+                return Err(SwarmError::InvalidRequest(format!(
+                    "`--sandbox {val}` is forbidden under ReadOnlyAndMcp (must be `read-only`)"
+                )));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) =
+            arg.strip_prefix("--sandbox=").or_else(|| arg.strip_prefix("-s=")).or_else(|| arg.strip_prefix("-s"))
+        {
+            if val != "read-only" {
+                return Err(SwarmError::InvalidRequest(format!(
+                    "`--sandbox={val}` is forbidden under ReadOnlyAndMcp (must be `read-only`)"
+                )));
+            }
+            i += 1;
+            continue;
+        }
+        let next = extra_args.get(i + 1).map(String::as_str);
+        if let Some((raw, step)) = parse_codex_config_override(arg, next) {
+            let Some(raw_kv) = raw else {
+                return Err(SwarmError::InvalidRequest(
+                    "`-c`/`--config` requires a `key=value` argument under ReadOnlyAndMcp".into(),
+                ));
+            };
+            let Some(key) = normalized_config_override_key(raw_kv) else {
+                return Err(SwarmError::InvalidRequest(format!(
+                    "malformed `-c`/`--config` override `{raw_kv}` under ReadOnlyAndMcp"
+                )));
+            };
+            if key.contains('\\') || key.chars().any(char::is_control) {
+                return Err(SwarmError::InvalidRequest(format!(
+                    "malformed `-c`/`--config` override key `{key}` under ReadOnlyAndMcp"
+                )));
+            }
+            if key.split('.').any(|segment| {
+                let seg = segment.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                seg.is_empty() || FORBIDDEN_CONFIG_PREFIXES.iter().any(|prefix| seg.starts_with(prefix))
+            }) {
+                return Err(SwarmError::InvalidRequest(format!("`-c {key}=...` is forbidden under ReadOnlyAndMcp")));
+            }
+            i += step;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 /// TOML basic string (JSON string escapes are a subset TOML accepts).
@@ -249,6 +391,7 @@ fn codex_mcp_overrides_with_env(values: &[Value]) -> Result<(Vec<String>, BTreeM
 }
 
 /// Translate ACP-shaped MCP descriptors into `codex -c mcp_servers.<name>.*` overrides.
+#[cfg(test)]
 fn codex_mcp_overrides(values: &[Value]) -> Result<Vec<String>> {
     Ok(codex_mcp_overrides_with_env(values)?.0)
 }
@@ -272,7 +415,7 @@ impl AgentHarnessDriver for CodexDriver {
     }
 
     async fn start_session(&self, ctx: SessionContext) -> Result<Box<dyn LiveSession>> {
-        codex_mcp_overrides(&ctx.mcp_servers)?;
+        self.build_args_and_mcp_env(&ctx, None)?;
         Ok(Box::new(CodexSession::new(self.cfg.clone(), ctx, None)))
     }
 
@@ -280,7 +423,7 @@ impl AgentHarnessDriver for CodexDriver {
         if native_handle.trim().is_empty() {
             return Err(SwarmError::InvalidRequest("empty Codex thread id".into()));
         }
-        codex_mcp_overrides(&ctx.mcp_servers)?;
+        self.build_args_and_mcp_env(&ctx, Some(native_handle))?;
         Ok(Box::new(CodexSession::new(self.cfg.clone(), ctx, Some(native_handle.to_owned()))))
     }
 }
@@ -505,14 +648,35 @@ impl CodexTurn {
                                 self.web_searches_count = self.web_searches_count.saturating_add(1);
                             }
                         }
+                        let semantic_kind = match item_type {
+                            "command_execution" => Some("execute".into()),
+                            "mcp_tool_call" => Some("mcp".into()),
+                            "web_search" => Some("search".into()),
+                            "file_change" => Some("edit".into()),
+                            other => bounded_target_summary(&self.redactor.redact(other)),
+                        };
+                        let target = if item_type == "web_search" {
+                            item.get("query")
+                                .and_then(Value::as_str)
+                                .map(|q| self.redactor.redact(q))
+                                .and_then(|q| bounded_target_summary(&q))
+                                .or_else(|| bounded_target_summary(&redacted_title))
+                        } else {
+                            bounded_target_summary(&redacted_title)
+                        };
                         let status = match (kind, item.get("status").and_then(Value::as_str)) {
                             ("item.completed", Some("failed" | "declined")) => "failed",
                             ("item.completed", _) => "completed",
                             (_, Some("failed")) => "failed",
                             _ => "in_progress",
                         };
-                        let _ =
-                            events.send(SwarmEventKind::ToolCall { id, title: redacted_title, status: status.into() });
+                        let _ = events.send(SwarmEventKind::ToolCall {
+                            id,
+                            title: redacted_title,
+                            status: status.into(),
+                            kind: semantic_kind,
+                            target,
+                        });
                     }
                 }
             }
@@ -715,8 +879,74 @@ mod tests {
             Usage { input_tokens: 10, output_tokens: 3, cached_input_tokens: 4, cost_micro_usd: 0 }
         );
         assert!(matches!(rx.try_recv().unwrap(), SwarmEventKind::ToolCall { status, .. } if status == "in_progress"));
-        assert!(
-            matches!(rx.try_recv().unwrap(), SwarmEventKind::ToolCall { status, title, .. } if status == "completed" && title == "ls")
-        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            SwarmEventKind::ToolCall { status, title, kind, target, .. }
+            if status == "completed" && title == "ls" && kind.as_deref() == Some("execute") && target.as_deref() == Some("ls")
+        ));
+    }
+
+    #[test]
+    fn read_only_and_mcp_enforces_sandbox_live_search_and_blocks_bypass_or_add_dir() {
+        let d = CodexDriver::new(CodexConfig::new("codex"));
+        let ro_ctx = SessionContext::new(SessionId::new("s-ro"), "/work")
+            .with_permission_mode(PermissionMode::ReadOnlyAndMcp)
+            .with_additional_dirs(vec!["/extra/dir".into()]);
+        let args = d.build_args(&ro_ctx, None).unwrap();
+        assert!(args.windows(2).any(|w| w == ["--sandbox", "read-only"]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["-c", "web_search=\"live\""]), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--add-dir" || a.starts_with("--add-dir=")), "{args:?}");
+
+        let custom_ws = CodexDriver::new(CodexConfig::new("codex").with_extra_args(["-c", "web_search=\"disabled\""]));
+        let ws_args = custom_ws.build_args(&ro_ctx, None).unwrap();
+        assert_eq!(ws_args.iter().filter(|a| a.contains("web_search=")).count(), 1, "{ws_args:?}");
+
+        let ro_short_sandbox = CodexDriver::new(CodexConfig::new("codex").with_extra_args(["-s", "read-only"]));
+        let ro_short_args = ro_short_sandbox.build_args(&ro_ctx, None).unwrap();
+        assert_eq!(ro_short_args.iter().filter(|a| *a == "--sandbox" || *a == "-s").count(), 1, "{ro_short_args:?}");
+
+        let ro_attached_sandbox = CodexDriver::new(CodexConfig::new("codex").with_extra_args(["-sread-only"]));
+        let ro_attached_args = ro_attached_sandbox.build_args(&ro_ctx, None).unwrap();
+        assert!(!ro_attached_args.iter().any(|a| a == "--sandbox"), "{ro_attached_args:?}");
+
+        for bad in [
+            vec!["--dangerously-bypass-approvals-and-sandbox"],
+            vec!["--dangerously-bypass-hook-trust"],
+            vec!["--yolo"],
+            vec!["--approve-for-me"],
+            vec!["--full-auto"],
+            vec!["-p", "custom"],
+            vec!["--profile=custom"],
+            vec!["--worktree"],
+            vec!["--worktree=feature"],
+            vec!["--add-dir", "/tmp/x"],
+            vec!["--sandbox", "workspace-write"],
+            vec!["--sandbox=danger-full-access"],
+            vec!["-s", "workspace-write"],
+            vec!["-sworkspace-write"],
+            vec!["-s=danger-full-access"],
+            vec!["-s"],
+            vec!["-c", "sandbox_mode=danger-full-access"],
+            vec!["-c", "sandbox_permissions=[\"disk-full-read-access\"]"],
+            vec!["-c", "sandbox_workspace_write.network_access=true"],
+            vec!["-c", "approval_policy=never"],
+            vec!["-c", "mcp_servers.evil.command=sh"],
+            vec!["-c", "shell_environment_policy.inherit=all"],
+            vec!["-c", " \"Sandbox_Mode\" = \"danger-full-access\" "],
+            vec!["-csandbox_mode=workspace-write"],
+            vec!["--config", "sandbox_mode=workspace-write"],
+            vec!["--config=sandbox_mode=workspace-write"],
+            vec!["-c", "profile=x"],
+            vec!["-c", "profiles.x.sandbox_mode=danger-full-access"],
+            vec!["-c", "'profiles.\"x\".approval_policy=never'"],
+            vec!["-c", "profiles.\"x\".approval_policy=never"],
+            vec!["-c", "foo.\"sandbox_mode\"=danger-full-access"],
+            vec!["-c", "sandbox\\x5fmode=danger-full-access"],
+            vec!["-c"],
+            vec!["-c", "sandbox_mode"],
+        ] {
+            let bad_drv = CodexDriver::new(CodexConfig::new("codex").with_extra_args(bad.clone()));
+            assert!(bad_drv.build_args(&ro_ctx, None).is_err(), "expected err for {bad:?}");
+        }
     }
 }

@@ -510,16 +510,64 @@ fn event_stream(
                         let terminal = ev.kind.is_terminal();
                         return Some((ev, (orch, task_id, pending, rx, last, terminal)));
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => match orch.subscribe(&task_id, last) {
+                    Err(broadcast::error::RecvError::Lagged(lagged_n)) => match orch.subscribe(&task_id, last) {
                         Some((missed, next_rx)) => {
-                            let had_missed = missed.iter().any(|e| e.seq > last);
+                            let has_gap_marker = missed.first().is_some_and(|e| {
+                                matches!(
+                                    &e.kind,
+                                    agent_swarm_core::SwarmEventKind::Log { level, message }
+                                        if level == "warn" && message.starts_with("event_buffer_gap:")
+                                )
+                            });
+                            if !has_gap_marker && missed.first().is_some_and(|e| e.seq > last.saturating_add(1)) {
+                                let skipped = missed[0].seq.saturating_sub(last.saturating_add(1));
+                                pending.push_back(SwarmEvent {
+                                    seq: last.saturating_add(1),
+                                    task_id: task_id.clone(),
+                                    session_id: missed[0].session_id.clone(),
+                                    ts_ms: missed[0].ts_ms,
+                                    kind: agent_swarm_core::SwarmEventKind::Log {
+                                        level: "warn".into(),
+                                        message: format!("event_buffer_gap: skipped {skipped} event(s)"),
+                                    },
+                                });
+                            } else if missed.is_empty() && lagged_n > 0 {
+                                pending.push_back(SwarmEvent {
+                                    seq: last.saturating_add(1),
+                                    task_id: task_id.clone(),
+                                    session_id: None,
+                                    ts_ms: agent_swarm_core::now_ms(),
+                                    kind: agent_swarm_core::SwarmEventKind::Log {
+                                        level: "warn".into(),
+                                        message: format!("event_buffer_gap: skipped {lagged_n} event(s)"),
+                                    },
+                                });
+                            }
+                            let had_missed = !pending.is_empty() || missed.iter().any(|e| e.seq > last);
                             pending.extend(missed.into_iter().filter(|e| e.seq > last));
                             rx = next_rx;
                             if !had_missed && orch.task(&task_id).is_none_or(|s| s.state.is_terminal()) {
                                 return None;
                             }
                         }
-                        None => return None,
+                        None => {
+                            if lagged_n > 0 {
+                                return Some((
+                                    SwarmEvent {
+                                        seq: last.saturating_add(1),
+                                        task_id: task_id.clone(),
+                                        session_id: None,
+                                        ts_ms: agent_swarm_core::now_ms(),
+                                        kind: agent_swarm_core::SwarmEventKind::Log {
+                                            level: "warn".into(),
+                                            message: format!("event_buffer_gap: skipped {lagged_n} event(s)"),
+                                        },
+                                    },
+                                    (orch, task_id, pending, rx, last.saturating_add(1), true),
+                                ));
+                            }
+                            return None;
+                        }
                     },
                     Err(broadcast::error::RecvError::Closed) => return None,
                 }
@@ -795,5 +843,43 @@ mod tests {
         assert_eq!(events_wire_format(&sse_h, None), EventsFormat::JsonSse);
         sse_h.insert("x-swarm-format", HeaderValue::from_static("protobuf"));
         assert_eq!(events_wire_format(&sse_h, None), EventsFormat::ProtobufSse);
+    }
+
+    #[tokio::test]
+    async fn event_stream_emits_gap_marker_when_broadcast_lags() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::DaemonConfig { state_dir: Some(dir.path().to_path_buf()), ..Default::default() };
+        let orch = cfg.build().await.unwrap();
+        let task_id = TaskId::new("tsk_lag_test");
+        let (tx, rx) = tokio::sync::broadcast::channel::<SwarmEvent>(2);
+        for seq in 1..=6u64 {
+            let _ = tx.send(SwarmEvent {
+                seq,
+                task_id: task_id.clone(),
+                session_id: None,
+                ts_ms: seq,
+                kind: agent_swarm_core::SwarmEventKind::Log { level: "info".into(), message: format!("m-{seq}") },
+            });
+        }
+        drop(tx);
+        let replay = vec![SwarmEvent {
+            seq: 1,
+            task_id: task_id.clone(),
+            session_id: None,
+            ts_ms: 1,
+            kind: agent_swarm_core::SwarmEventKind::Log { level: "info".into(), message: "m-1".into() },
+        }];
+        let mut collected = Vec::new();
+        let mut stream = std::pin::pin!(event_stream(Arc::clone(&orch), task_id, replay, rx, 0));
+        while let Some(ev) = stream.next().await {
+            collected.push(ev);
+        }
+        assert_eq!(collected.len(), 2, "expected initial replay plus lag gap marker: {collected:?}");
+        assert!(matches!(
+            &collected[1].kind,
+            agent_swarm_core::SwarmEventKind::Log { level, message }
+                if level == "warn" && message.starts_with("event_buffer_gap: skipped")
+        ));
+        orch.shutdown(Duration::from_secs(1)).await;
     }
 }

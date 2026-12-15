@@ -192,7 +192,7 @@ async fn sse_stream_recovers_after_broadcast_lag_and_terminates_cleanly() {
         .header("authorization", &auth)
         .json(&json!({
             "harness": "custom:worker",
-            "prompt": format!("gated_burst {} 1300", gate.display())
+            "prompt": format!("gated_burst {} 7000", gate.display())
         }))
         .send()
         .await
@@ -222,5 +222,79 @@ async fn sse_stream_recovers_after_broadcast_lag_and_terminates_cleanly() {
     .expect("SSE stream must recover from RecvError::Lagged and close cleanly after finish");
 
     assert!(body.contains("event: finished"), "recovered SSE stream must still deliver terminal finished event");
+    orch.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn sse_stream_emits_gap_marker_when_lag_exceeds_replay_capacity() {
+    let dir = tempfile::Builder::new().prefix("r6a-sse-gap").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let script = write_worker_script(dir.path());
+    let custom =
+        serde_json::to_value(HarnessEntry::Custom(agent_swarm_harnesses::custom::CustomCliConfig::line_delimited(
+            "worker",
+            "/bin/sh",
+            vec![script.to_string_lossy().into_owned()],
+        )))
+        .unwrap();
+    let cfg: DaemonConfig = serde_json::from_value(json!({
+        "state_dir": dir.path(),
+        "harnesses": [custom],
+        "warm_pools": [{"harness": "custom:worker", "tier": "local_process", "min_warm": 1, "max_slots": 2}],
+        "task_event_capacity": 16,
+        "max_event_bytes": 1048576
+    }))
+    .unwrap();
+    let orch = cfg.build().await.unwrap();
+    orch.warm_up().await.unwrap();
+    let token = "sse-gap-token-012345";
+    let app = router(AppState { orchestrator: Arc::clone(&orch), token: Some(Arc::from(token)) });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = reqwest::Client::new();
+    let base = format!("http://{addr}");
+    let auth = format!("Bearer {token}");
+
+    let gate = dir.path().join("sse_gap.gate");
+    let accepted: Value = http
+        .post(format!("{base}/v1/tasks"))
+        .header("authorization", &auth)
+        .json(&json!({
+            "harness": "custom:worker",
+            "prompt": format!("gated_burst {} 7000", gate.display())
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let task_id = agent_swarm_core::TaskId::new(accepted["task_id"].as_str().unwrap());
+    let events_url = format!("{base}{}", accepted["events_url"].as_str().unwrap());
+
+    std::fs::write(&gate, "go").unwrap();
+    orch.task_handle(&task_id).unwrap().wait().await.unwrap();
+
+    let resp = http.get(&events_url).header("authorization", &auth).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let mut body = String::new();
+    let mut stream = resp.bytes_stream();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(chunk) = stream.next().await {
+            body.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+        }
+    })
+    .await
+    .expect("SSE stream must deliver gap marker and close cleanly");
+
+    assert!(
+        body.contains("event_buffer_gap: skipped"),
+        "SSE recovery with evicted replay must emit gap marker: {body}"
+    );
+    assert!(body.contains("event: finished"));
     orch.shutdown(Duration::from_secs(2)).await;
 }

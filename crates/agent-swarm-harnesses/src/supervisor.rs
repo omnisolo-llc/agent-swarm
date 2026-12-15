@@ -225,9 +225,21 @@ impl SessionSupervisor {
                 }
             }
         };
-        // Drain everything the driver emitted before the turn returned.
-        while let Ok(kind) = rx.try_recv() {
-            self.record(kind);
+        // Drain everything the driver emitted before the turn returned, including
+        // recording a visible gap marker if the driver outran the turn channel.
+        loop {
+            match rx.try_recv() {
+                Ok(kind) => {
+                    self.record(kind);
+                }
+                Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                    self.record(SwarmEventKind::Log {
+                        level: "warn".into(),
+                        message: format!("event_buffer_gap: skipped {n} event(s)"),
+                    });
+                }
+                Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => break,
+            }
         }
         drop(_cancel_guard);
         match result {

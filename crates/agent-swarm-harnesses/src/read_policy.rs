@@ -22,18 +22,27 @@ const PATH_KEYS: &[&str] = &[
     "directory_path",
     "searchpath",
     "search_path",
+    "searchpaths",
+    "search_paths",
     "searchdirectory",
     "search_directory",
+    "searchdirectories",
+    "search_directories",
     "targetpath",
     "target_path",
     "target",
     "file",
     "files",
     "dir",
+    "dirs",
     "directory",
+    "directories",
     "root",
+    "roots",
     "rootdir",
     "root_dir",
+    "rootdirs",
+    "root_dirs",
     "cwd",
     "workdir",
     "uri",
@@ -43,6 +52,8 @@ const PATH_KEYS: &[&str] = &[
     "target_file",
     "targetdir",
     "target_dir",
+    "targetdirectories",
+    "target_directories",
     "source",
     "src",
     "filename",
@@ -58,6 +69,7 @@ const READ_TITLE_VERBS: &[&str] = &[
     "open",
     "cat",
     "list_dir",
+    "list_directory",
     "find_by_name",
     "grep_search",
     "grep",
@@ -75,11 +87,40 @@ const LOCAL_SEARCH_TOKENS: &[&str] = &[
     "find_files",
     "file_search",
     "code_search",
+    "codebase_search",
+    "search_in_file",
+    "search_files",
     "find",
     "glob",
     "list_dir",
+    "list_directory",
+    "view_file_outline",
+    "view_code_item",
     "ls",
     "fd",
+];
+
+const WEB_SEARCH_QUERY_ALLOWLIST_KEYS: &[&str] = &[
+    "query",
+    "q",
+    "search_query",
+    "queries",
+    "domain",
+    "domains",
+    "max_results",
+    "maxresults",
+    "num_results",
+    "numresults",
+    "recency",
+    "time_range",
+    "timerange",
+    "language",
+    "locale",
+    "country",
+    "safe_search",
+    "safesearch",
+    "wait_for_previous_tools",
+    "waitforprevioustools",
 ];
 
 /// Extracted filesystem path candidates from a permission request payload.
@@ -263,6 +304,22 @@ fn canonicalize_preserving_tail(initial: &Path) -> Option<PathBuf> {
 
 /// Extract all filesystem path arguments from `request.raw` and (when applicable) `title`/`tool`.
 pub(crate) fn extract_request_paths(kind: Option<&str>, tool: &str, raw: &Value) -> ExtractedPaths {
+    extract_request_paths_inner(kind, tool, raw, false)
+}
+
+/// Extract filesystem paths for a verified external web-search request:
+/// still inspects structured `locations` / `PATH_KEYS` / `file://` URIs,
+/// without treating prose slashes (`AAPL P/E`) or `https://` URLs in titles as local paths.
+pub(crate) fn extract_web_search_paths(tool: &str, raw: &Value) -> ExtractedPaths {
+    extract_request_paths_inner(Some("search"), tool, raw, true)
+}
+
+fn extract_request_paths_inner(
+    kind: Option<&str>,
+    tool: &str,
+    raw: &Value,
+    verified_web_search: bool,
+) -> ExtractedPaths {
     let mut out = ExtractedPaths::default();
 
     // 1. Standard ACP `locations` array.
@@ -285,14 +342,14 @@ pub(crate) fn extract_request_paths(kind: Option<&str>, tool: &str, raw: &Value)
     }
 
     // 3. Title / tool fallback (required when `kind == "read"` has no structured paths,
-    //    and also checked whenever title embeds an explicit path/file URI).
+    //    and also checked whenever title embeds paths or `file://` URIs).
     let title = raw.get("title").and_then(Value::as_str);
     let need_title_fallback = matches!(kind, Some("read")) && out.paths.is_empty();
     for text in [title, Some(tool)].into_iter().flatten() {
-        if let Some(candidate) = extract_title_path_candidate(text, need_title_fallback) {
-            if !out.paths.iter().any(|existing| existing == &candidate) {
-                out.paths.push(candidate);
-            }
+        if verified_web_search {
+            extract_file_uris_from_text(text, &mut out);
+        } else {
+            extract_title_path_candidates(text, need_title_fallback, &mut out);
         }
     }
 
@@ -362,39 +419,111 @@ fn extract_object_path_keys(container: &Value, out: &mut ExtractedPaths) {
     }
 }
 
-fn extract_title_path_candidate(text: &str, allow_plain_relative: bool) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
+fn push_unique_path(out: &mut ExtractedPaths, candidate: String) {
+    if !candidate.is_empty() && !out.paths.iter().any(|existing| existing == &candidate) {
+        out.paths.push(candidate);
     }
-    if let Some(pos) = trimmed.to_ascii_lowercase().find("file://") {
-        let rest = &trimmed[pos..];
+}
+
+fn extract_file_uris_from_text(text: &str, out: &mut ExtractedPaths) {
+    let lower = text.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(rel_pos) = lower[search_from..].find("file://") {
+        let start = search_from + rel_pos;
+        let rest = &text[start..];
         let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        return Some(rest[..end].trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')')).to_owned());
+        let cleaned = rest[..end].trim_matches(|c| matches!(c, '"' | '\'' | '`' | '(' | ')' | ',' | ';'));
+        push_unique_path(out, cleaned.to_owned());
+        search_from = start + end.max(7);
     }
+}
 
-    // Strip a leading read/search verb if present (e.g. `read_file Cargo.toml`, `File ../../x`).
-    let remainder = strip_leading_verb(trimmed).unwrap_or(trimmed).trim();
-    if remainder.is_empty() {
-        return None;
+fn token_looks_like_path(tok: &str) -> bool {
+    if tok.is_empty() {
+        return false;
     }
-    let token = remainder.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
-    let looks_like_path = token.starts_with('/')
-        || token.starts_with('.')
-        || token.starts_with('~')
-        || token.contains('/')
-        || token.contains('\\');
-
-    if looks_like_path {
-        // Take the first path-like token if the title has trailing annotations (e.g. "File /a/b (lines 1-10)").
-        let first_tok = token.split_whitespace().next().unwrap_or(token);
-        return Some(first_tok.trim_matches(|c| matches!(c, '"' | '\'' | '`' | ',' | ';')).to_owned());
+    let lower = tok.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return false;
     }
+    lower.starts_with("file://")
+        || tok.starts_with('/')
+        || tok.starts_with('.')
+        || tok.starts_with('~')
+        || tok.contains('/')
+        || tok.contains('\\')
+}
 
-    if allow_plain_relative && !token.contains(char::is_whitespace) && strip_leading_verb(trimmed).is_some() {
-        return Some(token.to_owned());
+fn collect_path_tokens(text: &str, out: &mut ExtractedPaths) {
+    for raw_tok in text.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c| matches!(c, '"' | '\'' | '`' | '(' | ')' | ',' | ';'));
+        if token_looks_like_path(tok) {
+            push_unique_path(out, tok.to_owned());
+        }
+    }
+}
+
+fn strip_benign_line_suffix(s: &str) -> &str {
+    let Some(idx) = s.rfind(" (line") else {
+        return s;
+    };
+    if !s.ends_with(')') {
+        return s;
+    }
+    let inner = &s[idx + 2..s.len() - 1];
+    let rest = if let Some(r) = inner.strip_prefix("lines") {
+        r
+    } else if let Some(r) = inner.strip_prefix("line") {
+        r
+    } else {
+        return s;
+    };
+    if rest.chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-' | ',' | ':')) { s[..idx].trim_end() } else { s }
+}
+
+fn strip_matching_outer_quotes(s: &str) -> Option<&str> {
+    for q in ['"', '\'', '`'] {
+        if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
+            let inner = &s[1..s.len() - 1];
+            if !inner.contains(q) {
+                return Some(inner);
+            }
+        }
     }
     None
+}
+
+fn extract_title_path_candidates(text: &str, allow_plain_relative: bool, out: &mut ExtractedPaths) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    extract_file_uris_from_text(trimmed, out);
+
+    if let Some(rem) = strip_leading_verb(trimmed) {
+        let rem_no_line = strip_benign_line_suffix(rem.trim());
+        if let Some(single_quoted) = strip_matching_outer_quotes(rem_no_line) {
+            if !single_quoted.is_empty() && (token_looks_like_path(single_quoted) || allow_plain_relative) {
+                push_unique_path(out, single_quoted.to_owned());
+            }
+            return;
+        }
+        if rem_no_line.contains(char::is_whitespace) {
+            out.malformed = true;
+            collect_path_tokens(rem_no_line, out);
+            return;
+        }
+        let cleaned = rem_no_line.trim_matches(|c| matches!(c, '"' | '\'' | '`' | ',' | ';'));
+        if token_looks_like_path(cleaned) || allow_plain_relative {
+            push_unique_path(out, cleaned.to_owned());
+        }
+        return;
+    }
+
+    collect_path_tokens(trimmed, out);
+    if allow_plain_relative && trimmed.contains(char::is_whitespace) {
+        out.malformed = true;
+    }
 }
 
 fn strip_leading_verb(text: &str) -> Option<&str> {
@@ -404,24 +533,113 @@ fn strip_leading_verb(text: &str) -> Option<&str> {
     if READ_TITLE_VERBS.contains(&head.as_str()) && !rest.is_empty() { Some(rest) } else { None }
 }
 
-/// Returns `true` if the tool name/title identifies a local filesystem search tool
-/// rather than a web search tool.
-pub(crate) fn is_local_filesystem_search_tool(candidates: &[&str]) -> bool {
-    candidates.iter().any(|c| {
-        let lower = c.trim().to_ascii_lowercase();
-        if lower.contains("web_search") || lower.contains("search_web") || lower.contains("websearch") {
-            return false;
-        }
-        lower
-            .split(|ch: char| ch.is_whitespace() || matches!(ch, ':' | '(' | ')' | '/' | ',' | '='))
-            .map(str::trim)
-            .filter(|tok| !tok.is_empty())
-            .any(|tok| LOCAL_SEARCH_TOKENS.contains(&tok))
-    })
+fn is_local_search_structured_id(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower.contains("web_search") || lower.contains("search_web") || lower.contains("websearch") {
+        return false;
+    }
+    lower
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ':' | '(' | ')' | '/' | ',' | '='))
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| LOCAL_SEARCH_TOKENS.contains(&tok))
 }
 
-/// Returns `true` if `update` carries any structured local filesystem path fields.
+fn title_starts_with_local_search_verb(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() || trimmed.starts_with(['"', '\'', '`']) {
+        return false;
+    }
+    let first = trimmed
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ':' | '(' | '/'))
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    !first.is_empty() && LOCAL_SEARCH_TOKENS.contains(&first.as_str())
+}
+
+/// Returns `true` if `update` carries any structured local filesystem path fields
+/// or embedded `file://` URIs in `title`.
 pub(crate) fn payload_has_local_path_args(raw: &Value) -> bool {
-    let extracted = extract_request_paths(None, "", raw);
+    let extracted = extract_web_search_paths("", raw);
     extracted.malformed || !extracted.paths.is_empty()
+}
+
+/// Maximum byte length of a `SwarmEventKind::ToolCall` `target` summary.
+pub(crate) const MAX_TOOL_TARGET_BYTES: usize = 256;
+
+/// Truncate a string cleanly to `max_bytes` on a UTF-8 character boundary.
+pub(crate) fn bounded_target_summary(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_TOOL_TARGET_BYTES {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = MAX_TOOL_TARGET_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == 0 { None } else { Some(trimmed[..end].to_owned()) }
+}
+
+fn input_args_are_query_only(container: &Value, require_query_key: bool) -> bool {
+    let Some(map) = container.as_object() else {
+        return false;
+    };
+    let mut has_query = false;
+    for (k, v) in map {
+        if v.is_null() {
+            continue;
+        }
+        let kl = k.to_ascii_lowercase();
+        if !WEB_SEARCH_QUERY_ALLOWLIST_KEYS.contains(&kl.as_str()) {
+            return false;
+        }
+        if matches!(kl.as_str(), "query" | "q" | "search_query" | "queries") {
+            has_query = true;
+        }
+    }
+    !require_query_key || has_query
+}
+
+/// Returns `true` when an ACP update or permission payload invokes an external web search tool
+/// rather than a local filesystem search.
+pub(crate) fn is_web_search_tool(acp_kind: Option<&str>, title: &str, update: &Value) -> bool {
+    let structured_ids: Vec<&str> =
+        [update.get("name").and_then(Value::as_str), update.get("toolName").and_then(Value::as_str)]
+            .into_iter()
+            .flatten()
+            .collect();
+
+    if structured_ids.iter().any(|id| is_local_search_structured_id(id))
+        || title_starts_with_local_search_verb(title)
+        || payload_has_local_path_args(update)
+    {
+        return false;
+    }
+
+    let arg_containers: Vec<&Value> =
+        [update.get("rawInput"), update.get("args")].into_iter().flatten().filter(|v| !v.is_null()).collect();
+
+    let explicit_web = [Some(title)].into_iter().flatten().chain(structured_ids.iter().copied()).any(|c| {
+        let lower = c.to_ascii_lowercase();
+        lower.contains("web_search")
+            || lower.contains("search_web")
+            || lower.contains("websearch")
+            || lower.contains("web search")
+            || lower.contains("internet_search")
+    });
+    if explicit_web {
+        // Even for explicit web-search names, fail closed if structured args contain unknown keys.
+        return arg_containers.iter().all(|c| input_args_are_query_only(c, false));
+    }
+
+    if acp_kind.is_some_and(|k| k.trim().eq_ignore_ascii_case("search")) && !arg_containers.is_empty() {
+        return arg_containers.iter().all(|c| input_args_are_query_only(c, true));
+    }
+
+    false
 }

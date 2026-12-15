@@ -85,6 +85,7 @@ struct Inner {
     state: TaskState,
     events: VecDeque<(SwarmEvent, usize)>,
     total_bytes: usize,
+    dropped_replay_count: u64,
     tx: Option<broadcast::Sender<SwarmEvent>>,
     result: Option<TaskResult>,
     error: Option<TaskError>,
@@ -123,6 +124,7 @@ impl TaskRecord {
                 state: TaskState::Queued,
                 events: VecDeque::new(),
                 total_bytes: 0,
+                dropped_replay_count: 0,
                 tx: None,
                 result: None,
                 error: None,
@@ -146,10 +148,13 @@ impl TaskRecord {
             {
                 if let Some((_, dropped_bytes)) = inner.events.pop_front() {
                     inner.total_bytes = inner.total_bytes.saturating_sub(dropped_bytes);
+                    inner.dropped_replay_count = inner.dropped_replay_count.saturating_add(1);
                 }
             }
             inner.total_bytes = inner.total_bytes.saturating_add(ev_bytes);
             inner.events.push_back((ev.clone(), ev_bytes));
+        } else {
+            inner.dropped_replay_count = inner.dropped_replay_count.saturating_add(1);
         }
         if let Some(ref tx) = inner.tx {
             if tx.receiver_count() > 0 {
@@ -169,7 +174,42 @@ impl TaskRecord {
 
     pub fn subscribe(&self, after_seq: u64) -> (Vec<SwarmEvent>, broadcast::Receiver<SwarmEvent>) {
         let mut inner = self.inner.lock();
-        let replay = inner.events.iter().filter(|(e, _)| e.seq > after_seq).map(|(e, _)| e.clone()).collect();
+        let mut replay = Vec::new();
+        let mut cursor = after_seq;
+        for (ev, _) in &inner.events {
+            if ev.seq <= after_seq {
+                continue;
+            }
+            if inner.dropped_replay_count > 0 && ev.seq > cursor.saturating_add(1) {
+                let skipped = ev.seq.saturating_sub(cursor.saturating_add(1));
+                replay.push(SwarmEvent {
+                    seq: cursor.saturating_add(1),
+                    task_id: self.id.clone(),
+                    session_id: inner.session_id.clone(),
+                    ts_ms: ev.ts_ms,
+                    kind: SwarmEventKind::Log {
+                        level: "warn".into(),
+                        message: self.redactor.redact(&format!("event_buffer_gap: skipped {skipped} event(s)")),
+                    },
+                });
+            }
+            cursor = ev.seq;
+            replay.push(ev.clone());
+        }
+        let latest_seq = self.seq.last();
+        if inner.dropped_replay_count > 0 && latest_seq > cursor {
+            let skipped = latest_seq.saturating_sub(cursor);
+            replay.push(SwarmEvent {
+                seq: cursor.saturating_add(1),
+                task_id: self.id.clone(),
+                session_id: inner.session_id.clone(),
+                ts_ms: agent_swarm_core::now_ms(),
+                kind: SwarmEventKind::Log {
+                    level: "warn".into(),
+                    message: self.redactor.redact(&format!("event_buffer_gap: skipped {skipped} event(s)")),
+                },
+            });
+        }
         let rx = if inner.state.is_terminal() {
             let (_closed_tx, rx) = broadcast::channel(1);
             rx
@@ -408,5 +448,22 @@ mod tests {
             f_res.unwrap();
             assert!(seen_finished.unwrap(), "iteration {iter}: subscriber missed terminal Finished event");
         }
+    }
+
+    #[test]
+    fn event_buffer_emits_gap_marker_on_eviction_and_oversized_drop() {
+        let rec = TaskRecord::with_max_bytes(TaskId::new("t-gap"), 16, 1024, LeakRedactor::default());
+        rec.emit(SwarmEventKind::Log { level: "info".into(), message: "small-1".into() });
+        rec.emit(SwarmEventKind::Log { level: "info".into(), message: "x".repeat(2048) });
+        rec.emit(SwarmEventKind::Log { level: "info".into(), message: "small-3".into() });
+
+        let (replay, _) = rec.subscribe(0);
+        assert_eq!(replay.len(), 3);
+        assert_eq!(replay[0].seq, 1);
+        assert!(matches!(
+            &replay[1].kind,
+            SwarmEventKind::Log { level, message } if level == "warn" && message == "event_buffer_gap: skipped 1 event(s)"
+        ));
+        assert_eq!(replay[2].seq, 3);
     }
 }

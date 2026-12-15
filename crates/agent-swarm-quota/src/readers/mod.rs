@@ -31,7 +31,7 @@ pub(crate) const MAX_DIR_DEPTH: usize = 10;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodingAgentKind {
-    /// Antigravity (`agy`) CLI / IDE agent.
+    /// ACP-compatible external CLI / IDE agent.
     Agy,
     /// OpenAI Codex CLI.
     Codex,
