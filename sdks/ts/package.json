@@ -4,13 +4,13 @@
   "description": "Zero-dependency TypeScript Protobuf client for the agent-swarm orchestration daemon (agent-swarmd).",
   "license": "Apache-2.0",
   "author": "OmniSolo LLC and agent-swarm contributors",
-  "homepage": "https://github.com/omnisolo-llc/agent-swarm/tree/main/sdks/ts",
+  "homepage": "https://github.com/omnisolo-llc/omni-agent-swarm/tree/main/sdks/ts",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/omnisolo-llc/agent-swarm.git",
+    "url": "git+https://github.com/omnisolo-llc/omni-agent-swarm.git",
     "directory": "sdks/ts"
   },
-  "bugs": "https://github.com/omnisolo-llc/agent-swarm/issues",
+  "bugs": "https://github.com/omnisolo-llc/omni-agent-swarm/issues",
   "keywords": ["agents", "orchestration", "sandbox", "acp", "swarm", "sse"],
   "type": "module",
   "sideEffects": false,

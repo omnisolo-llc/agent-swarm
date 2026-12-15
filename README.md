@@ -204,7 +204,7 @@ fields (available over binary Protobuf, JSON, and both SDKs):
 ## Quickstart
 
 ```bash
-git clone https://github.com/omnisolo-llc/agent-swarm && cd agent-swarm
+git clone https://github.com/omnisolo-llc/omni-agent-swarm && cd omni-agent-swarm
 
 # Keep build output off tmpfs.
 export CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agent-swarm/cargo-target"

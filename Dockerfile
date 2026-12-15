@@ -73,8 +73,8 @@ FROM debian:bookworm-slim AS runtime
 
 LABEL org.opencontainers.image.title="agent-swarmd" \
       org.opencontainers.image.description="Sandboxed multi-agent orchestration control-plane daemon" \
-      org.opencontainers.image.url="https://github.com/omnisolo-llc/agent-swarm" \
-      org.opencontainers.image.source="https://github.com/omnisolo-llc/agent-swarm" \
+      org.opencontainers.image.url="https://github.com/omnisolo-llc/omni-agent-swarm" \
+      org.opencontainers.image.source="https://github.com/omnisolo-llc/omni-agent-swarm" \
       org.opencontainers.image.vendor="OmniSolo LLC" \
       org.opencontainers.image.licenses="Apache-2.0"
 

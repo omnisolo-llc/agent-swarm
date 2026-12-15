@@ -1,6 +1,6 @@
 # agent-swarm-py
 
-Async Python client for [agent-swarm](https://github.com/omnisolo-llc/agent-swarm)'s
+Async Python client for [agent-swarm](https://github.com/omnisolo-llc/omni-agent-swarm)'s
 `agent-swarmd` HTTP/Protobuf API (`application/x-protobuf` with JSON/SSE
 compatibility). Licensed under `Apache-2.0`. Python >= 3.10. Single
 runtime dependency: [`httpx`](https://www.python-httpx.org/) (BSD-3-Clause).
