@@ -538,3 +538,31 @@ def test_mcp_servers_and_tool_telemetry_roundtrip_and_empty_defaults() -> None:
     res_zero = {**base_res, "tool_calls_count": 0, "tool_names": [], "web_searches_count": 0}
     assert encode_task_result(res_zero) == encode_task_result(base_res)
     assert decode_task_result(encode_task_result(res_zero)) == base_res
+
+
+def test_tool_call_and_permission_optional_fields_round_trip() -> None:
+    tc = {
+        "seq": 3,
+        "task_id": "tsk_1",
+        "session_id": "ses_1",
+        "ts_ms": 1700000000000,
+        "type": "tool_call",
+        "id": "tc_42",
+        "title": "web_search",
+        "status": "completed",
+        "kind": "search",
+        "target": "NVDA",
+    }
+    assert decode_swarm_event(encode_swarm_event(tc)) == tc
+
+    perm = {
+        "seq": 4,
+        "task_id": "tsk_1",
+        "session_id": "ses_1",
+        "ts_ms": 1700000000001,
+        "type": "permission_decision",
+        "tool": "web_search",
+        "decision": "allow_once",
+        "tool_call_id": "tc_42",
+    }
+    assert decode_swarm_event(encode_swarm_event(perm)) == perm

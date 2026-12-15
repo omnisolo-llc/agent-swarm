@@ -61,6 +61,12 @@ jobs:
           npm --prefix sdks/ts run typecheck
           npm --prefix sdks/ts test
           npm --prefix sdks/ts run build
+      - name: Trajectory template package typecheck, test, and build
+        run: |
+          npm --prefix packages/trajectory-template ci
+          npm --prefix packages/trajectory-template run typecheck
+          npm --prefix packages/trajectory-template test
+          npm --prefix packages/trajectory-template run build
 
   security-leak-and-license-gate:
     name: security-leak-and-license-gate

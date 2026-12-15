@@ -1,0 +1,40 @@
+{
+  "name": "@omnisolo/agent-swarm-trajectory",
+  "version": "0.1.0",
+  "description": "Zero-dependency, CSP-safe, CSS-token-themeable embeddable trajectory and log viewer template for agent-swarm runs.",
+  "license": "Apache-2.0",
+  "author": "OmniSolo LLC and agent-swarm contributors",
+  "homepage": "https://github.com/omnisolo-llc/omni-agent-swarm/tree/main/packages/trajectory-template",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omnisolo-llc/omni-agent-swarm.git",
+    "directory": "packages/trajectory-template"
+  },
+  "type": "module",
+  "sideEffects": ["**/*.css"],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./trajectory.css": "./dist/trajectory.css",
+    "./package.json": "./package.json"
+  },
+  "files": ["dist", "README.md", "LICENSE", "NOTICE"],
+  "engines": {
+    "node": ">=20.3"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node -e \"require('fs').copyFileSync('src/trajectory.css','dist/trajectory.css')\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}

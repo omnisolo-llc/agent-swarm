@@ -33,6 +33,8 @@ required_files = [
     "sdks/python/NOTICE",
     "sdks/ts/LICENSE",
     "sdks/ts/NOTICE",
+    "packages/trajectory-template/LICENSE",
+    "packages/trajectory-template/NOTICE",
 ]
 for rel in required_files:
     p = ROOT / rel
@@ -58,7 +60,7 @@ if (
     or "END OF TERMS AND CONDITIONS" not in root_lic
 ):
     fail("root LICENSE must contain complete verbatim Apache License, Version 2.0 text")
-for sdk_lic_rel in ("sdks/python/LICENSE", "sdks/ts/LICENSE"):
+for sdk_lic_rel in ("sdks/python/LICENSE", "sdks/ts/LICENSE", "packages/trajectory-template/LICENSE"):
     sdk_lic_path = ROOT / sdk_lic_rel
     if sdk_lic_path.is_file() and sdk_lic_path.read_text(encoding="utf-8", errors="replace") != root_lic:
         fail(f"{sdk_lic_rel} must match root LICENSE verbatim")
@@ -68,7 +70,7 @@ if "Apache License, Version 2.0" not in root_notice:
     fail("root NOTICE must reference Apache License, Version 2.0")
 if re.search(r"\bMIT\b|dual[- ]licens|LICENSE-MIT|LICENSE-APACHE", root_notice, re.IGNORECASE):
     fail("root NOTICE must be Apache-2.0 only")
-for sdk_notice_rel in ("sdks/python/NOTICE", "sdks/ts/NOTICE"):
+for sdk_notice_rel in ("sdks/python/NOTICE", "sdks/ts/NOTICE", "packages/trajectory-template/NOTICE"):
     sdk_notice_path = ROOT / sdk_notice_rel
     if sdk_notice_path.is_file() and sdk_notice_path.read_text(encoding="utf-8", errors="replace") != root_notice:
         fail(f"{sdk_notice_rel} must match root NOTICE verbatim")
@@ -102,6 +104,16 @@ if (ROOT / "sdks/python/native").exists():
 
 if ts_pkg.get("dependencies"):
     fail(f"sdks/ts/package.json must have zero runtime dependencies, found: {ts_pkg['dependencies']}")
+
+traj_pkg_path = ROOT / "packages/trajectory-template/package.json"
+if traj_pkg_path.is_file():
+    traj_pkg = json.loads(traj_pkg_path.read_text(encoding="utf-8"))
+    if traj_pkg.get("license") != "Apache-2.0":
+        fail('packages/trajectory-template/package.json must declare "license": "Apache-2.0"')
+    if not {"LICENSE", "NOTICE"}.issubset(set(traj_pkg.get("files") or [])):
+        fail('packages/trajectory-template/package.json "files" must include "LICENSE" and "NOTICE"')
+    if traj_pkg.get("dependencies"):
+        fail(f"packages/trajectory-template must have zero runtime dependencies, found: {traj_pkg['dependencies']}")
 
 deps_match = re.search(r"^dependencies\s*=\s*\[(.*?)\]", py_toml, re.M | re.S)
 if not deps_match or "httpx" not in deps_match.group(1):
@@ -192,7 +204,12 @@ for path in repo_files:
 dual_re = re.compile(r"LICENSE-MIT|LICENSE-APACHE|MIT\s+OR\s+Apache-2\.0|dual[- ]licens", re.IGNORECASE)
 for path in repo_files:
     rel = path.relative_to(ROOT).as_posix()
-    if rel in {"scripts/check_public_hygiene.sh", "Cargo.lock", "sdks/ts/package-lock.json"}:
+    if rel in {
+        "scripts/check_public_hygiene.sh",
+        "Cargo.lock",
+        "sdks/ts/package-lock.json",
+        "packages/trajectory-template/package-lock.json",
+    }:
         continue
     try:
         raw = path.read_bytes()
