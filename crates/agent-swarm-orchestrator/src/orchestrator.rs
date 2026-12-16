@@ -6,6 +6,7 @@ use crate::config::OrchestratorConfig;
 use crate::lifecycle::{RecoveryGuardContext, check_recovery_guards};
 use crate::mcp_proxy::{McpProxyHub, McpRouteGuard};
 use crate::queue::PriorityQueue;
+use crate::retry::{RecoverableVerdict, TaskRetryDecision, classify_recoverable_error, task_jitter_seed};
 use crate::router::{RouteDecision, SessionLookup, SessionPolicyRouter};
 use crate::task::{TaskHandle, TaskRecord, TaskSnapshot};
 use crate::tiered_mode::{OrchestratorModeConfig, TieredTaskDispatcher};
@@ -1292,33 +1293,7 @@ impl SwarmOrchestrator {
             req.timeout_ms.unwrap_or(self.cfg.default_task_timeout_ms).min(self.cfg.max_task_timeout_ms).max(1);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let started = Instant::now();
-        let outcome = if let Some(burst) =
-            self.burst_controller.as_ref().filter(|_| !matches!(req.policy, SessionPolicy::ReuseSession { .. }))
-        {
-            let pressure = LocalPressure::from_pool_status(&self.pool_status());
-            if matches!(burst.evaluate(&pressure), BurstDecision::OffloadRemote { .. }) {
-                let dispatched = tokio::select! {
-                    biased;
-                    _ = record.cancel.cancelled() => Err(SwarmError::Cancelled),
-                    res = burst.dispatch(req.clone(), &pressure) => res,
-                };
-                match dispatched {
-                    Ok(BurstDispatchOutcome::Offloaded { mut result, .. }) => {
-                        result.task_id = req.task_id.clone();
-                        self.metrics.inc_counter("agent_swarm_burst_offloads_total", &[], 1);
-                        Ok(result)
-                    }
-                    Ok(BurstDispatchOutcome::LocalPending(local_req)) => {
-                        self.execute(&local_req, &record, deadline, timeout_ms).await
-                    }
-                    Err(e) => Err(e),
-                }
-            } else {
-                self.execute(&req, &record, deadline, timeout_ms).await
-            }
-        } else {
-            self.execute(&req, &record, deadline, timeout_ms).await
-        };
+        let outcome = self.execute_with_retry(&req, &record, deadline, timeout_ms).await;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         let overloaded = matches!(&outcome, Err(SwarmError::NoCapacity(_) | SwarmError::Timeout(_)));
         self.limiter.record_sample(elapsed_ms, overloaded);
@@ -1330,6 +1305,115 @@ impl SwarmOrchestrator {
         self.metrics.inc_counter("agent_swarm_tasks_finished_total", &[("status", status)], 1);
         record.finish(outcome);
         self.trim_tasks();
+    }
+
+    async fn execute_attempt(
+        &self,
+        req: &TaskRequest,
+        record: &TaskRecord,
+        deadline: Instant,
+        timeout_ms: u64,
+    ) -> Result<TaskResult> {
+        if let Some(burst) =
+            self.burst_controller.as_ref().filter(|_| !matches!(req.policy, SessionPolicy::ReuseSession { .. }))
+        {
+            let pressure = LocalPressure::from_pool_status(&self.pool_status());
+            if matches!(burst.evaluate(&pressure), BurstDecision::OffloadRemote { .. }) {
+                let dispatched = tokio::select! {
+                    biased;
+                    _ = record.cancel.cancelled() => Err(SwarmError::Cancelled),
+                    res = burst.dispatch(req.clone(), &pressure) => res,
+                };
+                return match dispatched {
+                    Ok(BurstDispatchOutcome::Offloaded { mut result, .. }) => {
+                        result.task_id = req.task_id.clone();
+                        self.metrics.inc_counter("agent_swarm_burst_offloads_total", &[], 1);
+                        Ok(result)
+                    }
+                    Ok(BurstDispatchOutcome::LocalPending(local_req)) => {
+                        self.execute(&local_req, record, deadline, timeout_ms).await
+                    }
+                    Err(e) => Err(e),
+                };
+            }
+        }
+        self.execute(req, record, deadline, timeout_ms).await
+    }
+
+    async fn execute_with_retry(
+        &self,
+        req: &TaskRequest,
+        record: &TaskRecord,
+        deadline: Instant,
+        timeout_ms: u64,
+    ) -> Result<TaskResult> {
+        let policy = self.cfg.task_retry;
+        let jitter_seed = task_jitter_seed(req.task_id.as_str());
+        let mut retries_made: u32 = 0;
+        let mut first_failure_at: Option<Instant> = None;
+
+        loop {
+            match self.execute_attempt(req, record, deadline, timeout_ms).await {
+                Ok(result) => return Ok(result),
+                Err(err) => {
+                    if record.cancel.is_cancelled() {
+                        return Err(SwarmError::Cancelled);
+                    }
+                    let RecoverableVerdict::Recoverable { min_delay_ms } = classify_recoverable_error(&err) else {
+                        return Err(err);
+                    };
+
+                    let now = Instant::now();
+                    let first_at = *first_failure_at.get_or_insert(now);
+                    let elapsed_ms =
+                        now.saturating_duration_since(first_at).as_millis().min(u128::from(u64::MAX)) as u64;
+                    let remaining_ms =
+                        deadline.saturating_duration_since(now).as_millis().min(u128::from(u64::MAX)) as u64;
+
+                    match policy.next(retries_made, elapsed_ms, remaining_ms, min_delay_ms, jitter_seed) {
+                        TaskRetryDecision::Retry { attempt, delay_ms } => {
+                            retries_made = attempt;
+                            let code = err.code();
+                            self.metrics.inc_counter("agent_swarm_task_retries_total", &[("code", code)], 1);
+                            let safe_err = self.redactor_for(Some(req)).redact(&err.to_string());
+                            let msg = format!(
+                                "recoverable failure ({code}): {safe_err}; retrying attempt {attempt}/{} after {delay_ms}ms (remaining budget {remaining_ms}ms)",
+                                policy.max_retries
+                            );
+                            tracing::warn!(
+                                task_id = %req.task_id,
+                                code,
+                                attempt,
+                                max_retries = policy.max_retries,
+                                delay_ms,
+                                remaining_ms,
+                                error = %safe_err,
+                                "retrying task after recoverable failure"
+                            );
+                            record.emit(SwarmEventKind::Log { level: "warn".into(), message: msg });
+
+                            tokio::select! {
+                                biased;
+                                () = record.cancel.cancelled() => Err(SwarmError::Cancelled),
+                                () = tokio::time::sleep_until(deadline) => Err(SwarmError::Timeout(timeout_ms)),
+                                () = tokio::time::sleep(Duration::from_millis(delay_ms)) => Ok(()),
+                            }?;
+                        }
+                        decision => {
+                            tracing::debug!(
+                                task_id = %req.task_id,
+                                code = err.code(),
+                                retries_made,
+                                remaining_ms,
+                                ?decision,
+                                "stopping automatic task retries"
+                            );
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     async fn execute(
