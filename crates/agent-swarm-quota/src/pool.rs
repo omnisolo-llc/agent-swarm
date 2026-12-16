@@ -10,6 +10,7 @@
 //! rotates to another slot.
 
 use crate::frames::{MAX_HORIZON_MS, QuotaFrame};
+use crate::readers::{AgentQuotaDisposition, AgentQuotaSnapshot};
 use agent_swarm_core::{PayerMode, SwarmError};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -195,6 +196,12 @@ pub struct SlotStatus {
     pub exhaustions: u64,
     /// `true` when the slot can be leased right now.
     pub healthy: bool,
+    /// Last time a live quota probe updated this slot (ms epoch), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probed_at_ms: Option<u64>,
+    /// Rich multi-group / multi-window quota snapshot from a live probe, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_snapshot: Option<AgentQuotaSnapshot>,
 }
 
 #[derive(Debug)]
@@ -207,6 +214,8 @@ struct SlotState {
     total_leases: u64,
     exhaustions: u64,
     rr_current: i64,
+    probed_at_ms: Option<u64>,
+    quota_snapshot: Option<AgentQuotaSnapshot>,
 }
 
 impl SlotState {
@@ -220,6 +229,8 @@ impl SlotState {
             total_leases: 0,
             exhaustions: 0,
             rr_current: 0,
+            probed_at_ms: None,
+            quota_snapshot: None,
         }
     }
 
@@ -262,6 +273,8 @@ impl SlotState {
             total_leases: self.total_leases,
             exhaustions: self.exhaustions,
             healthy: self.blocked_until(now_ms).is_none(),
+            probed_at_ms: self.probed_at_ms,
+            quota_snapshot: self.quota_snapshot.clone(),
         }
     }
 
@@ -596,6 +609,41 @@ impl AuthPool {
             if reset_at_ms.is_some() {
                 s.reset_at_ms = reset_at_ms;
             }
+        }
+    }
+
+    /// Record a live probed multi-window [`AgentQuotaSnapshot`] for `slot_id`.
+    ///
+    /// Updates `used_pct`, `reset_at_ms`, `probed_at_ms`, and `quota_snapshot`.
+    /// When `snapshot.disposition` is [`AgentQuotaDisposition::Exhausted`] with
+    /// a future reset timestamp, the slot enters cooldown until that reset time
+    /// (bounded to `now_ms + MAX_HORIZON_MS`).
+    pub fn record_quota_snapshot(&self, slot_id: &str, snapshot: AgentQuotaSnapshot, probed_at_ms: u64) {
+        if let Some(s) = self.inner.lock().find_mut(slot_id) {
+            if let Some(rem) = snapshot.remaining_quota_pct.filter(|v| v.is_finite()) {
+                s.used_pct = (100.0 - rem.clamp(0.0, 100.0)).clamp(0.0, 100.0);
+            }
+            let primary_reset_ms = snapshot
+                .windows
+                .iter()
+                .filter(|w| !w.disabled)
+                .min_by(|a, b| a.remaining_pct.unwrap_or(101.0).total_cmp(&b.remaining_pct.unwrap_or(101.0)))
+                .and_then(|w| w.reset_at_epoch_secs)
+                .or_else(|| {
+                    snapshot.primary_reset_at_iso.as_deref().and_then(crate::frames::parse_iso8601_utc_epoch_secs)
+                })
+                .map(|secs| secs.saturating_mul(1_000));
+            if let Some(r_ms) = primary_reset_ms {
+                s.reset_at_ms = Some(r_ms);
+                if snapshot.disposition == AgentQuotaDisposition::Exhausted && r_ms > probed_at_ms {
+                    let until = r_ms.min(probed_at_ms.saturating_add(MAX_HORIZON_MS));
+                    s.cooldown_until_ms = Some(until);
+                } else if snapshot.disposition == AgentQuotaDisposition::Available {
+                    s.cooldown_until_ms = None;
+                }
+            }
+            s.probed_at_ms = Some(probed_at_ms);
+            s.quota_snapshot = Some(snapshot);
         }
     }
 

@@ -1,8 +1,9 @@
+use agent_swarm_core::PayerMode;
 use agent_swarm_quota::{
-    AgentQuotaDisposition, CodingAgentKind, extract_acp_quota_metadata, extract_acp_usage_tokens,
-    extract_claude_cached_quota, group_matches_model, parse_claude_transcript_quota, parse_codex_rate_limits_json,
-    parse_iso8601_utc_epoch_secs, parse_quota_reset_duration_secs, parse_summary_and_models_quota, read_claude_quota,
-    read_codex_quota,
+    AgentQuotaDisposition, AuthPool, AuthSlot, CodingAgentKind, PoolStrategy, extract_acp_quota_metadata,
+    extract_acp_usage_tokens, extract_claude_cached_quota, group_matches_model, parse_agy_usage_json,
+    parse_claude_transcript_quota, parse_codex_rate_limits_json, parse_iso8601_utc_epoch_secs,
+    parse_quota_reset_duration_secs, parse_summary_and_models_quota, read_claude_quota, read_codex_quota,
 };
 use serde_json::json;
 use std::fs;
@@ -201,4 +202,93 @@ fn frames_and_acp_helpers_reject_bad_tz_and_parse_durations() {
 
     let disjoint_usage = r#"{"jsonrpc":"2.0","id":1,"result":{"usage":{"inputTokens":500,"candidatesTokenCount":200,"thoughtsTokenCount":50}}}"#;
     assert_eq!(extract_acp_usage_tokens(disjoint_usage), Some((750, false)));
+}
+
+#[test]
+fn agy_usage_json_parses_wrapped_snake_case_groups_disabled_buckets_and_updates_pool() {
+    let usage_payload = json!({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "gemini-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 0.7274,
+                                "reset_time": "2025-10-20T03:58:09Z"
+                            },
+                            {
+                                "id": "gemini-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 0.995,
+                                "reset_time": "2025-10-17T10:46:40Z"
+                            }
+                        ]
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {
+                                "id": "3p-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 0.0,
+                                "reset_time": "2025-10-20T06:37:11Z"
+                            },
+                            {
+                                "id": "3p-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "disabled": true,
+                                "remaining_fraction": 1.0
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    });
+
+    let snap = parse_agy_usage_json(&usage_payload, "gemini-pro", None, NOW).expect("agy usage snapshot");
+    assert_eq!(snap.agent, CodingAgentKind::Agy);
+    assert_eq!(snap.disposition, AgentQuotaDisposition::Available);
+    assert_eq!(snap.groups.len(), 2);
+    // Active group ("Gemini Models") is sorted first; tightest bucket is weekly (72.74%)
+    assert_eq!(snap.groups[0].label, "Gemini Models");
+    assert!((snap.remaining_quota_pct.unwrap() - 72.74).abs() < 0.01);
+    assert_eq!(snap.primary_reset_at_iso.as_deref(), Some("2025-10-20T03:58:09Z"));
+    assert_eq!(snap.groups[0].windows.len(), 2);
+    assert_eq!(snap.groups[0].windows[0].label, "5h");
+    assert_eq!(snap.groups[0].windows[1].label, "7d");
+
+    // Second group ("Claude and GPT models"): disabled 5h bucket must NOT mask 0% weekly limit
+    let tp = &snap.groups[1];
+    assert_eq!(tp.label, "Claude and GPT models");
+    assert_eq!(tp.remaining_pct, Some(0.0));
+    assert_eq!(tp.reset_at_iso.as_deref(), Some("2025-10-20T06:37:11Z"));
+    let disabled_5h = tp.windows.iter().find(|w| w.label == "5h").expect("5h window retained");
+    assert!(disabled_5h.disabled);
+    assert!(disabled_5h.remaining_pct.is_none());
+
+    // Record live snapshot into AuthPool and verify SlotStatus exposes real usage, reset, and snapshot
+    let pool = AuthPool::new(
+        PoolStrategy::default(),
+        vec![AuthSlot::new("slot-1", "acp_v1", "agy:primary", PayerMode::NativeSubscription)],
+    );
+    let now_ms = NOW * 1_000;
+    pool.record_quota_snapshot("slot-1", snap.clone(), now_ms);
+    let statuses = pool.status(now_ms);
+    assert_eq!(statuses.len(), 1);
+    let st = &statuses[0];
+    assert!((st.used_pct - 27.26).abs() < 0.02);
+    assert_eq!(st.probed_at_ms, Some(now_ms));
+    assert_eq!(st.reset_at_ms, parse_iso8601_utc_epoch_secs("2025-10-20T03:58:09Z").map(|s| s * 1_000));
+    assert!(st.healthy);
+    assert_eq!(st.quota_snapshot.as_ref().map(|q| q.groups.len()), Some(2));
 }

@@ -85,9 +85,9 @@ pub use pool_routing::{
 };
 pub use readers::{
     AgentQuotaDisposition, AgentQuotaGroup, AgentQuotaSnapshot, AgentQuotaWindow, CodingAgentKind,
-    extract_claude_cached_quota, group_matches_model, normalize_quota_window_label, parse_claude_transcript_quota,
-    parse_codex_rate_limits_json, parse_summary_and_models_quota, parse_summary_and_models_quota_for_agent,
-    read_claude_quota, read_codex_quota,
+    extract_claude_cached_quota, group_matches_model, normalize_quota_window_label, parse_agy_usage_json,
+    parse_claude_transcript_quota, parse_codex_rate_limits_json, parse_summary_and_models_quota,
+    parse_summary_and_models_quota_for_agent, read_claude_quota, read_codex_quota,
 };
 pub use reset_scheduler::{
     BucketResetState, ExhaustionDisposition, ExhaustionEvent, QuotaResetScheduler, ResetPrewarmConfig,
