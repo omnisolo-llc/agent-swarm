@@ -1,7 +1,8 @@
 //! Harness driver and live session traits.
 
 use crate::read_policy::{
-    extract_request_paths, extract_web_search_paths, is_path_within_roots, is_web_search_tool, normalize_root,
+    extract_request_paths, extract_web_search_paths, is_path_strictly_within_workdir, is_path_within_roots,
+    is_web_search_tool, normalize_root,
 };
 use crate::redact::{RedactedMcpList, extend_redactor};
 use agent_swarm_core::{
@@ -83,6 +84,7 @@ pub struct AllowReadOnlyAndMcpPolicy {
     mcp_servers: BTreeSet<String>,
     workdir: Option<PathBuf>,
     allowed_read_roots: Vec<PathBuf>,
+    allow_workdir_writes: bool,
 }
 
 impl AllowReadOnlyAndMcpPolicy {
@@ -97,7 +99,15 @@ impl AllowReadOnlyAndMcpPolicy {
     {
         let normalized =
             mcp_servers.into_iter().map(|s| s.into().trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
-        Self { mcp_servers: normalized, workdir: None, allowed_read_roots: Vec::new() }
+        Self { mcp_servers: normalized, workdir: None, allowed_read_roots: Vec::new(), allow_workdir_writes: false }
+    }
+
+    /// Enable or disable file writes/edits/patches/deletes strictly contained inside
+    /// the session's own isolated `workdir` (never `allowed_read_roots`).
+    #[must_use]
+    pub fn with_workdir_writes(mut self, allow: bool) -> Self {
+        self.allow_workdir_writes = allow;
+        self
     }
 
     /// Bind the session working directory (used both to resolve relative paths
@@ -143,10 +153,12 @@ impl AllowReadOnlyAndMcpPolicy {
     #[must_use]
     pub fn is_allowed(&self, request: &PermissionRequest) -> bool {
         let kind = request.raw.get("kind").and_then(serde_json::Value::as_str).map(|s| s.trim().to_ascii_lowercase());
-        if matches!(
-            kind.as_deref(),
-            Some("shell" | "bash" | "terminal" | "command" | "edit" | "write" | "delete" | "move" | "patch" | "remove")
-        ) {
+        if matches!(kind.as_deref(), Some("shell" | "bash" | "terminal" | "command")) {
+            return false;
+        }
+        let is_file_mutation_kind =
+            matches!(kind.as_deref(), Some("edit" | "write" | "delete" | "move" | "patch" | "remove"));
+        if is_file_mutation_kind && !self.allow_workdir_writes {
             return false;
         }
 
@@ -183,6 +195,22 @@ impl AllowReadOnlyAndMcpPolicy {
         //   tools (`bash`, `sh`, `curl`, etc.), while permitting normal prose
         //   search words ("move", "write", "edit", "delete") and single `|`.
         let allow_query_angle_chars = matches!(kind.as_deref(), Some("search" | "fetch"));
+        if is_file_mutation_kind {
+            // For workdir-scoped file mutations, still block ALL shell metacharacters
+            // and ALL shell/exec/privilege tokens (`bash`, `sh`, `run_command`, `rm`, `mv`, `chmod`, `chown`).
+            if candidates.iter().any(|c| contains_unsafe_shell_or_exec_for_write(c)) {
+                return false;
+            }
+            let Some(ref wd) = self.workdir else {
+                return false;
+            };
+            let extracted = extract_request_paths(kind.as_deref(), &request.tool, &request.raw);
+            if extracted.malformed || extracted.paths.is_empty() {
+                return false;
+            }
+            let forbid_root_itself = matches!(kind.as_deref(), Some("delete" | "remove" | "move"));
+            return extracted.paths.iter().all(|p| is_path_strictly_within_workdir(p, wd, forbid_root_itself));
+        }
         if is_web_search {
             if structured_tool_ids.iter().any(|c| contains_unsafe_shell_or_exec_token(c, true))
                 || [Some(request.tool.as_str()), request.raw.get("title").and_then(serde_json::Value::as_str)]
@@ -419,6 +447,13 @@ fn contains_unsafe_shell_or_exec_token(raw: &str, allow_query_angle_chars: bool)
         return true;
     }
     has_matching_token(raw, is_explicit_unsafe_tool_token)
+}
+
+fn contains_unsafe_shell_or_exec_for_write(raw: &str) -> bool {
+    if raw.contains(['|', ';', '`', '\n', '\r', '&', '>', '<']) || raw.contains("$(") || raw.contains("&&") {
+        return true;
+    }
+    has_matching_token(raw, |tok| is_explicit_exec_tool_token(tok) || matches!(tok, "rm" | "mv" | "chmod" | "chown"))
 }
 
 fn contains_unsafe_web_query_injection(raw: &str) -> bool {

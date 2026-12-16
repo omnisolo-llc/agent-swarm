@@ -2950,9 +2950,16 @@ impl SwarmOrchestrator {
             .with_redactor(redactor.clone());
         ctx.mcp_servers = sanitized_mcp_json;
         ctx.permission_mode = self.cfg.permission_mode;
-        if self.cfg.permission_mode == PermissionMode::ReadOnlyAndMcp {
-            let server_names: Vec<String> = resolved_mcp.iter().map(|s| s.name.clone()).collect();
-            ctx.permission_hook = Arc::new(AllowReadOnlyAndMcpPolicy::new(server_names));
+        match self.cfg.permission_mode {
+            PermissionMode::AllowOnce => {}
+            PermissionMode::ReadOnlyAndMcp => {
+                let server_names: Vec<String> = resolved_mcp.iter().map(|s| s.name.clone()).collect();
+                ctx.permission_hook = Arc::new(AllowReadOnlyAndMcpPolicy::new(server_names));
+            }
+            PermissionMode::WorkdirWriteAndMcp => {
+                let server_names: Vec<String> = resolved_mcp.iter().map(|s| s.name.clone()).collect();
+                ctx.permission_hook = Arc::new(AllowReadOnlyAndMcpPolicy::new(server_names).with_workdir_writes(true));
+            }
         }
         ctx.env = req.env.clone();
         if let Some(lease) = lease {

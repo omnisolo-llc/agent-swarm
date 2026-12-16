@@ -56,8 +56,34 @@ const PATH_KEYS: &[&str] = &[
     "target_directories",
     "source",
     "src",
+    "destination",
+    "dest",
+    "dst",
+    "newpath",
+    "new_path",
+    "oldpath",
+    "old_path",
+    "outputpath",
+    "output_path",
     "filename",
     "file_name",
+];
+
+const WRITE_TITLE_VERBS: &[&str] = &[
+    "write",
+    "write_file",
+    "write_to_file",
+    "edit",
+    "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "patch",
+    "apply_patch",
+    "delete",
+    "delete_file",
+    "remove",
+    "create",
+    "create_file",
 ];
 
 const READ_TITLE_VERBS: &[&str] = &[
@@ -150,6 +176,25 @@ pub(crate) fn is_path_within_roots(raw_path: &str, workdir: Option<&Path>, allow
         return false;
     };
     allowed_roots.iter().any(|root| resolved.starts_with(root))
+}
+
+/// Resolve a candidate write/edit/delete path against `workdir` and verify strict
+/// containment inside `workdir` ONLY (never `additional_dirs` or `allowed_read_roots`).
+pub(crate) fn is_path_strictly_within_workdir(raw_path: &str, workdir: &Path, forbid_root_itself: bool) -> bool {
+    let Some(resolved) = resolve_candidate_path(raw_path, Some(workdir)) else {
+        return false;
+    };
+    if !resolved.starts_with(workdir) {
+        return false;
+    }
+    if forbid_root_itself && resolved == workdir {
+        return false;
+    }
+    let lower = resolved.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("acp-cli") || lower.contains("oauth_creds.json") {
+        return false;
+    }
+    true
 }
 
 fn resolve_candidate_path(raw: &str, workdir: Option<&Path>) -> Option<PathBuf> {
@@ -341,15 +386,16 @@ fn extract_request_paths_inner(
         extract_object_path_keys(container, &mut out);
     }
 
-    // 3. Title / tool fallback (required when `kind == "read"` has no structured paths,
-    //    and also checked whenever title embeds paths or `file://` URIs).
+    // 3. Title / tool fallback (required when `kind` is `read` or a file mutation with
+    //    no structured paths, and also checked whenever title embeds paths or `file://` URIs).
     let title = raw.get("title").and_then(Value::as_str);
-    let need_title_fallback = matches!(kind, Some("read")) && out.paths.is_empty();
+    let is_write_kind = matches!(kind, Some("edit" | "write" | "delete" | "patch" | "remove" | "move"));
+    let need_title_fallback = (matches!(kind, Some("read")) || is_write_kind) && out.paths.is_empty();
     for text in [title, Some(tool)].into_iter().flatten() {
         if verified_web_search {
             extract_file_uris_from_text(text, &mut out);
         } else {
-            extract_title_path_candidates(text, need_title_fallback, &mut out);
+            extract_title_path_candidates(text, need_title_fallback, is_write_kind, &mut out);
         }
     }
 
@@ -493,14 +539,19 @@ fn strip_matching_outer_quotes(s: &str) -> Option<&str> {
     None
 }
 
-fn extract_title_path_candidates(text: &str, allow_plain_relative: bool, out: &mut ExtractedPaths) {
+fn extract_title_path_candidates(
+    text: &str,
+    allow_plain_relative: bool,
+    allow_write_verbs: bool,
+    out: &mut ExtractedPaths,
+) {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return;
     }
     extract_file_uris_from_text(trimmed, out);
 
-    if let Some(rem) = strip_leading_verb(trimmed) {
+    if let Some(rem) = strip_leading_verb(trimmed, allow_write_verbs) {
         let rem_no_line = strip_benign_line_suffix(rem.trim());
         if let Some(single_quoted) = strip_matching_outer_quotes(rem_no_line) {
             if !single_quoted.is_empty() && (token_looks_like_path(single_quoted) || allow_plain_relative) {
@@ -526,11 +577,13 @@ fn extract_title_path_candidates(text: &str, allow_plain_relative: bool, out: &m
     }
 }
 
-fn strip_leading_verb(text: &str) -> Option<&str> {
+fn strip_leading_verb(text: &str, allow_write_verbs: bool) -> Option<&str> {
     let mut parts = text.splitn(2, |c: char| c.is_whitespace() || c == ':');
     let head = parts.next()?.trim().to_ascii_lowercase();
     let rest = parts.next()?.trim();
-    if READ_TITLE_VERBS.contains(&head.as_str()) && !rest.is_empty() { Some(rest) } else { None }
+    let verb_ok =
+        READ_TITLE_VERBS.contains(&head.as_str()) || (allow_write_verbs && WRITE_TITLE_VERBS.contains(&head.as_str()));
+    if verb_ok && !rest.is_empty() { Some(rest) } else { None }
 }
 
 fn is_local_search_structured_id(id: &str) -> bool {

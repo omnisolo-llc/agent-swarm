@@ -656,4 +656,15 @@ mod tests {
         let orch = cfg.build().await.expect("builds cleanly with task_retry");
         orch.shutdown(std::time::Duration::from_secs(1)).await;
     }
+
+    #[tokio::test]
+    async fn daemon_config_parses_workdir_write_and_mcp_permission_mode() {
+        let raw = r#"{ "permission_mode": "workdir_write_and_mcp" }"#;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: DaemonConfig = serde_json::from_str(raw).expect("valid workdir_write_and_mcp JSON");
+        cfg.state_dir = Some(dir.path().to_path_buf());
+        assert_eq!(cfg.permission_mode, Some(PermissionMode::WorkdirWriteAndMcp));
+        let orch = cfg.build().await.expect("builds cleanly with workdir_write_and_mcp");
+        orch.shutdown(std::time::Duration::from_secs(1)).await;
+    }
 }

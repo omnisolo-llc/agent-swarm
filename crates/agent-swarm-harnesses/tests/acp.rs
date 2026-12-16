@@ -647,3 +647,96 @@ async fn read_only_and_mcp_policy_fails_closed_on_mismatches_and_non_strings() {
         );
     }
 }
+
+#[tokio::test]
+async fn workdir_write_and_mcp_allows_writes_only_in_workdir_and_denies_escapes() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::Builder::new().prefix("agent-swarm-wdwrite").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let workdir = tmp.path().join("work");
+    let skills = tmp.path().join("skills-root");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(workdir.join("notes")).unwrap();
+    std::fs::create_dir_all(&skills).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(skills.join("SKILL.md"), "# skill").unwrap();
+    symlink(skills.join("SKILL.md"), workdir.join("escape_link.md")).unwrap();
+    symlink(outside.join("dangling_target.txt"), workdir.join("dangling_link.txt")).unwrap();
+
+    let opts = vec![
+        PermissionOption { option_id: "once".into(), kind: "allow_once".into(), name: "Allow".into() },
+        PermissionOption { option_id: "reject".into(), kind: "reject_once".into(), name: "Reject".into() },
+    ];
+    let mk = |tool: &str, raw: serde_json::Value| PermissionRequest {
+        session_id: SessionId::new("s-wd"),
+        tool: tool.into(),
+        raw,
+        options: opts.clone(),
+    };
+
+    // 1. Unscoped policy with workdir writes enabled MUST still fail closed.
+    let unscoped = AllowReadOnlyAndMcpPolicy::new(["docs"]).with_workdir_writes(true);
+    assert_eq!(
+        unscoped.decide(&mk("write_file", json!({"kind": "write", "rawInput": {"path": "notes/a.md"}}))).as_deref(),
+        Some("reject")
+    );
+
+    // 2. Strict ReadOnlyAndMcp (allow_workdir_writes=false) MUST still deny writes inside workdir.
+    let ro = AllowReadOnlyAndMcpPolicy::new(["docs"]).with_session_roots(&workdir, std::slice::from_ref(&skills));
+    assert_eq!(
+        ro.decide(&mk("write_file", json!({"kind": "write", "rawInput": {"path": "notes/a.md"}}))).as_deref(),
+        Some("reject")
+    );
+
+    // 3. WorkdirWriteAndMcp allows reads in workdir & skills-root, and writes ONLY inside workdir.
+    let policy = AllowReadOnlyAndMcpPolicy::new(["docs"])
+        .with_workdir_writes(true)
+        .with_session_roots(&workdir, std::slice::from_ref(&skills));
+
+    // Read in skills-root succeeds.
+    assert_eq!(
+        policy
+            .decide(&mk("read_file", json!({"kind": "read", "rawInput": {"path": skills.join("SKILL.md")}})))
+            .as_deref(),
+        Some("once")
+    );
+
+    // Allowed writes/edits/patches/deletes strictly inside workdir.
+    let work_abs = workdir.join("notes/memo.md");
+    let work_uri = format!("file://{}", work_abs.display());
+    for (tool, raw) in [
+        ("write_file", json!({"kind": "write", "name": "write_file", "rawInput": {"path": "notes/a.md"}})),
+        ("edit_file", json!({"kind": "edit", "name": "edit_file", "rawInput": {"TargetFile": work_abs}})),
+        ("apply_patch", json!({"kind": "patch", "name": "apply_patch", "locations": [{"path": work_uri}]})),
+        ("delete_file", json!({"kind": "delete", "name": "delete_file", "rawInput": {"path": "notes/a.md"}})),
+        ("write_file notes/title_only.md", json!({"kind": "write", "title": "write_file notes/title_only.md"})),
+    ] {
+        assert_eq!(policy.decide(&mk(tool, raw.clone())).as_deref(), Some("once"), "expected allow for {raw}");
+    }
+
+    // Denied writes: skills-root, traversal, symlinks, dangling symlinks, outside, root delete,
+    // move escaping workdir, sensitive auth markers, missing path, shell/exec.
+    for (tool, raw) in [
+        ("write_file", json!({"kind": "write", "rawInput": {"path": skills.join("SKILL.md")}})),
+        ("edit_file", json!({"kind": "edit", "rawInput": {"path": "../skills-root/SKILL.md"}})),
+        ("write_file", json!({"kind": "write", "rawInput": {"path": "escape_link.md"}})),
+        ("write_file", json!({"kind": "write", "rawInput": {"path": "dangling_link.txt"}})),
+        ("write_file", json!({"kind": "write", "rawInput": {"path": outside.join("pwn.txt")}})),
+        ("write_file", json!({"kind": "write", "rawInput": {"path": "file:///etc/passwd"}})),
+        ("write_file", json!({"kind": "write", "rawInput": {"path": "~/secret.txt"}})),
+        ("write_file", json!({"kind": "write", "rawInput": {"path": "acp-cli/oauth_creds.json"}})),
+        ("delete_file", json!({"kind": "delete", "rawInput": {"path": "."}})),
+        ("move", json!({"kind": "move", "rawInput": {"source": "notes/a.md", "destination": outside.join("a.md")}})),
+        ("write_file", json!({"kind": "write", "rawInput": {}})),
+        ("write_file", json!({"kind": "write", "locations": "not-an-array"})),
+        ("bash", json!({"kind": "write", "name": "bash", "rawInput": {"path": "notes/a.md"}})),
+        ("write_file; rm -rf /", json!({"kind": "write", "rawInput": {"path": "notes/a.md"}})),
+        ("run_command", json!({"kind": "execute", "name": "run_command", "rawInput": {"command": "echo hi"}})),
+    ] {
+        assert_eq!(
+            policy.decide(&mk(tool, raw.clone())).as_deref(),
+            Some("reject"),
+            "expected reject for {tool} {raw}"
+        );
+    }
+}

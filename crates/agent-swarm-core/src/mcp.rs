@@ -22,6 +22,11 @@ pub enum PermissionMode {
     /// Only approve read-only ACP kinds (`read`, `search`, `fetch`, `think`) and MCP tools;
     /// deny shell/execute/write/edit/delete/move/patch and unknown tools fail-closed.
     ReadOnlyAndMcp,
+    /// Same fail-closed read-only + MCP governance as [`Self::ReadOnlyAndMcp`], plus
+    /// file writes/edits/patches/deletes strictly contained inside the session's own
+    /// isolated `workdir` (auto-wiped between runs). Shell/execute tools and any writes
+    /// outside `workdir` (including `additional_dirs` and read-only subpaths) are denied.
+    WorkdirWriteAndMcp,
 }
 
 /// Transport configuration for an [`McpServerSpec`].
