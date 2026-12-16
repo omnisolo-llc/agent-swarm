@@ -9,7 +9,7 @@ use crate::acp_frames::{format_epoch_secs_iso_utc, format_reset_in, parse_json_t
 use crate::frames::extract_multi_window_quota_from_json;
 use crate::readers::{
     AgentQuotaDisposition, AgentQuotaGroup, AgentQuotaSnapshot, AgentQuotaWindow, CodingAgentKind, build_window,
-    sanitize_slug,
+    build_window_with_disabled, sanitize_slug,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -44,6 +44,39 @@ pub fn group_matches_model(configured_model: &str, group: &AgentQuotaGroup) -> b
         return true;
     }
     model_matches_group(needle, &group.id, &group.label)
+}
+
+/// Parse a CLI `usage --json` payload (accepting wrapped `command.data.groups`,
+/// `data.groups`, or top-level `groups` in snake_case or camelCase) into a
+/// normalized [`AgentQuotaSnapshot`] for [`CodingAgentKind::Agy`].
+///
+/// Returns `None` when the payload carries no valid quota buckets.
+#[must_use]
+pub fn parse_agy_usage_json(
+    raw_json: &Value,
+    configured_model: &str,
+    plan_label: Option<&str>,
+    now_epoch_secs: u64,
+) -> Option<AgentQuotaSnapshot> {
+    let summary = unwrap_usage_summary_object(raw_json);
+    parse_summary_and_models_quota_for_agent(
+        CodingAgentKind::Agy,
+        Some(summary),
+        None,
+        configured_model,
+        plan_label,
+        now_epoch_secs,
+    )
+}
+
+fn unwrap_usage_summary_object(raw_json: &Value) -> &Value {
+    if let Some(data) = raw_json.get("command").and_then(|c| c.get("data")).filter(|d| d.is_object()) {
+        return data;
+    }
+    if let Some(data) = raw_json.get("data").filter(|d| d.is_object()) {
+        return data;
+    }
+    raw_json
 }
 
 /// Parse optional summary and model-pool JSON payloads into a normalized
@@ -97,7 +130,8 @@ pub fn parse_summary_and_models_quota_for_agent(
     let mut summary_covers_3p = false;
     let mut summary_covers_gemini = false;
 
-    if let Some(summary) = summary_json {
+    if let Some(raw_summary) = summary_json {
+        let summary = unwrap_usage_summary_object(raw_summary);
         if let Some(raw_groups) = summary.get("groups").and_then(Value::as_array) {
             for g in raw_groups {
                 let Some(g_obj) = g.as_object() else {
@@ -106,6 +140,7 @@ pub fn parse_summary_and_models_quota_for_agent(
                 let gn = g_obj
                     .get("displayName")
                     .or_else(|| g_obj.get("groupName"))
+                    .or_else(|| g_obj.get("name"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -127,24 +162,48 @@ pub fn parse_summary_and_models_quota_for_agent(
                         let Some(b_obj) = b.as_object() else {
                             continue;
                         };
-                        let Some(rf) = b_obj.get("remainingFraction").and_then(Value::as_f64).filter(|v| v.is_finite())
-                        else {
+                        let disabled = b_obj.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+                        let rf_opt = b_obj
+                            .get("remainingFraction")
+                            .or_else(|| b_obj.get("remaining_fraction"))
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite());
+                        let rem_pct = rf_opt.map(|rf| rf * 100.0).or_else(|| {
+                            b_obj
+                                .get("remaining_pct")
+                                .or_else(|| b_obj.get("remainingPct"))
+                                .and_then(Value::as_f64)
+                                .filter(|v| v.is_finite())
+                        });
+                        if rem_pct.is_none() && !disabled {
                             continue;
-                        };
+                        }
                         let win_raw = b_obj
                             .get("window")
                             .or_else(|| b_obj.get("displayName"))
+                            .or_else(|| b_obj.get("name"))
                             .and_then(Value::as_str)
                             .unwrap_or("5h");
                         let label = normalize_named_window(win_raw);
                         let mins = window_minutes_for_label(&label);
-                        let reset_epoch = parse_json_timestamp_epoch_secs(b_obj.get("resetTime"));
-                        windows.push(build_window(label, Some(rf * 100.0), reset_epoch, mins));
+                        let reset_epoch =
+                            parse_json_timestamp_epoch_secs(b_obj.get("resetTime").or_else(|| b_obj.get("reset_time")));
+                        windows.push(build_window_with_disabled(
+                            label,
+                            if disabled { None } else { rem_pct },
+                            reset_epoch,
+                            mins,
+                            disabled,
+                        ));
                     }
-                } else if let Some(rf) =
-                    g_obj.get("remainingFraction").and_then(Value::as_f64).filter(|v| v.is_finite())
+                } else if let Some(rf) = g_obj
+                    .get("remainingFraction")
+                    .or_else(|| g_obj.get("remaining_fraction"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
                 {
-                    let reset_epoch = parse_json_timestamp_epoch_secs(g_obj.get("resetTime"));
+                    let reset_epoch =
+                        parse_json_timestamp_epoch_secs(g_obj.get("resetTime").or_else(|| g_obj.get("reset_time")));
                     windows.push(build_window("5h".to_owned(), Some(rf * 100.0), reset_epoch, Some(300)));
                 }
 
@@ -322,8 +381,20 @@ fn finalize_group(
     windows: Vec<AgentQuotaWindow>,
     now_epoch_secs: u64,
 ) -> AgentQuotaGroup {
-    let tightest =
-        windows.iter().min_by(|a, b| a.remaining_pct.unwrap_or(101.0).total_cmp(&b.remaining_pct.unwrap_or(101.0)));
+    let tightest = windows
+        .iter()
+        .filter(|w| !w.disabled && w.remaining_pct.is_some())
+        .min_by(|a, b| {
+            a.remaining_pct
+                .unwrap_or(101.0)
+                .total_cmp(&b.remaining_pct.unwrap_or(101.0))
+                .then_with(|| b.reset_at_epoch_secs.cmp(&a.reset_at_epoch_secs))
+        })
+        .or_else(|| {
+            windows
+                .iter()
+                .min_by(|a, b| a.remaining_pct.unwrap_or(101.0).total_cmp(&b.remaining_pct.unwrap_or(101.0)))
+        });
     let remaining_pct = tightest.and_then(|w| w.remaining_pct);
     let reset_epoch = tightest.and_then(|w| w.reset_at_epoch_secs);
     let reset_at_iso = reset_epoch.map(format_epoch_secs_iso_utc);

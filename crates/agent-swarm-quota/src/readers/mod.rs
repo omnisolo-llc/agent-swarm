@@ -19,7 +19,7 @@ use std::time::UNIX_EPOCH;
 pub use claude::{extract_claude_cached_quota, parse_claude_transcript_quota, read_claude_quota};
 pub use codex::{parse_codex_rate_limits_json, read_codex_quota};
 pub use summary_models::{
-    group_matches_model, normalize_quota_window_label, parse_summary_and_models_quota,
+    group_matches_model, normalize_quota_window_label, parse_agy_usage_json, parse_summary_and_models_quota,
     parse_summary_and_models_quota_for_agent,
 };
 
@@ -76,6 +76,10 @@ pub enum AgentQuotaDisposition {
     Unavailable,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// A single rate-limit or quota window (e.g. `5h`, `7d`, `24h`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentQuotaWindow {
@@ -96,6 +100,9 @@ pub struct AgentQuotaWindow {
     /// Window length in minutes, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_minutes: Option<u64>,
+    /// Whether this window is currently superseded/disabled (e.g. short window paused while weekly limit is exhausted).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
 }
 
 /// A model-pool or plan-level quota group containing one or more windows.
@@ -274,6 +281,16 @@ pub(crate) fn build_window(
     reset_at_epoch_secs: Option<u64>,
     window_minutes: Option<u64>,
 ) -> AgentQuotaWindow {
+    build_window_with_disabled(label, remaining_pct, reset_at_epoch_secs, window_minutes, false)
+}
+
+pub(crate) fn build_window_with_disabled(
+    label: String,
+    remaining_pct: Option<f64>,
+    reset_at_epoch_secs: Option<u64>,
+    window_minutes: Option<u64>,
+    disabled: bool,
+) -> AgentQuotaWindow {
     let rem = remaining_pct.map(|p| p.clamp(0.0, 100.0));
     let used = rem.map(|p| (100.0 - p).clamp(0.0, 100.0));
     let reset_epoch = reset_at_epoch_secs.filter(|&t| t > 0);
@@ -285,5 +302,6 @@ pub(crate) fn build_window(
         reset_at_iso,
         reset_at_epoch_secs: reset_epoch,
         window_minutes,
+        disabled,
     }
 }
