@@ -186,11 +186,12 @@ impl CodexDriver {
             args.push("-c".into());
             args.push(override_);
         }
-        if ctx.permission_mode == PermissionMode::ReadOnlyAndMcp {
-            validate_codex_read_only_extra_args(&self.cfg.extra_args)?;
+        if matches!(ctx.permission_mode, PermissionMode::ReadOnlyAndMcp | PermissionMode::WorkdirWriteAndMcp) {
+            let allow_workspace_write = ctx.permission_mode == PermissionMode::WorkdirWriteAndMcp;
+            validate_codex_restricted_extra_args(&self.cfg.extra_args, allow_workspace_write)?;
             if !has_codex_flag(&self.cfg.extra_args, "--sandbox") {
                 args.push("--sandbox".into());
-                args.push("read-only".into());
+                args.push(if allow_workspace_write { "workspace-write".into() } else { "read-only".into() });
             }
             if !has_codex_flag(&self.cfg.extra_args, "--search")
                 && !has_codex_config_key(&self.cfg.extra_args, "web_search")
@@ -253,43 +254,45 @@ fn has_codex_config_key(args: &[String], key: &str) -> bool {
     false
 }
 
-fn validate_codex_read_only_extra_args(extra_args: &[String]) -> Result<()> {
+fn validate_codex_restricted_extra_args(extra_args: &[String], allow_workspace_write: bool) -> Result<()> {
     const FORBIDDEN_CONFIG_PREFIXES: &[&str] =
         &["sandbox", "approval_policy", "mcp_servers", "shell_environment_policy", "profile", "profiles"];
+    let mode_label = if allow_workspace_write { "WorkdirWriteAndMcp" } else { "ReadOnlyAndMcp" };
+    let is_allowed_sandbox = |val: &str| val == "read-only" || (allow_workspace_write && val == "workspace-write");
     let mut i = 0;
     while i < extra_args.len() {
         let arg = extra_args[i].as_str();
         if arg.starts_with("--dangerously-") || arg == "--yolo" || arg.starts_with("--yolo=") {
-            return Err(SwarmError::InvalidRequest(format!("`{arg}` is forbidden under ReadOnlyAndMcp")));
+            return Err(SwarmError::InvalidRequest(format!("`{arg}` is forbidden under {mode_label}")));
         }
         if arg == "--approve-for-me"
             || arg.starts_with("--approve-for-me=")
             || arg == "--full-auto"
             || arg.starts_with("--full-auto=")
         {
-            return Err(SwarmError::InvalidRequest(format!("`{arg}` is forbidden under ReadOnlyAndMcp")));
+            return Err(SwarmError::InvalidRequest(format!("`{arg}` is forbidden under {mode_label}")));
         }
         if arg == "-p"
             || (arg.starts_with("-p") && arg.len() > 2)
             || arg == "--profile"
             || arg.starts_with("--profile=")
         {
-            return Err(SwarmError::InvalidRequest("`--profile` / `-p` is forbidden under ReadOnlyAndMcp".into()));
+            return Err(SwarmError::InvalidRequest(format!("`--profile` / `-p` is forbidden under {mode_label}")));
         }
         if arg == "--worktree" || arg.starts_with("--worktree=") {
-            return Err(SwarmError::InvalidRequest("`--worktree` is forbidden under ReadOnlyAndMcp".into()));
+            return Err(SwarmError::InvalidRequest(format!("`--worktree` is forbidden under {mode_label}")));
         }
         if arg == "--add-dir" || arg.starts_with("--add-dir=") {
-            return Err(SwarmError::InvalidRequest("`--add-dir` is forbidden under ReadOnlyAndMcp".into()));
+            return Err(SwarmError::InvalidRequest(format!("`--add-dir` is forbidden under {mode_label}")));
         }
         if arg == "--sandbox" || arg == "-s" {
             let Some(val) = extra_args.get(i + 1).map(String::as_str) else {
-                return Err(SwarmError::InvalidRequest("`--sandbox` requires `read-only` under ReadOnlyAndMcp".into()));
-            };
-            if val != "read-only" {
                 return Err(SwarmError::InvalidRequest(format!(
-                    "`--sandbox {val}` is forbidden under ReadOnlyAndMcp (must be `read-only`)"
+                    "`--sandbox` requires a restricted value under {mode_label}"
                 )));
+            };
+            if !is_allowed_sandbox(val) {
+                return Err(SwarmError::InvalidRequest(format!("`--sandbox {val}` is forbidden under {mode_label}")));
             }
             i += 2;
             continue;
@@ -297,10 +300,8 @@ fn validate_codex_read_only_extra_args(extra_args: &[String]) -> Result<()> {
         if let Some(val) =
             arg.strip_prefix("--sandbox=").or_else(|| arg.strip_prefix("-s=")).or_else(|| arg.strip_prefix("-s"))
         {
-            if val != "read-only" {
-                return Err(SwarmError::InvalidRequest(format!(
-                    "`--sandbox={val}` is forbidden under ReadOnlyAndMcp (must be `read-only`)"
-                )));
+            if !is_allowed_sandbox(val) {
+                return Err(SwarmError::InvalidRequest(format!("`--sandbox={val}` is forbidden under {mode_label}")));
             }
             i += 1;
             continue;
@@ -308,25 +309,25 @@ fn validate_codex_read_only_extra_args(extra_args: &[String]) -> Result<()> {
         let next = extra_args.get(i + 1).map(String::as_str);
         if let Some((raw, step)) = parse_codex_config_override(arg, next) {
             let Some(raw_kv) = raw else {
-                return Err(SwarmError::InvalidRequest(
-                    "`-c`/`--config` requires a `key=value` argument under ReadOnlyAndMcp".into(),
-                ));
+                return Err(SwarmError::InvalidRequest(format!(
+                    "`-c`/`--config` requires a `key=value` argument under {mode_label}"
+                )));
             };
             let Some(key) = normalized_config_override_key(raw_kv) else {
                 return Err(SwarmError::InvalidRequest(format!(
-                    "malformed `-c`/`--config` override `{raw_kv}` under ReadOnlyAndMcp"
+                    "malformed `-c`/`--config` override `{raw_kv}` under {mode_label}"
                 )));
             };
             if key.contains('\\') || key.chars().any(char::is_control) {
                 return Err(SwarmError::InvalidRequest(format!(
-                    "malformed `-c`/`--config` override key `{key}` under ReadOnlyAndMcp"
+                    "malformed `-c`/`--config` override key `{key}` under {mode_label}"
                 )));
             }
             if key.split('.').any(|segment| {
                 let seg = segment.trim().trim_matches(|c| c == '"' || c == '\'').trim();
                 seg.is_empty() || FORBIDDEN_CONFIG_PREFIXES.iter().any(|prefix| seg.starts_with(prefix))
             }) {
-                return Err(SwarmError::InvalidRequest(format!("`-c {key}=...` is forbidden under ReadOnlyAndMcp")));
+                return Err(SwarmError::InvalidRequest(format!("`-c {key}=...` is forbidden under {mode_label}")));
             }
             i += step;
             continue;
@@ -412,6 +413,18 @@ impl AgentHarnessDriver for CodexDriver {
             mcp_servers: true,
             native_capsule_import: false,
         }
+    }
+
+    fn session_read_roots(&self, ctx: &SessionContext) -> Vec<String> {
+        if matches!(ctx.permission_mode, PermissionMode::ReadOnlyAndMcp | PermissionMode::WorkdirWriteAndMcp) {
+            Vec::new()
+        } else {
+            ctx.additional_dirs.clone()
+        }
+    }
+
+    fn allows_sandboxed_shell(&self, ctx: &SessionContext) -> bool {
+        matches!(ctx.permission_mode, PermissionMode::ReadOnlyAndMcp | PermissionMode::WorkdirWriteAndMcp)
     }
 
     async fn start_session(&self, ctx: SessionContext) -> Result<Box<dyn LiveSession>> {
@@ -908,6 +921,40 @@ mod tests {
         let ro_attached_sandbox = CodexDriver::new(CodexConfig::new("codex").with_extra_args(["-sread-only"]));
         let ro_attached_args = ro_attached_sandbox.build_args(&ro_ctx, None).unwrap();
         assert!(!ro_attached_args.iter().any(|a| a == "--sandbox"), "{ro_attached_args:?}");
+
+        let wd_ctx = SessionContext::new(SessionId::new("s-wd"), "/work")
+            .with_permission_mode(PermissionMode::WorkdirWriteAndMcp)
+            .with_additional_dirs(vec!["/extra/dir".into()]);
+        let wd_args = d.build_args(&wd_ctx, None).unwrap();
+        assert!(wd_args.windows(2).any(|w| w == ["--sandbox", "workspace-write"]), "{wd_args:?}");
+        assert!(wd_args.windows(2).any(|w| w == ["-c", "web_search=\"live\""]), "{wd_args:?}");
+        assert!(
+            d.session_read_roots(&ro_ctx).is_empty(),
+            "Codex does not forward additional_dirs under ReadOnlyAndMcp"
+        );
+        assert!(
+            d.session_read_roots(&wd_ctx).is_empty(),
+            "Codex does not forward additional_dirs under WorkdirWriteAndMcp"
+        );
+        assert!(d.allows_sandboxed_shell(&ro_ctx));
+        assert!(d.allows_sandboxed_shell(&wd_ctx));
+        let allow_once_ctx =
+            SessionContext::new(SessionId::new("s-ao"), "/work").with_additional_dirs(vec!["/extra/dir".into()]);
+        assert_eq!(d.session_read_roots(&allow_once_ctx), vec!["/extra/dir"]);
+        assert!(!d.allows_sandboxed_shell(&allow_once_ctx));
+        for bad in [
+            vec!["--yolo"],
+            vec!["--sandbox", "danger-full-access"],
+            vec!["--add-dir", "/tmp/x"],
+            vec!["-c", "sandbox_mode=danger-full-access"],
+        ] {
+            let bad_driver = CodexDriver::new(CodexConfig::new("codex").with_extra_args(bad.clone()));
+            let err = bad_driver.build_args(&wd_ctx, None).unwrap_err();
+            assert!(
+                err.to_string().contains("WorkdirWriteAndMcp"),
+                "expected WorkdirWriteAndMcp label in error for {bad:?}, got: {err}"
+            );
+        }
 
         for bad in [
             vec!["--dangerously-bypass-approvals-and-sandbox"],

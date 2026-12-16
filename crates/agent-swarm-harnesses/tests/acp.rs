@@ -647,3 +647,322 @@ async fn read_only_and_mcp_policy_fails_closed_on_mismatches_and_non_strings() {
         );
     }
 }
+
+#[tokio::test]
+async fn workdir_write_and_mcp_allows_writes_only_in_workdir_and_denies_escapes() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::Builder::new().prefix("agent-swarm-wdwrite").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let workdir = tmp.path().join("work");
+    let skills = tmp.path().join("skills-root");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(workdir.join("notes")).unwrap();
+    std::fs::create_dir_all(&skills).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(skills.join("SKILL.md"), "# skill").unwrap();
+    symlink(skills.join("SKILL.md"), workdir.join("escape_link.md")).unwrap();
+    symlink(outside.join("dangling_target.txt"), workdir.join("dangling_link.txt")).unwrap();
+
+    let opts = vec![
+        PermissionOption { option_id: "once".into(), kind: "allow_once".into(), name: "Allow".into() },
+        PermissionOption { option_id: "reject".into(), kind: "reject_once".into(), name: "Reject".into() },
+    ];
+    let mk = |tool: &str, raw: serde_json::Value| PermissionRequest {
+        session_id: SessionId::new("s-wd"),
+        tool: tool.into(),
+        raw,
+        options: opts.clone(),
+    };
+
+    // 1. Unscoped policy with workdir writes enabled MUST still fail closed.
+    let unscoped = AllowReadOnlyAndMcpPolicy::new(["docs"]).with_workdir_writes(true);
+    assert_eq!(
+        unscoped.decide(&mk("write_file", json!({"kind": "write", "rawInput": {"path": "notes/a.md"}}))).as_deref(),
+        Some("reject")
+    );
+
+    // 2. Strict ReadOnlyAndMcp (allow_workdir_writes=false) MUST still deny writes inside workdir.
+    let ro = AllowReadOnlyAndMcpPolicy::new(["docs"]).with_session_roots(&workdir, std::slice::from_ref(&skills));
+    assert_eq!(
+        ro.decide(&mk("write_file", json!({"kind": "write", "rawInput": {"path": "notes/a.md"}}))).as_deref(),
+        Some("reject")
+    );
+
+    // 3. WorkdirWriteAndMcp allows reads in workdir & skills-root, and writes ONLY inside workdir.
+    let policy = AllowReadOnlyAndMcpPolicy::new(["docs"])
+        .with_workdir_writes(true)
+        .with_session_roots(&workdir, std::slice::from_ref(&skills));
+
+    // Read in skills-root succeeds.
+    assert_eq!(
+        policy
+            .decide(&mk("read_file", json!({"kind": "read", "rawInput": {"path": skills.join("SKILL.md")}})))
+            .as_deref(),
+        Some("once")
+    );
+
+    // Allowed writes/edits/patches/deletes strictly inside workdir (including structured write tools with kind="other").
+    let work_abs = workdir.join("notes/memo.md");
+    let work_uri = format!("file://{}", work_abs.display());
+    for (tool, raw) in [
+        ("write_file", json!({"kind": "write", "name": "write_file", "rawInput": {"path": "notes/a.md"}})),
+        ("write_to_file", json!({"kind": "other", "name": "write_to_file", "rawInput": {"TargetFile": "notes/b.md"}})),
+        ("replace_file_content", json!({"name": "replace_file_content", "rawInput": {"TargetFile": work_abs}})),
+        ("edit_file", json!({"kind": "edit", "name": "edit_file", "rawInput": {"TargetFile": work_abs}})),
+        ("apply_patch", json!({"kind": "patch", "name": "apply_patch", "locations": [{"path": work_uri}]})),
+        ("delete_file", json!({"kind": "delete", "name": "delete_file", "rawInput": {"path": "notes/a.md"}})),
+        ("write_file notes/title_only.md", json!({"kind": "write", "title": "write_file notes/title_only.md"})),
+    ] {
+        assert_eq!(policy.decide(&mk(tool, raw.clone())).as_deref(), Some("once"), "expected allow for {raw}");
+    }
+
+    // Structured write tools with kind="other" MUST still be rejected under ReadOnlyAndMcp or outside workdir.
+    assert_eq!(
+        ro.decide(&mk(
+            "write_to_file",
+            json!({"kind": "other", "name": "write_to_file", "rawInput": {"TargetFile": "notes/b.md"}})
+        ))
+        .as_deref(),
+        Some("reject")
+    );
+    assert_eq!(
+        policy
+            .decide(&mk(
+                "write_to_file",
+                json!({"kind": "other", "name": "write_to_file", "rawInput": {"TargetFile": outside.join("escape.md")}})
+            ))
+            .as_deref(),
+        Some("reject")
+    );
+    assert_eq!(
+        policy
+            .decide(&mk("delete_file", json!({"kind": "other", "name": "delete_file", "rawInput": {"path": "."}})))
+            .as_deref(),
+        Some("reject")
+    );
+
+    // Denied writes: skills-root, traversal, symlinks, dangling symlinks, outside, root delete,
+    // move escaping workdir, sensitive auth markers, missing path, shell/exec.
+    for (tool, raw) in [
+        ("write_file", json!({"kind": "write", "rawInput": {"path": skills.join("SKILL.md")}})),
+        ("edit_file", json!({"kind": "edit", "rawInput": {"path": "../skills-root/SKILL.md"}})),
+        ("write_file", json!({"kind": "write", "rawInput": {"path": "escape_link.md"}})),
+        ("write_file", json!({"kind": "write", "rawInput": {"path": "dangling_link.txt"}})),
+        ("write_file", json!({"kind": "write", "rawInput": {"path": outside.join("pwn.txt")}})),
+        ("write_file", json!({"kind": "write", "rawInput": {"path": "file:///etc/passwd"}})),
+        ("write_file", json!({"kind": "write", "rawInput": {"path": "~/secret.txt"}})),
+        ("write_file", json!({"kind": "write", "rawInput": {"path": "acp-cli/oauth_creds.json"}})),
+        ("delete_file", json!({"kind": "delete", "rawInput": {"path": "."}})),
+        ("move", json!({"kind": "move", "rawInput": {"source": "notes/a.md", "destination": outside.join("a.md")}})),
+        ("write_file", json!({"kind": "write", "rawInput": {}})),
+        ("write_file", json!({"kind": "write", "locations": "not-an-array"})),
+        ("bash", json!({"kind": "write", "name": "bash", "rawInput": {"path": "notes/a.md"}})),
+        ("write_file; rm -rf /", json!({"kind": "write", "rawInput": {"path": "notes/a.md"}})),
+        ("run_command", json!({"kind": "execute", "name": "run_command", "rawInput": {"command": "echo hi"}})),
+    ] {
+        assert_eq!(
+            policy.decide(&mk(tool, raw.clone())).as_deref(),
+            Some("reject"),
+            "expected reject for {tool} {raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_only_and_workdir_write_allow_url_readers_and_block_unsafe_fetches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mk = |tool: &str, raw: serde_json::Value| PermissionRequest {
+        session_id: SessionId::new("s-url"),
+        tool: tool.into(),
+        raw,
+        options: vec![
+            PermissionOption { option_id: "once".into(), kind: "allow_once".into(), name: "Once".into() },
+            PermissionOption { option_id: "reject".into(), kind: "reject_once".into(), name: "Reject".into() },
+        ],
+    };
+
+    for allow_writes in [false, true] {
+        let policy =
+            AllowReadOnlyAndMcpPolicy::new(["docs"]).with_workdir_writes(allow_writes).with_workdir(dir.path());
+
+        // Built-in URL readers over http(s) allowed across fetch/read/other kinds,
+        // including URLs whose path segments happen to contain write/edit/patch verbs or query `&`.
+        for (tool, raw) in [
+            (
+                "read_url_content https://example.com/write/doc?a=1&b=2",
+                json!({
+                    "kind": "fetch",
+                    "name": "read_url_content",
+                    "title": "read_url_content https://example.com/write/doc?a=1&b=2",
+                    "rawInput": { "Url": "https://example.com/write/doc?a=1&b=2" }
+                }),
+            ),
+            (
+                "read_url_content",
+                json!({
+                    "kind": "read",
+                    "name": "read_url_content",
+                    "rawInput": { "url": "https://investor.example.com/news" }
+                }),
+            ),
+            (
+                "fetch_url",
+                json!({
+                    "kind": "other",
+                    "name": "fetch_url",
+                    "rawInput": { "url": "https://news.example.com/patch/release" }
+                }),
+            ),
+            (
+                "open_url",
+                json!({
+                    "kind": "other",
+                    "name": "open_url",
+                    "rawInput": { "url": "https://docs.example.com/edit/overview" }
+                }),
+            ),
+            (
+                "web_fetch",
+                json!({
+                    "kind": "other",
+                    "name": "web_fetch",
+                    "rawInput": { "urls": ["https://example.com/a", "http://example.com/b"] }
+                }),
+            ),
+            (
+                "read_url_content:https://example.com/bash",
+                json!({
+                    "kind": "fetch",
+                    "name": "read_url_content",
+                    "title": "read_url_content:https://example.com/bash",
+                    "rawInput": { "URL": "https://example.com/bash" }
+                }),
+            ),
+            (
+                "read_url_content https://example.com/doc",
+                json!({
+                    "kind": "read",
+                    "title": "read_url_content https://example.com/doc",
+                    "rawInput": { "Url": "https://example.com/doc" }
+                }),
+            ),
+            (
+                "read_url_content https://example.com/title-only",
+                json!({
+                    "kind": "other",
+                    "title": "read_url_content https://example.com/title-only"
+                }),
+            ),
+        ] {
+            assert_eq!(
+                policy.decide(&mk(tool, raw.clone())).as_deref(),
+                Some("once"),
+                "expected allow (allow_writes={allow_writes}) for {raw}"
+            );
+        }
+
+        // Unsafe URL readers / local path smuggling / shell injection / exec kind MUST fail closed.
+        for (tool, raw) in [
+            (
+                "read_url_content",
+                json!({"kind": "fetch", "name": "read_url_content", "rawInput": {"url": "file:///etc/passwd"}}),
+            ),
+            (
+                "read_url_content",
+                json!({"kind": "other", "name": "read_url_content", "rawInput": {"url": "/etc/passwd"}}),
+            ),
+            (
+                "read_url_content",
+                json!({"kind": "fetch", "name": "read_url_content", "rawInput": {"url": "ftp://example.com/x"}}),
+            ),
+            (
+                "read_url_content",
+                json!({"kind": "fetch", "name": "read_url_content", "rawInput": {"url": "https:///"}}),
+            ),
+            (
+                "read_url_content",
+                json!({"kind": "fetch", "name": "read_url_content", "rawInput": {"url": "https://user:pass@example.com/secret"}}),
+            ),
+            (
+                "read_url_content",
+                json!({"kind": "fetch", "name": "read_url_content", "rawInput": {"url": "https://example.com/a|id"}}),
+            ),
+            (
+                "read_url_content",
+                json!({"kind": "fetch", "name": "read_url_content", "rawInput": {"url": "https://example.com/a | cat /etc/passwd"}}),
+            ),
+            (
+                "read_url_content",
+                json!({"kind": "fetch", "name": "read_url_content", "rawInput": {"url": "https://example.com/a>out"}}),
+            ),
+            (
+                "read_url_content",
+                json!({"kind": "fetch", "name": "read_url_content", "rawInput": {"url": "https://example.com/a\u{0085}b"}}),
+            ),
+            ("read_url_content", json!({"kind": "fetch", "name": "read_url_content", "rawInput": {"url": 123}})),
+            ("fetch /etc/passwd", json!({"kind": "fetch", "title": "fetch /etc/passwd"})),
+            ("fetch ../secret.txt", json!({"kind": "fetch", "title": "fetch ../secret.txt"})),
+            ("fetch ~/.ssh/id_rsa", json!({"kind": "fetch", "title": "fetch ~/.ssh/id_rsa"})),
+            (
+                "fetch ftp://internal.example/dump",
+                json!({"kind": "fetch", "title": "fetch ftp://internal.example/dump"}),
+            ),
+            ("fetch data:text/plain,abc", json!({"kind": "fetch", "title": "fetch data:text/plain,abc"})),
+            ("fetch /etc/passwd", json!({"kind": "fetch", "title": "fetch url"})),
+            (
+                "read_url_content /etc/passwd",
+                json!({"kind": "fetch", "name": "read_url_content", "title": "read_url_content /etc/passwd"}),
+            ),
+            ("read_url_content /etc/passwd", json!({"kind": "other", "title": "read_url_content /etc/passwd"})),
+            (
+                "read_url_content https://example.com/a|bash",
+                json!({"kind": "fetch", "name": "read_url_content", "title": "read_url_content https://example.com/a|bash"}),
+            ),
+            (
+                "read_url_content",
+                json!({"kind": "fetch", "name": "read_url_content", "rawInput": {"url": "https://example.com", "path": "/etc/passwd"}}),
+            ),
+            (
+                "read_url_content",
+                json!({"kind": "fetch", "name": "read_url_content", "rawInput": {"url": "https://example.com; rm -rf /"}}),
+            ),
+            ("curl https://example.com", json!({"kind": "fetch", "title": "curl https://example.com"})),
+            (
+                "read_url_content",
+                json!({"kind": "execute", "name": "read_url_content", "rawInput": {"url": "https://example.com"}}),
+            ),
+            ("read_url_content", json!({"kind": "read", "name": "read_url_content", "rawInput": {}})),
+            (
+                "read_url_content",
+                json!({"kind": "other", "name": "read_url_content", "toolName": "bash", "rawInput": {"url": "https://example.com"}}),
+            ),
+            (
+                "read_url_content",
+                json!({"kind": "fetch", "name": "read_url_content", "rawInput": {"url": "https://example.com", "command": "id"}}),
+            ),
+        ] {
+            assert_eq!(
+                policy.decide(&mk(tool, raw.clone())).as_deref(),
+                Some("reject"),
+                "expected reject (allow_writes={allow_writes}) for {tool} {raw}"
+            );
+        }
+    }
+}
+
+#[test]
+fn acp_driver_session_read_roots_merges_and_expands_subpaths() {
+    let mut cfg =
+        AcpV1Config::new("agent", ["acp"]).with_allowed_read_subpaths(["${AGENT_AUTH_DIR}/outputs", "/opt/skills"]);
+    cfg.additional_dirs = vec!["/opt/skills".into(), "/opt/shared".into()];
+    let driver = AcpV1Driver::new(cfg);
+
+    let ctx = SessionContext::new(SessionId::new("s-roots"), "/work")
+        .with_additional_dirs(vec!["/opt/shared".into(), "/opt/task-extra".into()])
+        .with_env("AGENT_AUTH_DIR", "/var/lib/auth/slot-1");
+
+    assert_eq!(
+        driver.session_read_roots(&ctx),
+        vec!["/opt/skills", "/opt/shared", "/opt/task-extra", "/var/lib/auth/slot-1/outputs"]
+    );
+}

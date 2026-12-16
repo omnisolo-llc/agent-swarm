@@ -22,6 +22,233 @@ pub enum PermissionMode {
     /// Only approve read-only ACP kinds (`read`, `search`, `fetch`, `think`) and MCP tools;
     /// deny shell/execute/write/edit/delete/move/patch and unknown tools fail-closed.
     ReadOnlyAndMcp,
+    /// Same fail-closed read-only + MCP governance as [`Self::ReadOnlyAndMcp`], plus
+    /// file writes/edits/patches/deletes strictly contained inside the session's own
+    /// isolated `workdir` (auto-wiped between runs). Shell/execute tools and any writes
+    /// outside `workdir` (including `additional_dirs` and read-only subpaths) are denied.
+    WorkdirWriteAndMcp,
+}
+
+/// Runtime permission parameters rendered into an agent-facing instruction block
+/// at session start so the agent knows its exact sandbox boundaries upfront.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PermissionInstructionContext {
+    /// Session working directory as seen by the agent.
+    pub workdir: String,
+    /// Additional read-only directories/subpaths allowed for read/search tools.
+    pub read_only_dirs: Vec<String>,
+    /// Configured MCP server names authorized for this session.
+    pub mcp_servers: Vec<String>,
+    /// Whether the active driver enforces restricted modes via an OS-level
+    /// filesystem sandbox (e.g. Codex `--sandbox read-only` / `workspace-write`)
+    /// where sandboxed shell commands remain available, rather than per-tool ACP
+    /// hooks that deny all shell execution.
+    pub allow_sandboxed_shell: bool,
+}
+
+/// Validate a URL targeted by a built-in web-fetch / URL-reader tool.
+///
+/// Permits strictly `http://` and `https://` URLs with a non-empty host, zero
+/// embedded userinfo credentials (`user:pass@`), zero whitespace/control chars,
+/// and zero shell metacharacters.
+#[must_use]
+pub fn validate_web_fetch_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains(['|', ';', '`', '<', '>'])
+        || trimmed.contains("$(")
+        || trimmed.contains("&&")
+    {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some_and(|h| !h.is_empty())
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+}
+
+fn sanitize_instruction_item(raw: &str) -> String {
+    raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().to_owned()
+}
+
+fn normalize_instruction_path(raw: &str) -> String {
+    let cleaned = sanitize_instruction_item(raw);
+    if cleaned.len() > 1 {
+        let stripped = cleaned.trim_end_matches('/');
+        if stripped.is_empty() { "/".to_owned() } else { stripped.to_owned() }
+    } else {
+        cleaned
+    }
+}
+
+fn dedup_instruction_items<'a>(
+    items: impl IntoIterator<Item = &'a str>,
+    exclude: Option<&str>,
+    normalize_paths: bool,
+) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let cleaned = if normalize_paths { normalize_instruction_path(item) } else { sanitize_instruction_item(item) };
+        if cleaned.is_empty() || exclude == Some(cleaned.as_str()) {
+            continue;
+        }
+        if seen.insert(cleaned.clone()) {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
+impl PermissionMode {
+    /// Canonical snake_case wire label of this permission mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AllowOnce => "allow_once",
+            Self::ReadOnlyAndMcp => "read_only_and_mcp",
+            Self::WorkdirWriteAndMcp => "workdir_write_and_mcp",
+        }
+    }
+
+    /// Render clear, deterministic agent-facing runtime permission instructions
+    /// describing allowed and denied tools, directories, and MCP servers under this mode.
+    ///
+    /// Returns `None` for permissive [`Self::AllowOnce`] so default unconstrained
+    /// sessions receive caller prompts verbatim.
+    #[must_use]
+    pub fn render_instructions(self, ctx: &PermissionInstructionContext) -> Option<String> {
+        let raw_wd = normalize_instruction_path(&ctx.workdir);
+        let workdir = if raw_wd.is_empty() { ".".to_owned() } else { raw_wd };
+        let read_only_dirs =
+            dedup_instruction_items(ctx.read_only_dirs.iter().map(String::as_str), Some(&workdir), true);
+        let mcp_servers = dedup_instruction_items(ctx.mcp_servers.iter().map(String::as_str), None, false);
+        let mcp_summary = if mcp_servers.is_empty() {
+            "none".to_owned()
+        } else {
+            mcp_servers.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ")
+        };
+
+        let mut lines = Vec::new();
+        match self {
+            Self::AllowOnce => return None,
+            Self::ReadOnlyAndMcp => {
+                lines.push("[agent-swarm runtime permissions]".to_owned());
+                lines.push(format!("Permission mode: `{}` (enforced fail-closed by the runtime).", self.as_str()));
+                lines.push(format!("Session working directory (read-only): `{workdir}`"));
+                if !read_only_dirs.is_empty() {
+                    let dirs = read_only_dirs.iter().map(|d| format!("`{d}`")).collect::<Vec<_>>().join(", ");
+                    lines.push(format!("Additional read-only directories: {dirs}"));
+                }
+                lines.push(format!("Authorized MCP servers: {mcp_summary}"));
+                lines.push("Allowed:".to_owned());
+                lines.push(format!(
+                    "- Read-only file and local search tools strictly inside `{workdir}`{}.",
+                    if read_only_dirs.is_empty() {
+                        String::new()
+                    } else {
+                        " and the additional read-only directories listed above".to_owned()
+                    }
+                ));
+                if ctx.allow_sandboxed_shell {
+                    lines.push(format!(
+                        "- Read-only sandboxed commands enforced by the OS `read-only` sandbox inside `{workdir}`."
+                    ));
+                }
+                lines.push(
+                    "- Built-in web search and URL reader/fetch tools (`http://` / `https://` URLs only), when provided by your harness.".to_owned(),
+                );
+                lines.push("- Tools belonging to the authorized MCP servers listed above.".to_owned());
+                lines.push("Denied (automatically rejected):".to_owned());
+                lines.push(format!(
+                    "- ALL file writes, edits, patches, moves, and deletes anywhere (including inside `{workdir}` and all read-only directories)."
+                ));
+                if !ctx.allow_sandboxed_shell {
+                    lines.push(
+                        "- ALL shell, terminal, and command execution tools (`bash`, `sh`, `run_command`, `execute`, `curl`, `wget`, etc.).".to_owned(),
+                    );
+                }
+                lines.push(
+                    "- Reading files outside the allowed directories above (including symlink escapes and credential/auth paths).".to_owned(),
+                );
+                if ctx.allow_sandboxed_shell {
+                    lines.push(format!(
+                        "Guidance: The OS `read-only` sandbox blocks all writes anywhere; use read-only inspection, web search, and authorized MCP tools within `{workdir}`."
+                    ));
+                } else {
+                    lines.push(
+                        "Guidance: Do not attempt shell commands or file writes; use the allowed read, web search/fetch, and MCP tools directly.".to_owned(),
+                    );
+                }
+                lines.push("[end of runtime permissions]".to_owned());
+            }
+            Self::WorkdirWriteAndMcp => {
+                lines.push("[agent-swarm runtime permissions]".to_owned());
+                lines.push(format!("Permission mode: `{}` (enforced fail-closed by the runtime).", self.as_str()));
+                lines.push(format!(
+                    "Writable session scratch directory (`workdir`): `{workdir}` (isolated per session; automatically wiped between runs/sessions)."
+                ));
+                if !read_only_dirs.is_empty() {
+                    let dirs = read_only_dirs.iter().map(|d| format!("`{d}`")).collect::<Vec<_>>().join(", ");
+                    lines.push(format!("Additional read-only directories (NEVER writable): {dirs}"));
+                }
+                lines.push(format!("Authorized MCP servers: {mcp_summary}"));
+                lines.push("Allowed:".to_owned());
+                lines.push(format!(
+                    "- Reading, writing, editing, patching, moving, and deleting files strictly inside `{workdir}` (use this ephemeral directory for temporary working files; do not delete `{workdir}` itself)."
+                ));
+                lines.push(format!(
+                    "- Read-only file and local search tools inside `{workdir}`{}.",
+                    if read_only_dirs.is_empty() {
+                        String::new()
+                    } else {
+                        " and the additional read-only directories listed above".to_owned()
+                    }
+                ));
+                if ctx.allow_sandboxed_shell {
+                    lines.push(format!(
+                        "- Sandboxed commands enforced by the OS `workspace-write` sandbox with writes restricted strictly to `{workdir}`."
+                    ));
+                }
+                lines.push(
+                    "- Built-in web search and URL reader/fetch tools (`http://` / `https://` URLs only), when provided by your harness.".to_owned(),
+                );
+                lines.push("- Tools belonging to the authorized MCP servers listed above.".to_owned());
+                lines.push("Denied (automatically rejected):".to_owned());
+                lines.push(format!(
+                    "- ALL file writes, edits, patches, moves, or deletes outside `{workdir}` — including inside additional read-only directories, parent paths (`..`), symlinks resolving outside `{workdir}`, and credential/auth paths."
+                ));
+                if !ctx.allow_sandboxed_shell {
+                    lines.push(
+                        "- ALL shell, terminal, and command execution tools (`bash`, `sh`, `run_command`, `execute`, `curl`, `wget`, etc.).".to_owned(),
+                    );
+                }
+                lines.push(format!(
+                    "- Reading files outside `{workdir}`{}.",
+                    if read_only_dirs.is_empty() {
+                        String::new()
+                    } else {
+                        " and the additional read-only directories listed above".to_owned()
+                    }
+                ));
+                if ctx.allow_sandboxed_shell {
+                    lines.push(format!(
+                        "Guidance: The OS `workspace-write` sandbox blocks writes outside `{workdir}`. Put any temporary scratch files strictly inside `{workdir}` and expect them to be wiped after the session ends."
+                    ));
+                } else {
+                    lines.push(format!(
+                        "Guidance: Do not attempt shell commands or writes outside `{workdir}`. Put any temporary scratch files strictly inside `{workdir}` and expect them to be wiped after the session ends."
+                    ));
+                }
+                lines.push("[end of runtime permissions]".to_owned());
+            }
+        }
+        Some(lines.join("\n"))
+    }
 }
 
 /// Transport configuration for an [`McpServerSpec`].
@@ -416,4 +643,141 @@ fn expand_default_spec(spec: &McpServerSpec, lookup_env: &dyn Fn(&str) -> Option
         }
     };
     Ok(McpServerSpec { name: spec.name.clone(), transport })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_mode_as_str_matches_wire_names() {
+        assert_eq!(PermissionMode::AllowOnce.as_str(), "allow_once");
+        assert_eq!(PermissionMode::ReadOnlyAndMcp.as_str(), "read_only_and_mcp");
+        assert_eq!(PermissionMode::WorkdirWriteAndMcp.as_str(), "workdir_write_and_mcp");
+    }
+
+    #[test]
+    fn allow_once_renders_no_restriction_instructions() {
+        let ctx = PermissionInstructionContext {
+            workdir: "/var/lib/swarm/work".into(),
+            read_only_dirs: vec!["/opt/skills".into()],
+            mcp_servers: vec!["docs".into()],
+            ..PermissionInstructionContext::default()
+        };
+        assert!(PermissionMode::AllowOnce.render_instructions(&ctx).is_none());
+    }
+
+    #[test]
+    fn read_only_and_mcp_renders_clear_permissions_and_dedups() {
+        let ctx = PermissionInstructionContext {
+            workdir: "/var/lib/swarm/work/".into(),
+            read_only_dirs: vec![
+                "/var/lib/swarm/work".into(),
+                "/var/lib/swarm/work/".into(),
+                "/opt/skills/".into(),
+                "/opt/skills".into(),
+                "  /opt/ref\nignored  ".into(),
+            ],
+            mcp_servers: vec!["docs".into(), "docs".into(), "catalog".into()],
+            ..PermissionInstructionContext::default()
+        };
+        let rendered = PermissionMode::ReadOnlyAndMcp.render_instructions(&ctx).expect("must render");
+        assert!(rendered.starts_with("[agent-swarm runtime permissions]\n"));
+        assert!(rendered.ends_with("\n[end of runtime permissions]"));
+        assert!(rendered.contains("Permission mode: `read_only_and_mcp`"));
+        assert!(rendered.contains("Session working directory (read-only): `/var/lib/swarm/work`"));
+        assert!(rendered.contains("Additional read-only directories: `/opt/skills`, `/opt/ref ignored`"));
+        assert!(rendered.contains("Authorized MCP servers: `docs`, `catalog`"));
+        assert!(rendered.contains("ALL file writes, edits, patches, moves, and deletes anywhere"));
+        assert!(rendered.contains("ALL shell, terminal, and command execution tools"));
+        assert!(rendered.contains("Built-in web search and URL reader/fetch tools"));
+        assert!(!rendered.contains("`/opt/ref\nignored`"), "control chars must be sanitized");
+    }
+
+    #[test]
+    fn workdir_write_and_mcp_renders_writable_scratch_and_denies_outside() {
+        let ctx = PermissionInstructionContext {
+            workdir: "/var/lib/swarm/sessions/s1/work".into(),
+            read_only_dirs: vec!["/var/lib/swarm/sessions/s1/work/".into(), "/opt/skills".into()],
+            mcp_servers: Vec::new(),
+            ..PermissionInstructionContext::default()
+        };
+        let rendered = PermissionMode::WorkdirWriteAndMcp.render_instructions(&ctx).expect("must render");
+        assert!(rendered.contains("Permission mode: `workdir_write_and_mcp`"));
+        assert!(rendered.contains("Writable session scratch directory (`workdir`): `/var/lib/swarm/sessions/s1/work`"));
+        assert!(rendered.contains("automatically wiped between runs/sessions"));
+        assert!(rendered.contains("Additional read-only directories (NEVER writable): `/opt/skills`"));
+        assert!(
+            !rendered.contains("NEVER writable): `/var/lib/swarm/sessions/s1/work"),
+            "trailing-slash workdir must not contradict writable scratch:\n{rendered}"
+        );
+        assert!(rendered.contains("Authorized MCP servers: none"));
+        assert!(rendered.contains("strictly inside `/var/lib/swarm/sessions/s1/work`"));
+        assert!(rendered.contains("outside `/var/lib/swarm/sessions/s1/work`"));
+        assert!(rendered.contains("ALL shell, terminal, and command execution tools"));
+        assert!(!rendered.contains("{workdir}"), "unexpanded placeholder leaked:\n{rendered}");
+    }
+
+    #[test]
+    fn os_sandbox_mode_renders_accurate_sandboxed_shell_instructions() {
+        let ctx = PermissionInstructionContext {
+            workdir: "/var/lib/swarm/work".into(),
+            read_only_dirs: Vec::new(),
+            mcp_servers: vec!["docs".into()],
+            allow_sandboxed_shell: true,
+        };
+        let ro = PermissionMode::ReadOnlyAndMcp.render_instructions(&ctx).expect("must render");
+        assert!(ro.contains("OS `read-only` sandbox"));
+        assert!(!ro.contains("ALL shell, terminal, and command execution tools"));
+        let wd = PermissionMode::WorkdirWriteAndMcp.render_instructions(&ctx).expect("must render");
+        assert!(wd.contains("OS `workspace-write` sandbox"));
+        assert!(!wd.contains("ALL shell, terminal, and command execution tools"));
+    }
+
+    #[test]
+    fn validate_web_fetch_url_accepts_safe_http_and_rejects_malformed_or_unsafe() {
+        for good in [
+            "https://example.com",
+            "https://example.com/write/doc?a=1&b=2#sec",
+            "http://docs.example.com:8080/edit/guide",
+            "https://sub.example.com/path/(v1)/item",
+        ] {
+            assert!(validate_web_fetch_url(good), "expected valid URL: {good}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "https://",
+            "https:///",
+            "http:///",
+            "file:///etc/passwd",
+            "ftp://example.com/file",
+            "data:text/plain,hello",
+            "javascript:alert(1)",
+            "https://user:pass@example.com/secret",
+            "https://user@example.com/secret",
+            "https://example.com/a|id",
+            "https://example.com/a | cat /etc/passwd",
+            "https://example.com/a;rm -rf /",
+            "https://example.com/a>out",
+            "https://example.com/a<in",
+            "https://example.com/a$(id)",
+            "https://example.com/a`id`",
+            "https://example.com/a&&id",
+            "https://example.com/a\nEvil",
+            "https://example.com/a\u{0085}b",
+            "https://[invalid",
+        ] {
+            assert!(!validate_web_fetch_url(bad), "expected rejected URL: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn empty_workdir_falls_back_to_dot() {
+        let ctx = PermissionInstructionContext::default();
+        let rendered = PermissionMode::WorkdirWriteAndMcp.render_instructions(&ctx).expect("must render");
+        assert!(rendered.contains("Writable session scratch directory (`workdir`): `.`"));
+        assert!(!rendered.contains("Additional read-only directories"));
+        assert!(!rendered.contains("{workdir}"), "unexpanded placeholder leaked:\n{rendered}");
+    }
 }

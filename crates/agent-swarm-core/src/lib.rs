@@ -69,8 +69,9 @@ pub use lifecycle::{
     run_auto_memory_scribe_turn, should_offer_session_rollover, should_warm_cache_compact,
 };
 pub use mcp::{
-    MAX_RECORDED_TOOL_NAMES, McpServerSpec, McpTransportSpec, PermissionMode, expand_env_placeholders,
-    mcp_url_matches_prefix, validate_and_merge_mcp_servers, validate_mcp_server_name, validate_mcp_url,
+    MAX_RECORDED_TOOL_NAMES, McpServerSpec, McpTransportSpec, PermissionInstructionContext, PermissionMode,
+    expand_env_placeholders, mcp_url_matches_prefix, validate_and_merge_mcp_servers, validate_mcp_server_name,
+    validate_mcp_url, validate_web_fetch_url,
 };
 pub use policy::{OnMissing, SessionPolicy};
 pub use process::{IdentityWrapper, ProcessSpec, ProcessWrapper};

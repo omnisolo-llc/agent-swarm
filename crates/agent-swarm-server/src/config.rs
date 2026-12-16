@@ -250,6 +250,10 @@ pub struct DaemonConfig {
     /// Governance mode applied to ACP permission requests.
     #[serde(default)]
     pub permission_mode: Option<PermissionMode>,
+    /// Whether to prepend clear runtime permission instructions on the first prompt
+    /// of restricted sessions (`read_only_and_mcp`, `workdir_write_and_mcp`). Defaults to `true`.
+    #[serde(default)]
+    pub inject_permission_instructions: Option<bool>,
     /// Default additional workspace directories passed to ACP drivers.
     #[serde(default)]
     pub additional_dirs: Vec<String>,
@@ -296,6 +300,7 @@ impl Default for DaemonConfig {
             default_mcp_servers: Vec::new(),
             allowed_mcp_url_prefixes: Vec::new(),
             permission_mode: None,
+            inject_permission_instructions: None,
             additional_dirs: Vec::new(),
             task_retry: None,
         }
@@ -421,6 +426,9 @@ impl DaemonConfig {
         cfg.allowed_mcp_url_prefixes = self.allowed_mcp_url_prefixes.clone();
         if let Some(mode) = self.permission_mode {
             cfg.permission_mode = mode;
+        }
+        if let Some(inject) = self.inject_permission_instructions {
+            cfg.inject_permission_instructions = inject;
         }
         cfg.additional_dirs = self.additional_dirs.clone();
         if let Some(retry) = self.task_retry {
@@ -655,5 +663,47 @@ mod tests {
         assert_eq!(retry.min_remaining_ms, 20_000);
         let orch = cfg.build().await.expect("builds cleanly with task_retry");
         orch.shutdown(std::time::Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn daemon_config_parses_workdir_write_and_mcp_permission_mode() {
+        let raw = r#"{
+            "permission_mode": "workdir_write_and_mcp",
+            "additional_dirs": ["/opt/skills"],
+            "task_retry": { "max_retries": 2 }
+        }"#;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: DaemonConfig = serde_json::from_str(raw).expect("valid workdir_write_and_mcp JSON");
+        cfg.state_dir = Some(dir.path().to_path_buf());
+        assert_eq!(cfg.permission_mode, Some(PermissionMode::WorkdirWriteAndMcp));
+        assert_eq!(cfg.inject_permission_instructions, None);
+        let orch = cfg.build().await.expect("builds cleanly with workdir_write_and_mcp");
+        let req = agent_swarm_core::TaskRequest::new(agent_swarm_core::HarnessKind::Custom("echo".into()), "hello")
+            .with_policy(agent_swarm_core::SessionPolicy::fresh_session());
+        let res = orch.run(req).await.expect("echo task succeeds under workdir_write_and_mcp");
+        assert!(
+            res.output.contains("[agent-swarm runtime permissions]")
+                && res.output.contains("Permission mode: `workdir_write_and_mcp`")
+                && res.output.contains("`/opt/skills`")
+                && res.output.contains("hello"),
+            "expected runtime permission instructions in built daemon output, got:\n{}",
+            res.output
+        );
+        orch.shutdown(std::time::Duration::from_secs(1)).await;
+
+        let raw_opt_out = r#"{
+            "permission_mode": "workdir_write_and_mcp",
+            "inject_permission_instructions": false
+        }"#;
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut cfg2: DaemonConfig = serde_json::from_str(raw_opt_out).expect("valid opt-out JSON");
+        cfg2.state_dir = Some(dir2.path().to_path_buf());
+        assert_eq!(cfg2.inject_permission_instructions, Some(false));
+        let orch2 = cfg2.build().await.expect("builds cleanly with inject_permission_instructions=false");
+        let req2 = agent_swarm_core::TaskRequest::new(agent_swarm_core::HarnessKind::Custom("echo".into()), "hello")
+            .with_policy(agent_swarm_core::SessionPolicy::fresh_session());
+        let res2 = orch2.run(req2).await.expect("echo task succeeds with opt-out");
+        assert!(!res2.output.contains("[agent-swarm runtime permissions]"), "unexpected preamble:\n{}", res2.output);
+        orch2.shutdown(std::time::Duration::from_secs(1)).await;
     }
 }

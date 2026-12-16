@@ -304,6 +304,26 @@ impl AgentHarnessDriver for AcpV1Driver {
         }
     }
 
+    fn session_read_roots(&self, ctx: &SessionContext) -> Vec<String> {
+        let mut env = self.cfg.env.clone();
+        env.extend(ctx.env.clone());
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for dir in collect_additional_dirs(&self.cfg.additional_dirs, &ctx.additional_dirs) {
+            if seen.insert(dir.clone()) {
+                out.push(dir);
+            }
+        }
+        if let Ok(expanded) = expand_arg_placeholders(&self.cfg.allowed_read_subpaths, &env) {
+            for dir in expanded.into_iter().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+                if seen.insert(dir.clone()) {
+                    out.push(dir);
+                }
+            }
+        }
+        out
+    }
+
     async fn start_session(&self, ctx: SessionContext) -> Result<Box<dyn LiveSession>> {
         self.launch(ctx, None).await
     }
@@ -653,6 +673,8 @@ impl RpcPeer {
         let tool = tool_call
             .get("title")
             .and_then(Value::as_str)
+            .or_else(|| tool_call.get("name").and_then(Value::as_str))
+            .or_else(|| tool_call.get("toolName").and_then(Value::as_str))
             .or_else(|| tool_call.get("kind").and_then(Value::as_str))
             .or_else(|| tool_call.get("toolCallId").and_then(Value::as_str))
             .unwrap_or("tool")

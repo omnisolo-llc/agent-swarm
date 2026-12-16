@@ -122,12 +122,22 @@ pub struct OrchestratorConfig {
     /// Governance mode applied to ACP permission requests.
     #[serde(default)]
     pub permission_mode: PermissionMode,
+    /// Automatically prepend a one-shot runtime permission instruction block to the
+    /// first prompt of every restricted session (`ReadOnlyAndMcp`, `WorkdirWriteAndMcp`)
+    /// so the agent knows its exact allowed/denied tools, writable `workdir`, read-only
+    /// roots, and configured MCP servers upfront. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub inject_permission_instructions: bool,
     /// Default additional directories forwarded to ACP `session/new`/`session/load`.
     #[serde(default)]
     pub additional_dirs: Vec<String>,
     /// Bounded automatic retry policy for recoverable task failures.
     #[serde(default)]
     pub task_retry: TaskRetryPolicy,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_max_sessions_per_shared_sandbox() -> usize {
@@ -176,6 +186,7 @@ impl Default for OrchestratorConfig {
             default_mcp_servers: Vec::new(),
             allowed_mcp_url_prefixes: Vec::new(),
             permission_mode: PermissionMode::AllowOnce,
+            inject_permission_instructions: true,
             additional_dirs: Vec::new(),
             task_retry: TaskRetryPolicy::default(),
         }

@@ -53,6 +53,14 @@ impl AgentHarnessDriver for OpenCodeDriver {
         self.inner.capabilities()
     }
 
+    fn session_read_roots(&self, ctx: &SessionContext) -> Vec<String> {
+        self.inner.session_read_roots(ctx)
+    }
+
+    fn allows_sandboxed_shell(&self, ctx: &SessionContext) -> bool {
+        self.inner.allows_sandboxed_shell(ctx)
+    }
+
     async fn start_session(&self, ctx: SessionContext) -> Result<Box<dyn LiveSession>> {
         self.inner.start_session(ctx).await
     }
