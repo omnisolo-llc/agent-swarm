@@ -191,10 +191,7 @@ pub(crate) fn is_path_strictly_within_workdir(raw_path: &str, workdir: &Path, fo
         return false;
     }
     let lower = resolved.to_string_lossy().to_ascii_lowercase();
-    if lower.contains("acp-cli") || lower.contains("oauth_creds.json") {
-        return false;
-    }
-    true
+    !(lower.contains("acp-cli") || lower.contains("oauth_creds.json"))
 }
 
 fn resolve_candidate_path(raw: &str, workdir: Option<&Path>) -> Option<PathBuf> {
