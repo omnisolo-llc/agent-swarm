@@ -391,9 +391,7 @@ fn finalize_group(
                 .then_with(|| b.reset_at_epoch_secs.cmp(&a.reset_at_epoch_secs))
         })
         .or_else(|| {
-            windows
-                .iter()
-                .min_by(|a, b| a.remaining_pct.unwrap_or(101.0).total_cmp(&b.remaining_pct.unwrap_or(101.0)))
+            windows.iter().min_by(|a, b| a.remaining_pct.unwrap_or(101.0).total_cmp(&b.remaining_pct.unwrap_or(101.0)))
         });
     let remaining_pct = tightest.and_then(|w| w.remaining_pct);
     let reset_epoch = tightest.and_then(|w| w.reset_at_epoch_secs);

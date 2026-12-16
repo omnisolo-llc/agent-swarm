@@ -630,10 +630,7 @@ impl AuthPool {
                 .min_by(|a, b| a.remaining_pct.unwrap_or(101.0).total_cmp(&b.remaining_pct.unwrap_or(101.0)))
                 .and_then(|w| w.reset_at_epoch_secs)
                 .or_else(|| {
-                    snapshot
-                        .primary_reset_at_iso
-                        .as_deref()
-                        .and_then(crate::frames::parse_iso8601_utc_epoch_secs)
+                    snapshot.primary_reset_at_iso.as_deref().and_then(crate::frames::parse_iso8601_utc_epoch_secs)
                 })
                 .map(|secs| secs.saturating_mul(1_000));
             if let Some(r_ms) = primary_reset_ms {
