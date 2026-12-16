@@ -1,5 +1,6 @@
 //! Orchestrator configuration.
 
+use crate::retry::TaskRetryPolicy;
 use agent_swarm_core::{HarnessKind, McpServerSpec, PermissionMode, SandboxTier};
 use agent_swarm_sandbox::{Cidr, TierPolicy};
 use serde::{Deserialize, Serialize};
@@ -124,6 +125,9 @@ pub struct OrchestratorConfig {
     /// Default additional directories forwarded to ACP `session/new`/`session/load`.
     #[serde(default)]
     pub additional_dirs: Vec<String>,
+    /// Bounded automatic retry policy for recoverable task failures.
+    #[serde(default)]
+    pub task_retry: TaskRetryPolicy,
 }
 
 fn default_max_sessions_per_shared_sandbox() -> usize {
@@ -173,6 +177,7 @@ impl Default for OrchestratorConfig {
             allowed_mcp_url_prefixes: Vec::new(),
             permission_mode: PermissionMode::AllowOnce,
             additional_dirs: Vec::new(),
+            task_retry: TaskRetryPolicy::default(),
         }
     }
 }

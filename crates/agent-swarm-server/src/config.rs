@@ -7,8 +7,8 @@ use agent_swarm_harnesses::{
     OpenCodeDriver,
 };
 use agent_swarm_orchestrator::{
-    OrchestratorConfig, OrchestratorModeConfig, OrchestratorSentinelConfig, SwarmOrchestrator, TieredTaskDispatcher,
-    WarmPoolSpec,
+    OrchestratorConfig, OrchestratorModeConfig, OrchestratorSentinelConfig, SwarmOrchestrator, TaskRetryPolicy,
+    TieredTaskDispatcher, WarmPoolSpec,
 };
 use agent_swarm_quota::{AuthPool, AuthSlot, BudgetScope, ModelCatalog, PlanQuotaBucket, PoolStrategy, UsageLedger};
 use agent_swarm_sandbox::{
@@ -253,6 +253,9 @@ pub struct DaemonConfig {
     /// Default additional workspace directories passed to ACP drivers.
     #[serde(default)]
     pub additional_dirs: Vec<String>,
+    /// Optional bounded automatic retry policy for recoverable task failures.
+    #[serde(default)]
+    pub task_retry: Option<TaskRetryPolicy>,
 }
 
 fn default_harnesses() -> Vec<HarnessEntry> {
@@ -294,6 +297,7 @@ impl Default for DaemonConfig {
             allowed_mcp_url_prefixes: Vec::new(),
             permission_mode: None,
             additional_dirs: Vec::new(),
+            task_retry: None,
         }
     }
 }
@@ -419,6 +423,9 @@ impl DaemonConfig {
             cfg.permission_mode = mode;
         }
         cfg.additional_dirs = self.additional_dirs.clone();
+        if let Some(retry) = self.task_retry {
+            cfg.task_retry = retry;
+        }
         let mut builder = SwarmOrchestrator::builder()
             .registry(self.registry(&state_dir)?)
             .auth_pool(Arc::new(self.auth_pool()?))
@@ -624,5 +631,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reg = cfg.registry(dir.path()).expect("registry builds with codex extra_args");
         assert!(reg.kinds().iter().any(|k| k.as_wire() == "codex"));
+    }
+
+    #[tokio::test]
+    async fn daemon_config_parses_and_applies_task_retry_policy() {
+        let raw = r#"{
+            "task_retry": {
+                "max_retries": 3,
+                "base_delay_ms": 1500,
+                "max_delay_ms": 12000,
+                "total_budget_ms": 45000,
+                "min_remaining_ms": 20000
+            }
+        }"#;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: DaemonConfig = serde_json::from_str(raw).expect("valid task_retry JSON");
+        cfg.state_dir = Some(dir.path().to_path_buf());
+        let retry = cfg.task_retry.expect("task_retry configured");
+        assert_eq!(retry.max_retries, 3);
+        assert_eq!(retry.base_delay_ms, 1_500);
+        assert_eq!(retry.max_delay_ms, 12_000);
+        assert_eq!(retry.total_budget_ms, 45_000);
+        assert_eq!(retry.min_remaining_ms, 20_000);
+        let orch = cfg.build().await.expect("builds cleanly with task_retry");
+        orch.shutdown(std::time::Duration::from_secs(1)).await;
     }
 }

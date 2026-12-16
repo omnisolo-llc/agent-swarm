@@ -21,6 +21,7 @@ pub mod lifecycle;
 pub mod mcp_proxy;
 pub mod orchestrator;
 pub mod queue;
+pub mod retry;
 pub mod router;
 pub mod task;
 pub mod tiered_mode;
@@ -43,6 +44,11 @@ pub use lifecycle::{
 pub use mcp_proxy::{MAX_MCP_REQUEST_BYTES, MAX_MCP_RESPONSE_BYTES, MCP_UPSTREAM_TIMEOUT, McpProxyHub, McpRouteGuard};
 pub use orchestrator::{MaintenanceReport, PoolStatus, QuotaStatusView, SwarmOrchestrator, SwarmOrchestratorBuilder};
 pub use queue::PriorityQueue;
+pub use retry::{
+    DEFAULT_TASK_MAX_RETRIES, DEFAULT_TASK_RETRY_BASE_DELAY_MS, DEFAULT_TASK_RETRY_MAX_DELAY_MS,
+    DEFAULT_TASK_RETRY_MIN_REMAINING_MS, DEFAULT_TASK_RETRY_TOTAL_BUDGET_MS, RecoverableVerdict, TaskRetryDecision,
+    TaskRetryPolicy, classify_recoverable_error, task_jitter_seed,
+};
 pub use router::{RouteDecision, SessionLookup, SessionPolicyRouter};
 pub use task::{TaskHandle, TaskSnapshot, TaskState};
 pub use tiered_mode::{
