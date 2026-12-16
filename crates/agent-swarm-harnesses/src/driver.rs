@@ -2,7 +2,7 @@
 
 use crate::read_policy::{
     extract_request_paths, extract_web_search_paths, is_path_strictly_within_workdir, is_path_within_roots,
-    is_web_search_tool, normalize_root,
+    is_web_fetch_tool, is_web_search_tool, normalize_root,
 };
 use crate::redact::{RedactedMcpList, extend_redactor};
 use agent_swarm_core::{
@@ -156,8 +156,10 @@ impl AllowReadOnlyAndMcpPolicy {
         if matches!(kind.as_deref(), Some("shell" | "bash" | "terminal" | "command")) {
             return false;
         }
+        let structured_write_tool = structured_write_tool_name(&request.raw);
         let is_file_mutation_kind =
-            matches!(kind.as_deref(), Some("edit" | "write" | "delete" | "move" | "patch" | "remove"));
+            matches!(kind.as_deref(), Some("edit" | "write" | "delete" | "move" | "patch" | "remove"))
+                || (matches!(kind.as_deref(), None | Some("other")) && structured_write_tool.is_some());
         if is_file_mutation_kind && !self.allow_workdir_writes {
             return false;
         }
@@ -181,9 +183,11 @@ impl AllowReadOnlyAndMcpPolicy {
         .flatten()
         .collect();
 
-        let title_for_web_check = request.raw.get("title").and_then(serde_json::Value::as_str).unwrap_or(&request.tool);
+        let raw_title = request.raw.get("title").and_then(serde_json::Value::as_str);
+        let title_for_web_check = raw_title.unwrap_or(&request.tool);
         let is_web_search =
             kind.as_deref() == Some("search") && is_web_search_tool(Some("search"), title_for_web_check, &request.raw);
+        let is_web_fetch = is_web_fetch_tool(kind.as_deref(), &request.tool, raw_title, &request.raw);
 
         // Fail closed before any allow decision if any checked candidate contains
         // shell metacharacters or explicit execution/mutation tool tokens. When
@@ -204,11 +208,18 @@ impl AllowReadOnlyAndMcpPolicy {
             let Some(ref wd) = self.workdir else {
                 return false;
             };
-            let extracted = extract_request_paths(kind.as_deref(), &request.tool, &request.raw);
+            let effective_write_kind =
+                if matches!(kind.as_deref(), Some("edit" | "write" | "delete" | "move" | "patch" | "remove")) {
+                    kind.as_deref()
+                } else {
+                    Some("write")
+                };
+            let extracted = extract_request_paths(effective_write_kind, &request.tool, &request.raw);
             if extracted.malformed || extracted.paths.is_empty() {
                 return false;
             }
-            let forbid_root_itself = matches!(kind.as_deref(), Some("delete" | "remove" | "move"));
+            let forbid_root_itself = matches!(kind.as_deref(), Some("delete" | "remove" | "move"))
+                || matches!(structured_write_tool.as_deref(), Some("delete_file" | "delete" | "remove" | "move"));
             return extracted.paths.iter().all(|p| is_path_strictly_within_workdir(p, wd, forbid_root_itself));
         }
         if is_web_search {
@@ -217,6 +228,15 @@ impl AllowReadOnlyAndMcpPolicy {
                     .into_iter()
                     .flatten()
                     .any(contains_unsafe_web_query_injection)
+            {
+                return false;
+            }
+        } else if is_web_fetch {
+            if structured_tool_ids.iter().any(|c| contains_unsafe_shell_or_exec_token(c, true))
+                || [Some(request.tool.as_str()), request.raw.get("title").and_then(serde_json::Value::as_str)]
+                    .into_iter()
+                    .flatten()
+                    .any(contains_unsafe_web_fetch_title)
             {
                 return false;
             }
@@ -237,6 +257,10 @@ impl AllowReadOnlyAndMcpPolicy {
         }
 
         if self.matches_configured_mcp(&request.raw, &candidates) {
+            return true;
+        }
+
+        if is_web_fetch {
             return true;
         }
 
@@ -271,7 +295,7 @@ impl AllowReadOnlyAndMcpPolicy {
                     .iter()
                     .all(|p| is_path_within_roots(p, self.workdir.as_deref(), &self.allowed_read_roots))
             }
-            Some("fetch" | "think") => {
+            Some("think") => {
                 let extracted = extract_request_paths(kind.as_deref(), &request.tool, &request.raw);
                 if extracted.malformed {
                     return false;
@@ -281,6 +305,7 @@ impl AllowReadOnlyAndMcpPolicy {
                     .iter()
                     .all(|p| is_path_within_roots(p, self.workdir.as_deref(), &self.allowed_read_roots))
             }
+            Some("fetch") => false,
             _ => false,
         }
     }
@@ -460,6 +485,52 @@ fn contains_unsafe_web_query_injection(raw: &str) -> bool {
     raw.contains([';', '`', '\n', '\r']) || raw.contains("$(") || raw.contains("&&") || raw.contains("||")
 }
 
+fn structured_write_tool_name(raw: &serde_json::Value) -> Option<String> {
+    let candidate = match (raw.get("name"), raw.get("toolName")) {
+        (Some(a), Some(b)) => match (a.as_str(), b.as_str()) {
+            (Some(a), Some(b)) if a.trim().eq_ignore_ascii_case(b.trim()) => a.trim().to_ascii_lowercase(),
+            _ => return None,
+        },
+        (Some(a), None) => a.as_str()?.trim().to_ascii_lowercase(),
+        (None, Some(b)) => b.as_str()?.trim().to_ascii_lowercase(),
+        (None, None) => return None,
+    };
+    matches!(
+        candidate.as_str(),
+        "write_file"
+            | "write_to_file"
+            | "edit_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "delete_file"
+            | "apply_patch"
+            | "patch"
+            | "create_file"
+    )
+    .then_some(candidate)
+}
+
+fn contains_unsafe_web_fetch_title(raw: &str) -> bool {
+    if contains_unsafe_web_query_injection(raw) || raw.contains(['|', '<', '>']) || raw.chars().any(char::is_control) {
+        return true;
+    }
+    raw.split_whitespace().any(|word| {
+        let cleaned = word.trim_matches(|c| matches!(c, '"' | '\'' | '`' | '(' | ')' | ',' | ';'));
+        let lower = cleaned.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return !agent_swarm_core::validate_web_fetch_url(cleaned);
+        }
+        if let Some((head, rest)) = cleaned.split_once(':') {
+            let rest_lower = rest.to_ascii_lowercase();
+            if rest_lower.starts_with("http://") || rest_lower.starts_with("https://") {
+                return has_matching_token(head, is_explicit_exec_tool_token)
+                    || !agent_swarm_core::validate_web_fetch_url(rest);
+            }
+        }
+        has_matching_token(cleaned, is_explicit_exec_tool_token)
+    })
+}
+
 fn has_matching_token(raw: &str, pred: fn(&str) -> bool) -> bool {
     raw.split(|c: char| c.is_whitespace() || matches!(c, ':' | '(' | ')' | '/' | ',' | '='))
         .map(str::trim)
@@ -544,6 +615,11 @@ pub struct SessionContext {
     pub workdir: PathBuf,
     /// Agent environment (merged on top of the sandbox baseline by the wrapper).
     pub env: BTreeMap<String, String>,
+    /// Keys within [`Self::env`] explicitly marked as non-secret configuration
+    /// variables (for example `AuthSlot.config_env` profile paths) so
+    /// [`Self::effective_redactor`] does not treat their values as exact secrets.
+    /// Default token patterns (API keys, Bearer tokens, PEM blocks) still apply.
+    pub non_secret_env_keys: BTreeSet<String>,
     /// Optional model override.
     pub model: Option<String>,
     /// Sandbox-aware process wrapper (adds `bwrap` / `docker exec` / env baseline).
@@ -584,6 +660,7 @@ impl SessionContext {
             session_id,
             workdir: workdir.into(),
             env: BTreeMap::new(),
+            non_secret_env_keys: BTreeSet::new(),
             model: None,
             wrapper: Arc::new(IdentityWrapper),
             permission_hook: Arc::new(AllowOncePolicy),
@@ -630,10 +707,21 @@ impl SessionContext {
     }
 
     /// Build the effective leak redactor covering any attached base redactor,
-    /// `extra_env`, `self.env`, `self.mcp_servers`, and default token patterns.
+    /// `extra_env`, secret entries of `self.env` (excluding `non_secret_env_keys`),
+    /// `self.mcp_servers`, and default token patterns.
     pub fn effective_redactor(&self, extra_env: Option<&BTreeMap<String, String>>) -> LeakRedactor {
         let base = self.redactor.clone().unwrap_or_default();
-        extend_redactor(&base, extra_env.into_iter().chain(std::iter::once(&self.env)), &self.mcp_servers)
+        if self.non_secret_env_keys.is_empty() {
+            extend_redactor(&base, extra_env.into_iter().chain(std::iter::once(&self.env)), &self.mcp_servers)
+        } else {
+            let secret_env: BTreeMap<String, String> = self
+                .env
+                .iter()
+                .filter(|(k, _)| !self.non_secret_env_keys.contains(k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            extend_redactor(&base, extra_env.into_iter().chain(std::iter::once(&secret_env)), &self.mcp_servers)
+        }
     }
 }
 
@@ -722,6 +810,20 @@ pub trait AgentHarnessDriver: Send + Sync {
     fn kind(&self) -> HarnessKind;
     /// Static capabilities.
     fn capabilities(&self) -> HarnessCapabilities;
+    /// Resolve effective additional read-only roots configured for `ctx` (e.g.
+    /// `ctx.additional_dirs` plus driver-level `additional_dirs` and expanded
+    /// `allowed_read_subpaths`) so runtime permission instructions accurately
+    /// reflect what the driver allows.
+    fn session_read_roots(&self, ctx: &SessionContext) -> Vec<String> {
+        ctx.additional_dirs.clone()
+    }
+    /// Whether this driver enforces restricted permission modes via an OS-level
+    /// filesystem sandbox (allowing sandboxed shell commands within `workdir`,
+    /// e.g. Codex `--sandbox read-only` / `workspace-write`) rather than per-tool
+    /// ACP hooks that reject all shell commands.
+    fn allows_sandboxed_shell(&self, _ctx: &SessionContext) -> bool {
+        false
+    }
     /// Launch a brand-new session.
     async fn start_session(&self, ctx: SessionContext) -> Result<Box<dyn LiveSession>>;
     /// Resume a native session by handle.

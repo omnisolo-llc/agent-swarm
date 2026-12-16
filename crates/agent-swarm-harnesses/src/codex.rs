@@ -309,25 +309,25 @@ fn validate_codex_restricted_extra_args(extra_args: &[String], allow_workspace_w
         let next = extra_args.get(i + 1).map(String::as_str);
         if let Some((raw, step)) = parse_codex_config_override(arg, next) {
             let Some(raw_kv) = raw else {
-                return Err(SwarmError::InvalidRequest(
-                    "`-c`/`--config` requires a `key=value` argument under ReadOnlyAndMcp".into(),
-                ));
+                return Err(SwarmError::InvalidRequest(format!(
+                    "`-c`/`--config` requires a `key=value` argument under {mode_label}"
+                )));
             };
             let Some(key) = normalized_config_override_key(raw_kv) else {
                 return Err(SwarmError::InvalidRequest(format!(
-                    "malformed `-c`/`--config` override `{raw_kv}` under ReadOnlyAndMcp"
+                    "malformed `-c`/`--config` override `{raw_kv}` under {mode_label}"
                 )));
             };
             if key.contains('\\') || key.chars().any(char::is_control) {
                 return Err(SwarmError::InvalidRequest(format!(
-                    "malformed `-c`/`--config` override key `{key}` under ReadOnlyAndMcp"
+                    "malformed `-c`/`--config` override key `{key}` under {mode_label}"
                 )));
             }
             if key.split('.').any(|segment| {
                 let seg = segment.trim().trim_matches(|c| c == '"' || c == '\'').trim();
                 seg.is_empty() || FORBIDDEN_CONFIG_PREFIXES.iter().any(|prefix| seg.starts_with(prefix))
             }) {
-                return Err(SwarmError::InvalidRequest(format!("`-c {key}=...` is forbidden under ReadOnlyAndMcp")));
+                return Err(SwarmError::InvalidRequest(format!("`-c {key}=...` is forbidden under {mode_label}")));
             }
             i += step;
             continue;
@@ -413,6 +413,18 @@ impl AgentHarnessDriver for CodexDriver {
             mcp_servers: true,
             native_capsule_import: false,
         }
+    }
+
+    fn session_read_roots(&self, ctx: &SessionContext) -> Vec<String> {
+        if matches!(ctx.permission_mode, PermissionMode::ReadOnlyAndMcp | PermissionMode::WorkdirWriteAndMcp) {
+            Vec::new()
+        } else {
+            ctx.additional_dirs.clone()
+        }
+    }
+
+    fn allows_sandboxed_shell(&self, ctx: &SessionContext) -> bool {
+        matches!(ctx.permission_mode, PermissionMode::ReadOnlyAndMcp | PermissionMode::WorkdirWriteAndMcp)
     }
 
     async fn start_session(&self, ctx: SessionContext) -> Result<Box<dyn LiveSession>> {
@@ -911,13 +923,37 @@ mod tests {
         assert!(!ro_attached_args.iter().any(|a| a == "--sandbox"), "{ro_attached_args:?}");
 
         let wd_ctx = SessionContext::new(SessionId::new("s-wd"), "/work")
-            .with_permission_mode(PermissionMode::WorkdirWriteAndMcp);
+            .with_permission_mode(PermissionMode::WorkdirWriteAndMcp)
+            .with_additional_dirs(vec!["/extra/dir".into()]);
         let wd_args = d.build_args(&wd_ctx, None).unwrap();
         assert!(wd_args.windows(2).any(|w| w == ["--sandbox", "workspace-write"]), "{wd_args:?}");
         assert!(wd_args.windows(2).any(|w| w == ["-c", "web_search=\"live\""]), "{wd_args:?}");
-        for bad in [vec!["--yolo"], vec!["--sandbox", "danger-full-access"], vec!["--add-dir", "/tmp/x"]] {
+        assert!(
+            d.session_read_roots(&ro_ctx).is_empty(),
+            "Codex does not forward additional_dirs under ReadOnlyAndMcp"
+        );
+        assert!(
+            d.session_read_roots(&wd_ctx).is_empty(),
+            "Codex does not forward additional_dirs under WorkdirWriteAndMcp"
+        );
+        assert!(d.allows_sandboxed_shell(&ro_ctx));
+        assert!(d.allows_sandboxed_shell(&wd_ctx));
+        let allow_once_ctx =
+            SessionContext::new(SessionId::new("s-ao"), "/work").with_additional_dirs(vec!["/extra/dir".into()]);
+        assert_eq!(d.session_read_roots(&allow_once_ctx), vec!["/extra/dir"]);
+        assert!(!d.allows_sandboxed_shell(&allow_once_ctx));
+        for bad in [
+            vec!["--yolo"],
+            vec!["--sandbox", "danger-full-access"],
+            vec!["--add-dir", "/tmp/x"],
+            vec!["-c", "sandbox_mode=danger-full-access"],
+        ] {
             let bad_driver = CodexDriver::new(CodexConfig::new("codex").with_extra_args(bad.clone()));
-            assert!(bad_driver.build_args(&wd_ctx, None).is_err(), "expected error for {bad:?}");
+            let err = bad_driver.build_args(&wd_ctx, None).unwrap_err();
+            assert!(
+                err.to_string().contains("WorkdirWriteAndMcp"),
+                "expected WorkdirWriteAndMcp label in error for {bad:?}, got: {err}"
+            );
         }
 
         for bad in [

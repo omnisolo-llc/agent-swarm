@@ -149,6 +149,28 @@ const WEB_SEARCH_QUERY_ALLOWLIST_KEYS: &[&str] = &[
     "waitforprevioustools",
 ];
 
+const WEB_FETCH_TOOL_NAMES: &[&str] =
+    &["read_url_content", "read_url", "web_fetch", "webfetch", "fetch_url", "open_url"];
+
+const WEB_FETCH_ALLOWLIST_KEYS: &[&str] = &[
+    "url",
+    "urls",
+    "uri",
+    "max_length",
+    "maxlength",
+    "max_chars",
+    "maxchars",
+    "start_index",
+    "startindex",
+    "timeout",
+    "timeout_ms",
+    "format",
+    "raw",
+    "prompt",
+    "wait_for_previous_tools",
+    "waitforprevioustools",
+];
+
 /// Extracted filesystem path candidates from a permission request payload.
 #[derive(Debug, Default)]
 pub(crate) struct ExtractedPaths {
@@ -691,5 +713,203 @@ pub(crate) fn is_web_search_tool(acp_kind: Option<&str>, title: &str, update: &V
         return arg_containers.iter().all(|c| input_args_are_query_only(c, true));
     }
 
+    false
+}
+
+fn is_safe_http_url(raw: &str) -> bool {
+    agent_swarm_core::validate_web_fetch_url(raw)
+}
+
+fn input_args_are_web_fetch_only(container: &Value) -> Option<bool> {
+    let map = container.as_object()?;
+    let mut has_url = false;
+    for (k, v) in map {
+        if v.is_null() {
+            continue;
+        }
+        let kl = k.to_ascii_lowercase();
+        if !WEB_FETCH_ALLOWLIST_KEYS.contains(&kl.as_str()) {
+            return None;
+        }
+        if matches!(kl.as_str(), "url" | "uri") {
+            let s = v.as_str()?;
+            if !is_safe_http_url(s) {
+                return None;
+            }
+            has_url = true;
+        } else if kl == "urls" {
+            let arr = v.as_array()?;
+            if arr.is_empty() {
+                return None;
+            }
+            for elem in arr {
+                let s = elem.as_str()?;
+                if !is_safe_http_url(s) {
+                    return None;
+                }
+            }
+            has_url = true;
+        }
+    }
+    Some(has_url)
+}
+
+fn split_known_fetch_verb_prefix(tok: &str) -> Option<(&str, &str)> {
+    let (head, rest) = tok.split_once(':')?;
+    let head_lower = head.trim().to_ascii_lowercase();
+    if WEB_FETCH_TOOL_NAMES.contains(&head_lower.as_str()) || head_lower == "fetch" { Some((head, rest)) } else { None }
+}
+
+fn has_disallowed_uri_scheme(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return false;
+    }
+    if lower.contains("://") {
+        return true;
+    }
+    matches!(
+        lower.split_once(':').map(|(scheme, _)| scheme),
+        Some(
+            "file"
+                | "data"
+                | "javascript"
+                | "vbscript"
+                | "ftp"
+                | "ftps"
+                | "ssh"
+                | "scp"
+                | "gopher"
+                | "dict"
+                | "ldap"
+                | "ldaps"
+        )
+    )
+}
+
+/// Inspect a `title` / `tool` string for web-fetch calls.
+/// Returns `None` if the text contains any local filesystem path token, disallowed
+/// URI scheme, malformed `http(s)://` URL, or control characters.
+/// Otherwise returns `Some((starts_with_fetch_verb, has_safe_http_url))`.
+fn inspect_fetch_text(text: &str) -> Option<(bool, bool)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Some((false, false));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return None;
+    }
+
+    let mut starts_with_fetch_verb = false;
+    let mut has_safe_http_url = false;
+
+    for (idx, raw_tok) in trimmed.split_whitespace().enumerate() {
+        let cleaned = raw_tok.trim_matches(|c| matches!(c, '"' | '\'' | '`' | '(' | ')' | ',' | ';'));
+        if cleaned.is_empty() {
+            continue;
+        }
+        let target = if let Some((_verb, rest)) = split_known_fetch_verb_prefix(cleaned) {
+            if idx == 0 {
+                let verb_lower = _verb.trim().to_ascii_lowercase();
+                if WEB_FETCH_TOOL_NAMES.contains(&verb_lower.as_str()) {
+                    starts_with_fetch_verb = true;
+                }
+            }
+            if rest.is_empty() {
+                continue;
+            }
+            rest
+        } else {
+            if idx == 0 && WEB_FETCH_TOOL_NAMES.contains(&cleaned.to_ascii_lowercase().as_str()) {
+                starts_with_fetch_verb = true;
+                continue;
+            }
+            cleaned
+        };
+
+        let lower = target.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            if !is_safe_http_url(target) {
+                return None;
+            }
+            has_safe_http_url = true;
+            continue;
+        }
+        if has_disallowed_uri_scheme(target) || token_looks_like_path(target) {
+            return None;
+        }
+    }
+
+    Some((starts_with_fetch_verb, has_safe_http_url))
+}
+
+/// Returns `true` when an ACP permission payload invokes a built-in external URL reader /
+/// web-fetch tool (`read_url_content`, `read_url`, `web_fetch`, `fetch_url`, `open_url`, or
+/// `kind: "fetch"`) strictly targeting `http://`/`https://` URLs with zero local paths.
+pub(crate) fn is_web_fetch_tool(acp_kind: Option<&str>, tool: &str, title: Option<&str>, update: &Value) -> bool {
+    let kind_lower = acp_kind.map(|k| k.trim().to_ascii_lowercase());
+    let is_fetch_kind = kind_lower.as_deref() == Some("fetch");
+    if !matches!(kind_lower.as_deref(), None | Some("fetch" | "read" | "other")) {
+        return false;
+    }
+
+    if payload_has_local_path_args(update) {
+        return false;
+    }
+
+    let mut title_fetch_verb = false;
+    let mut text_has_url = false;
+    for text in [Some(tool), title].into_iter().flatten() {
+        let text_paths = extract_web_search_paths(text, update);
+        if text_paths.malformed || !text_paths.paths.is_empty() {
+            return false;
+        }
+        let Some((has_verb, has_url)) = inspect_fetch_text(text) else {
+            return false;
+        };
+        title_fetch_verb |= has_verb;
+        text_has_url |= has_url;
+    }
+
+    let structured_name = match (update.get("name"), update.get("toolName")) {
+        (Some(a), Some(b)) => match (a.as_str(), b.as_str()) {
+            (Some(a), Some(b)) if a.trim().eq_ignore_ascii_case(b.trim()) => Some(a.trim().to_ascii_lowercase()),
+            _ => return false,
+        },
+        (Some(a), None) => match a.as_str() {
+            Some(s) => Some(s.trim().to_ascii_lowercase()),
+            None => return false,
+        },
+        (None, Some(b)) => match b.as_str() {
+            Some(s) => Some(s.trim().to_ascii_lowercase()),
+            None => return false,
+        },
+        (None, None) => None,
+    };
+
+    let explicit_fetch_name = structured_name.as_deref().is_some_and(|n| WEB_FETCH_TOOL_NAMES.contains(&n));
+    if structured_name.is_some() && !explicit_fetch_name {
+        return false;
+    }
+
+    let arg_containers: Vec<&Value> =
+        [update.get("rawInput"), update.get("args")].into_iter().flatten().filter(|v| !v.is_null()).collect();
+    let mut found_url = false;
+    for container in &arg_containers {
+        let Some(has_url) = input_args_are_web_fetch_only(container) else {
+            return false;
+        };
+        found_url |= has_url;
+    }
+
+    if explicit_fetch_name {
+        return found_url || (arg_containers.is_empty() && (text_has_url || is_fetch_kind));
+    }
+    if title_fetch_verb {
+        return found_url || (arg_containers.is_empty() && text_has_url);
+    }
+    if is_fetch_kind {
+        return found_url || arg_containers.is_empty();
+    }
     false
 }

@@ -13,9 +13,10 @@ use crate::tiered_mode::{OrchestratorModeConfig, TieredTaskDispatcher};
 use crate::warm_pool::{SlotRecord, SlotSnapshot, SlotState, WarmPoolManager, WorkspaceKey};
 use agent_swarm_core::{
     FenceCounter, FenceToken, HarnessKind, IsolationMode, LossReport, McpServerSpec, McpTransportSpec, NetworkMode,
-    PayerMode, PermissionMode, ProcessSpec, Result, SandboxHandle, SandboxSpec, SandboxTier, SessionCapsule, SessionId,
-    SessionPolicy, SlotId, SwarmError, SwarmEvent, SwarmEventKind, TaskId, TaskRequest, TaskResult, TaskStatus,
-    WorkspaceIsolation, collect_env_secrets, now_ms, validate_and_merge_mcp_servers,
+    PayerMode, PermissionInstructionContext, PermissionMode, ProcessSpec, Result, SandboxHandle, SandboxSpec,
+    SandboxTier, SessionCapsule, SessionId, SessionPolicy, SlotId, SwarmError, SwarmEvent, SwarmEventKind, TaskId,
+    TaskRequest, TaskResult, TaskStatus, WorkspaceIsolation, collect_env_secrets, now_ms,
+    validate_and_merge_mcp_servers,
 };
 use agent_swarm_harnesses::redact::{scrub_capsule, scrub_error};
 use agent_swarm_harnesses::{
@@ -2965,8 +2966,12 @@ impl SwarmOrchestrator {
         if let Some(lease) = lease {
             for (k, v) in &lease.config_env {
                 ctx.env.insert(k.clone(), v.clone());
+                if !req.env.contains_key(k) {
+                    ctx.non_secret_env_keys.insert(k.clone());
+                }
             }
             for (k, v) in &lease.env {
+                ctx.non_secret_env_keys.remove(k);
                 if let Some(surrogate) = self.surrogates.get(&(lease.slot_id.clone(), k.clone())) {
                     ctx.env.insert(k.clone(), surrogate.clone());
                 } else {
@@ -2976,23 +2981,40 @@ impl SwarmOrchestrator {
             ctx.env.insert("SWARM_AUTH_SLOT".into(), lease.slot_id.clone());
         }
         ctx.model = req.model.clone();
+        let permission_preamble = if self.cfg.inject_permission_instructions {
+            let perm_ctx = PermissionInstructionContext {
+                workdir: ctx.workdir.to_string_lossy().into_owned(),
+                read_only_dirs: driver.session_read_roots(&ctx),
+                mcp_servers: resolved_mcp.iter().map(|s| s.name.clone()).collect(),
+                allow_sandboxed_shell: driver.allows_sandboxed_shell(&ctx),
+            };
+            self.cfg.permission_mode.render_instructions(&perm_ctx).map(|s| redactor.redact(&s))
+        } else {
+            None
+        };
         match import {
             Some(capsule) => {
                 let imported = driver.import_capsule(ctx, capsule).await.map_err(|e| scrub_error(&redactor, e))?;
                 let sup = SessionSupervisor::new(imported.session, self.cfg.replay_capacity).with_redactor(redactor);
                 sup.seed_transcript(capsule.turns.clone());
-                if let Some(pre) = imported.preamble {
+                let combined_preamble = match (permission_preamble, imported.preamble) {
+                    (Some(perm), Some(cap)) => Some(format!("{perm}\n\n{cap}")),
+                    (Some(perm), None) => Some(perm),
+                    (None, Some(cap)) => Some(cap),
+                    (None, None) => None,
+                };
+                if let Some(pre) = combined_preamble {
                     sup.set_preamble(pre);
                 }
                 Ok((Arc::new(sup), Some(imported.report), mcp_guard))
             }
             None => {
                 let session = driver.start_session(ctx).await.map_err(|e| scrub_error(&redactor, e))?;
-                Ok((
-                    Arc::new(SessionSupervisor::new(session, self.cfg.replay_capacity).with_redactor(redactor)),
-                    None,
-                    mcp_guard,
-                ))
+                let sup = SessionSupervisor::new(session, self.cfg.replay_capacity).with_redactor(redactor);
+                if let Some(pre) = permission_preamble {
+                    sup.set_preamble(pre);
+                }
+                Ok((Arc::new(sup), None, mcp_guard))
             }
         }
     }

@@ -365,7 +365,7 @@ for raw in sys.stdin:
         emit({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
     elif method == "session/prompt":
         prompt = "".join(b.get("text", "") for b in params.get("prompt") or [])
-        if prompt == "probe-proxy-and-tools":
+        if prompt.endswith("probe-proxy-and-tools"):
             docs = next(s for s in seen_mcp if s.get("name") == "docs")
             # Raw upstream auth header must never be passed into the agent.
             assert docs.get("headers") == [], f"unexpected headers leaked: {docs}"
@@ -393,7 +393,7 @@ for raw in sys.stdin:
                 dec = req_perm(out_id, {"toolCallId": cid, "title": title, "kind": kind})
                 decisions.append(dec)
                 emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": cid, "status": "completed" if dec == "once" else "failed"}}})
-            summary = json.dumps({"docs_url": docs["url"], "up_body": json.loads(up_body), "up_sess": up_sess, "dirs": seen_dirs, "decisions": decisions, "leaked": "__TEST_SECRET__"})
+            summary = json.dumps({"docs_url": docs["url"], "up_body": json.loads(up_body), "up_sess": up_sess, "dirs": seen_dirs, "decisions": decisions, "prompt": prompt, "leaked": "__TEST_SECRET__"})
             emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": [{"type": "text", "text": summary}]}}})
             emit({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
 "#
@@ -460,6 +460,15 @@ for raw in sys.stdin:
     assert_eq!(parsed["up_sess"], "upstream-sess-42");
     assert_eq!(parsed["dirs"], json!(["/extra/ro-shared"]));
     assert_eq!(parsed["decisions"], json!(["once", "once", "once", "reject"]));
+    let delivered_prompt = parsed["prompt"].as_str().unwrap();
+    assert!(
+        delivered_prompt.contains("[agent-swarm runtime permissions]")
+            && delivered_prompt.contains("Permission mode: `read_only_and_mcp`")
+            && delivered_prompt.contains("`/extra/ro-shared`")
+            && delivered_prompt.contains("Authorized MCP servers: `docs`")
+            && delivered_prompt.contains("[end of runtime permissions]"),
+        "expected runtime permission instructions in delivered prompt, got:\n{delivered_prompt}"
+    );
     assert_eq!(parsed["leaked"], REDACTED);
     assert!(!res.output.contains(secret));
 

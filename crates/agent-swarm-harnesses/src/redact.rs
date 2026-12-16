@@ -228,6 +228,27 @@ mod tests {
     }
 
     #[test]
+    fn effective_redactor_skips_non_secret_config_env_while_redacting_secrets_and_patterns() {
+        let profile_dir = "/var/lib/auth/slot-1/profile";
+        let secret_val = "canary-real-secret-value-9988";
+        let mut ctx = SessionContext::new(SessionId::new("s-nonsecret"), "/work")
+            .with_env("AGENT_AUTH_DIR", profile_dir)
+            .with_env("API_SECRET", secret_val)
+            .with_env("ACCIDENTAL_TOKEN", "sk-canary-token-pattern-1234567890");
+        ctx.non_secret_env_keys.insert("AGENT_AUTH_DIR".into());
+        ctx.non_secret_env_keys.insert("ACCIDENTAL_TOKEN".into());
+
+        let red = ctx.effective_redactor(None);
+        assert_eq!(red.redact(profile_dir), profile_dir, "non-secret config_env path must not be redacted");
+        assert_eq!(red.redact(secret_val), REDACTED, "secret env value must still be redacted");
+        assert_eq!(
+            red.redact("sk-canary-token-pattern-1234567890"),
+            REDACTED,
+            "default token regex patterns must still redact even if key is marked non-secret"
+        );
+    }
+
+    #[test]
     fn scrubbers_redact_errors_events_and_capsules() {
         let canary = "canary-secret-token-xyz789";
         let red = LeakRedactor::new([canary]);
