@@ -135,11 +135,33 @@ pub trait TaskQueueStore: Send + Sync {
         now_ms: i64,
     ) -> Result<Option<ClaimedTask>>;
     /// Extends the lease (never shortens it); returns the new expiry.
-    fn heartbeat_lease(&self, task_id: &str, agent_id: &str, extend_ms: i64, now_ms: i64) -> Result<i64>;
+    fn heartbeat_lease(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        expected_attempt: u32,
+        extend_ms: i64,
+        now_ms: i64,
+    ) -> Result<i64>;
     /// Marks the task completed with `result`.
-    fn complete_task(&self, task_id: &str, agent_id: &str, result: &Value, now_ms: i64) -> Result<()>;
+    fn complete_task(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        expected_attempt: u32,
+        result: &Value,
+        now_ms: i64,
+    ) -> Result<()>;
     /// Records a failure; retryable failures requeue until `max_attempts`. Returns the new status.
-    fn fail_task(&self, task_id: &str, agent_id: &str, err: &str, retryable: bool, now_ms: i64) -> Result<TaskStatus>;
+    fn fail_task(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        expected_attempt: u32,
+        err: &str,
+        retryable: bool,
+        now_ms: i64,
+    ) -> Result<TaskStatus>;
     /// Aggregated progress for a plan.
     fn plan_progress(&self, plan_id: &str) -> Result<PlanProgress>;
     /// Reads one task.
@@ -234,9 +256,29 @@ pub struct SqliteTaskQueueStore {
 }
 
 impl SqliteTaskQueueStore {
-    /// Opens (creating if needed) a database file in WAL mode.
+    /// Opens (creating if needed) a database file in WAL mode (`0600` on Unix).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::init(Connection::open(path)?)
+        let path = path.as_ref();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let store = Self::init(Connection::open(path)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let _ = std::fs::set_permissions(sidecar, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        Ok(store)
     }
 
     /// Opens a private in-memory database.
@@ -272,14 +314,16 @@ impl SqliteTaskQueueStore {
             return Err(WorkflowError::InvalidArgument("agent_id must be non-empty and lease_ttl_ms positive".into()));
         }
         let outcome = self.write(|tx| {
-            tx.execute(
+            let expired = tx.execute(
                 "UPDATE workflow_tasks SET status = 'failed', assigned_agent_id = NULL, \
                  lease_expires_at_ms = NULL, error_text = 'lease expired on final attempt', \
                  updated_at_ms = ?1 WHERE status = 'in_progress' AND lease_expires_at_ms <= ?1 \
                  AND attempt >= max_attempts",
                 params![now_ms],
             )?;
-            cascade_cancel(tx, now_ms)?;
+            if expired > 0 {
+                cascade_cancel(tx, now_ms)?;
+            }
             let id: Option<String> = tx.query_row(SELECT_CLAIMABLE, params![now_ms, role], |r| r.get(0)).optional()?;
             let Some(id) = id else { return Ok(None) };
             tx.execute(
@@ -316,19 +360,29 @@ fn cascade_cancel(tx: &Transaction<'_>, now_ms: i64) -> Result<()> {
     Ok(())
 }
 
-/// Verifies `agent_id` currently holds the lease on `task_id`; returns `(attempt, max_attempts)`.
-fn require_holder(tx: &Transaction<'_>, task_id: &str, agent_id: &str) -> Result<(u32, u32)> {
-    let row: Option<(String, Option<String>, u32, u32)> = tx
+/// Verifies `agent_id` currently holds a non-expired lease on `task_id` for
+/// `expected_attempt`; returns `(attempt, max_attempts)`.
+fn require_holder(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    agent_id: &str,
+    expected_attempt: u32,
+    now_ms: i64,
+) -> Result<(u32, u32)> {
+    type HolderRow = (String, Option<String>, Option<i64>, u32, u32);
+    let row: Option<HolderRow> = tx
         .query_row(
-            "SELECT status, assigned_agent_id, attempt, max_attempts FROM workflow_tasks \
+            "SELECT status, assigned_agent_id, lease_expires_at_ms, attempt, max_attempts FROM workflow_tasks \
              WHERE task_id = ?1",
             params![task_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
     match row {
         None => Err(WorkflowError::NotFound(format!("task {task_id}"))),
-        Some((status, Some(holder), attempt, max)) if status == "in_progress" && holder == agent_id => {
+        Some((status, Some(holder), Some(expires_at), attempt, max))
+            if status == "in_progress" && holder == agent_id && attempt == expected_attempt && expires_at > now_ms =>
+        {
             Ok((attempt, max))
         }
         Some(_) => Err(WorkflowError::NotLeaseHolder { task_id: task_id.to_owned(), agent_id: agent_id.to_owned() }),
@@ -400,12 +454,19 @@ impl TaskQueueStore for SqliteTaskQueueStore {
         self.claim(agent_id, Some(role), lease_ttl_ms, now_ms)
     }
 
-    fn heartbeat_lease(&self, task_id: &str, agent_id: &str, extend_ms: i64, now_ms: i64) -> Result<i64> {
+    fn heartbeat_lease(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        expected_attempt: u32,
+        extend_ms: i64,
+        now_ms: i64,
+    ) -> Result<i64> {
         if extend_ms <= 0 {
             return Err(WorkflowError::InvalidArgument("extend_ms must be positive".into()));
         }
         self.write(|tx| {
-            require_holder(tx, task_id, agent_id)?;
+            require_holder(tx, task_id, agent_id, expected_attempt, now_ms)?;
             Ok(tx.query_row(
                 "UPDATE workflow_tasks SET lease_expires_at_ms = MAX(lease_expires_at_ms, ?1), \
                  updated_at_ms = ?2 WHERE task_id = ?3 RETURNING lease_expires_at_ms",
@@ -415,10 +476,17 @@ impl TaskQueueStore for SqliteTaskQueueStore {
         })
     }
 
-    fn complete_task(&self, task_id: &str, agent_id: &str, result: &Value, now_ms: i64) -> Result<()> {
+    fn complete_task(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        expected_attempt: u32,
+        result: &Value,
+        now_ms: i64,
+    ) -> Result<()> {
         let text = serde_json::to_string(result)?;
         self.write(|tx| {
-            require_holder(tx, task_id, agent_id)?;
+            require_holder(tx, task_id, agent_id, expected_attempt, now_ms)?;
             tx.execute(
                 "UPDATE workflow_tasks SET status = 'completed', result_json = ?1, \
                  lease_expires_at_ms = NULL, error_text = NULL, updated_at_ms = ?2 \
@@ -429,9 +497,17 @@ impl TaskQueueStore for SqliteTaskQueueStore {
         })
     }
 
-    fn fail_task(&self, task_id: &str, agent_id: &str, err: &str, retryable: bool, now_ms: i64) -> Result<TaskStatus> {
+    fn fail_task(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        expected_attempt: u32,
+        err: &str,
+        retryable: bool,
+        now_ms: i64,
+    ) -> Result<TaskStatus> {
         self.write(|tx| {
-            let (attempt, max) = require_holder(tx, task_id, agent_id)?;
+            let (attempt, max) = require_holder(tx, task_id, agent_id, expected_attempt, now_ms)?;
             let status = if retryable && attempt < max { TaskStatus::Pending } else { TaskStatus::Failed };
             tx.execute(
                 "UPDATE workflow_tasks SET status = ?1, assigned_agent_id = NULL, \

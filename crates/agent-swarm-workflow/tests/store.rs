@@ -62,16 +62,16 @@ fn dependency_chain_unblocks_in_order_and_respects_priority() {
     assert_eq!(third.task_id, "low");
     assert!(store.claim_next_ready("w4", 1_000, 14).unwrap().is_none(), "b and c are blocked");
 
-    store.complete_task("a", "w2", &json!({"ok": 1}), 20).unwrap();
+    store.complete_task("a", "w2", 1, &json!({"ok": 1}), 20).unwrap();
     let b = store.claim_next_ready("w2", 1_000, 21).unwrap().unwrap();
     assert_eq!(b.task_id, "b");
     assert!(store.claim_next_ready("w4", 1_000, 22).unwrap().is_none(), "c needs b and high");
-    store.complete_task("b", "w2", &json!(null), 23).unwrap();
-    store.complete_task("high", "w1", &json!(null), 24).unwrap();
-    store.complete_task("low", "w3", &json!(null), 24).unwrap();
+    store.complete_task("b", "w2", 1, &json!(null), 23).unwrap();
+    store.complete_task("high", "w1", 1, &json!(null), 24).unwrap();
+    store.complete_task("low", "w3", 1, &json!(null), 24).unwrap();
     let c = store.claim_next_ready("w1", 1_000, 25).unwrap().unwrap();
     assert_eq!(c.task_id, "c");
-    store.complete_task("c", "w1", &json!("done"), 26).unwrap();
+    store.complete_task("c", "w1", 1, &json!("done"), 26).unwrap();
 
     let progress = store.plan_progress("p").unwrap();
     assert_eq!((progress.total, progress.completed), (5, 5));
@@ -85,12 +85,17 @@ fn expired_lease_is_reclaimed_and_stale_holder_is_fenced_out() {
     store.enqueue_plan(&dag("p", &[("a", &[], 0)]), 0).unwrap();
     store.claim_next_ready("w1", 100, 0).unwrap().unwrap();
     assert!(store.claim_next_ready("w2", 100, 99).unwrap().is_none(), "lease still live");
+    // Expired lease is rejected even before another worker reclaims it.
+    assert!(matches!(store.complete_task("a", "w1", 1, &json!(0), 100), Err(WorkflowError::NotLeaseHolder { .. })));
+    assert!(matches!(store.heartbeat_lease("a", "w1", 1, 50, 100), Err(WorkflowError::NotLeaseHolder { .. })));
     let reclaimed = store.claim_next_ready("w2", 100, 100).unwrap().unwrap();
     assert_eq!((reclaimed.task_id.as_str(), reclaimed.attempt), ("a", 2));
     assert_eq!(reclaimed.assigned_agent_id.as_deref(), Some("w2"));
-    assert!(matches!(store.complete_task("a", "w1", &json!(1), 101), Err(WorkflowError::NotLeaseHolder { .. })));
-    assert!(matches!(store.heartbeat_lease("a", "w1", 50, 101), Err(WorkflowError::NotLeaseHolder { .. })));
-    store.complete_task("a", "w2", &json!(2), 102).unwrap();
+    assert!(matches!(store.complete_task("a", "w1", 1, &json!(1), 101), Err(WorkflowError::NotLeaseHolder { .. })));
+    assert!(matches!(store.heartbeat_lease("a", "w1", 1, 50, 101), Err(WorkflowError::NotLeaseHolder { .. })));
+    // Stale attempt 1 from the same agent id (w2) is also rejected.
+    assert!(matches!(store.complete_task("a", "w2", 1, &json!(9), 101), Err(WorkflowError::NotLeaseHolder { .. })));
+    store.complete_task("a", "w2", 2, &json!(2), 102).unwrap();
 }
 
 #[test]
@@ -98,12 +103,12 @@ fn heartbeat_extends_lease_and_never_shortens_it() {
     let store = SqliteTaskQueueStore::open_in_memory().unwrap();
     store.enqueue_plan(&dag("p", &[("a", &[], 0)]), 0).unwrap();
     store.claim_next_ready("w1", 100, 0).unwrap().unwrap();
-    assert_eq!(store.heartbeat_lease("a", "w1", 500, 50).unwrap(), 550);
-    assert_eq!(store.heartbeat_lease("a", "w1", 10, 60).unwrap(), 550);
+    assert_eq!(store.heartbeat_lease("a", "w1", 1, 500, 50).unwrap(), 550);
+    assert_eq!(store.heartbeat_lease("a", "w1", 1, 10, 60).unwrap(), 550);
     assert!(store.claim_next_ready("w2", 100, 549).unwrap().is_none());
     assert!(store.claim_next_ready("w2", 100, 550).unwrap().is_some());
-    assert!(store.heartbeat_lease("a", "w1", 0, 551).is_err());
-    assert!(matches!(store.heartbeat_lease("missing", "w1", 5, 551), Err(WorkflowError::NotFound(_))));
+    assert!(store.heartbeat_lease("a", "w1", 1, 0, 551).is_err());
+    assert!(matches!(store.heartbeat_lease("missing", "w1", 1, 5, 551), Err(WorkflowError::NotFound(_))));
 }
 
 #[test]
@@ -111,10 +116,10 @@ fn fail_task_requeues_until_max_attempts_then_cancels_dependents() {
     let store = SqliteTaskQueueStore::open_in_memory().unwrap().with_max_attempts(2);
     store.enqueue_plan(&dag("p", &[("a", &[], 0), ("b", &["a"], 0), ("c", &["b"], 0)]), 0).unwrap();
     store.claim_next_ready("w1", 100, 1).unwrap().unwrap();
-    assert_eq!(store.fail_task("a", "w1", "boom", true, 2).unwrap(), TaskStatus::Pending);
+    assert_eq!(store.fail_task("a", "w1", 1, "boom", true, 2).unwrap(), TaskStatus::Pending);
     let again = store.claim_next_ready("w2", 100, 3).unwrap().unwrap();
     assert_eq!((again.task_id.as_str(), again.attempt), ("a", 2));
-    assert_eq!(store.fail_task("a", "w2", "boom again", true, 4).unwrap(), TaskStatus::Failed);
+    assert_eq!(store.fail_task("a", "w2", 2, "boom again", true, 4).unwrap(), TaskStatus::Failed);
     let a = store.get_task("a").unwrap().unwrap();
     assert_eq!(a.error_text.as_deref(), Some("boom again"));
     assert_eq!(store.get_task("b").unwrap().unwrap().status, TaskStatus::Cancelled);
@@ -130,7 +135,7 @@ fn non_retryable_failure_is_permanent_and_lease_expiry_on_last_attempt_fails_tas
     let store = SqliteTaskQueueStore::open_in_memory().unwrap().with_max_attempts(1);
     store.enqueue_plan(&dag("p", &[("a", &[], 0), ("b", &[], 0), ("c", &["b"], 0)]), 0).unwrap();
     store.claim_next_ready("w1", 10, 0).unwrap().unwrap(); // a
-    assert_eq!(store.fail_task("a", "w1", "fatal", false, 1).unwrap(), TaskStatus::Failed);
+    assert_eq!(store.fail_task("a", "w1", 1, "fatal", false, 1).unwrap(), TaskStatus::Failed);
     store.claim_next_ready("w1", 10, 2).unwrap().unwrap(); // b, then the worker dies
     assert!(store.claim_next_ready("w2", 10, 12).unwrap().is_none());
     assert_eq!(store.get_task("b").unwrap().unwrap().status, TaskStatus::Failed);
@@ -159,7 +164,7 @@ fn state_survives_reopening_the_database_file() {
         let store = SqliteTaskQueueStore::open(&path).unwrap();
         store.enqueue_plan(&dag("p", &[("a", &[], 0), ("b", &["a"], 0)]), 0).unwrap();
         store.claim_next_ready("w1", 100, 1).unwrap().unwrap();
-        store.complete_task("a", "w1", &json!({"k": "v"}), 2).unwrap();
+        store.complete_task("a", "w1", 1, &json!({"k": "v"}), 2).unwrap();
     }
     let store = SqliteTaskQueueStore::open(&path).unwrap();
     assert_eq!(store.get_task("a").unwrap().unwrap().status, TaskStatus::Completed);
@@ -169,7 +174,7 @@ fn state_survives_reopening_the_database_file() {
 fn drain(store: &dyn TaskQueueStore, worker: &str) -> Vec<String> {
     let mut claimed = Vec::new();
     while let Some(task) = store.claim_next_ready(worker, 60_000, 1_000).unwrap() {
-        store.complete_task(&task.task_id, worker, &json!(worker), 1_001).unwrap();
+        store.complete_task(&task.task_id, worker, task.attempt, &json!(worker), 1_001).unwrap();
         claimed.push(task.task_id);
     }
     claimed

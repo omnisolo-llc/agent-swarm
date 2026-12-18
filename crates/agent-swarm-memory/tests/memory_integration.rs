@@ -200,7 +200,7 @@ fn knowledge_base_enforces_32k_inline_boundary_and_secret_guard() {
         )
         .unwrap();
     assert_eq!(rep.mode, KnowledgeMode::Inline);
-    let ctx = kb.retrieve_context("small", "anything", None, 3).unwrap();
+    let ctx = kb.retrieve_context("docs", "small", "anything", None, 3).unwrap();
     assert!(matches!(ctx, KnowledgeContext::Inline { byte_len, .. } if byte_len == INLINE_KNOWLEDGE_LIMIT_BYTES));
 
     let mut large = "General operational runbook paragraph.\n\n".repeat(900);
@@ -223,7 +223,7 @@ fn knowledge_base_enforces_32k_inline_boundary_and_secret_guard() {
         .unwrap();
     assert!(matches!(large_rep.mode, KnowledgeMode::Chunked { chunk_count } if chunk_count > 10));
 
-    match kb.retrieve_context("large", "bitemporal FTS5 latency", None, 3).unwrap() {
+    match kb.retrieve_context("docs", "large", "bitemporal FTS5 latency", None, 3).unwrap() {
         KnowledgeContext::Retrieved { passages, .. } => {
             assert!(!passages.is_empty());
             assert!(passages[0].text.contains("Bitemporal FTS5 compaction"));

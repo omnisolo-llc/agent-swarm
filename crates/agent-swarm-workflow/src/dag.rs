@@ -113,12 +113,18 @@ pub struct TaskDag {
     plan_id: String,
     graph: DiGraph<DagTaskSpec, ()>,
     index: HashMap<String, NodeIndex>,
+    pending_dependents: HashMap<String, Vec<NodeIndex>>,
 }
 
 impl TaskDag {
     /// Creates an empty DAG for `plan_id`.
     pub fn new(plan_id: impl Into<String>) -> Self {
-        Self { plan_id: plan_id.into(), graph: DiGraph::new(), index: HashMap::new() }
+        Self {
+            plan_id: plan_id.into(),
+            graph: DiGraph::new(),
+            index: HashMap::new(),
+            pending_dependents: HashMap::new(),
+        }
     }
 
     /// Plan id this DAG belongs to.
@@ -156,16 +162,18 @@ impl TaskDag {
             return self; // duplicate id: keep the first node indexed, validate() rejects.
         }
         self.index.insert(id.clone(), node);
-        for dep in &deps {
-            if let Some(&from) = self.index.get(dep) {
+        for dep in deps {
+            if let Some(&from) = self.index.get(&dep) {
                 self.graph.add_edge(from, node, ());
+            } else {
+                self.pending_dependents.entry(dep).or_default().push(node);
             }
         }
-        let dependents: Vec<NodeIndex> =
-            self.graph.node_indices().filter(|&n| n != node && self.graph[n].dependencies.contains(&id)).collect();
-        for to in dependents {
-            if self.graph.find_edge(node, to).is_none() {
-                self.graph.add_edge(node, to, ());
+        if let Some(dependents) = self.pending_dependents.remove(&id) {
+            for to in dependents {
+                if to != node && self.graph.find_edge(node, to).is_none() {
+                    self.graph.add_edge(node, to, ());
+                }
             }
         }
         self

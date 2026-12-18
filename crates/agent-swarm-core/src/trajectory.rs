@@ -381,6 +381,19 @@ pub fn project_trajectory(
                 entries.push(TrajectoryEntry::Message { seq: ev.seq, ts_ms: ev.ts_ms, text: buf });
             }
             SwarmEventKind::ToolCall { id, title, status: tc_status, kind, target } => {
+                let mut bound_text = |raw: &str| -> String {
+                    let mut out = String::new();
+                    if append_bounded_utf8(
+                        &mut out,
+                        raw,
+                        opts.max_entry_bytes,
+                        &mut total_text_bytes,
+                        opts.max_total_text_bytes,
+                    ) {
+                        summary.truncated = true;
+                    }
+                    out
+                };
                 if !id.is_empty() {
                     if let Some(&idx) = tool_index_by_id.get(id) {
                         if let Some(TrajectoryEntry::ToolCall {
@@ -392,7 +405,8 @@ pub fn project_trajectory(
                         }) = entries.get_mut(idx)
                         {
                             if !title.is_empty() {
-                                *cur_title = title.clone();
+                                let bounded_title = bound_text(title);
+                                *cur_title = bounded_title;
                                 push_unique_tool_name(&mut summary.tool_names, title);
                             }
                             if !tc_status.is_empty() {
@@ -401,8 +415,8 @@ pub fn project_trajectory(
                             if kind.is_some() {
                                 *cur_kind = kind.clone();
                             }
-                            if target.is_some() {
-                                *cur_target = target.clone();
+                            if let Some(t) = target.as_deref() {
+                                *cur_target = Some(bound_text(t));
                             }
                         }
                         continue;
@@ -422,14 +436,16 @@ pub fn project_trajectory(
                 if !id.is_empty() {
                     tool_index_by_id.insert(id.clone(), idx);
                 }
+                let bounded_title = bound_text(title);
+                let bounded_target = target.as_deref().map(&mut bound_text);
                 entries.push(TrajectoryEntry::ToolCall {
                     seq: ev.seq,
                     ts_ms: ev.ts_ms,
                     call_id: id.clone(),
-                    title: title.clone(),
+                    title: bounded_title,
                     status: tc_status.clone(),
                     tool_kind: kind.clone(),
-                    target: target.clone(),
+                    target: bounded_target,
                     permission,
                     output_preview: None,
                     output_full: None,
@@ -452,11 +468,22 @@ pub fn project_trajectory(
                     summary.truncated = true;
                     continue;
                 }
+                let raw = format!("{tool}: {decision}");
+                let mut detail = String::new();
+                if append_bounded_utf8(
+                    &mut detail,
+                    &raw,
+                    opts.max_entry_bytes,
+                    &mut total_text_bytes,
+                    opts.max_total_text_bytes,
+                ) {
+                    summary.truncated = true;
+                }
                 entries.push(TrajectoryEntry::Lifecycle {
                     seq: ev.seq,
                     ts_ms: ev.ts_ms,
                     event: "permission_decision".to_owned(),
-                    detail: format!("{tool}: {decision}"),
+                    detail,
                 });
             }
             SwarmEventKind::Queued { position } => {
@@ -464,11 +491,22 @@ pub fn project_trajectory(
                     status = "queued".to_owned();
                 }
                 if entries.len() < opts.max_entries {
+                    let raw = format!("Queued at position {position}");
+                    let mut detail = String::new();
+                    if append_bounded_utf8(
+                        &mut detail,
+                        &raw,
+                        opts.max_entry_bytes,
+                        &mut total_text_bytes,
+                        opts.max_total_text_bytes,
+                    ) {
+                        summary.truncated = true;
+                    }
                     entries.push(TrajectoryEntry::Lifecycle {
                         seq: ev.seq,
                         ts_ms: ev.ts_ms,
                         event: "queued".to_owned(),
-                        detail: format!("Queued at position {position}"),
+                        detail,
                     });
                 } else {
                     summary.truncated = true;
@@ -483,14 +521,23 @@ pub fn project_trajectory(
                     status = "running".to_owned();
                 }
                 if entries.len() < opts.max_entries {
+                    let raw =
+                        format!("Routed to slot {} ({h_label}, tier {t_label}, policy {policy})", slot_id.as_str());
+                    let mut detail = String::new();
+                    if append_bounded_utf8(
+                        &mut detail,
+                        &raw,
+                        opts.max_entry_bytes,
+                        &mut total_text_bytes,
+                        opts.max_total_text_bytes,
+                    ) {
+                        summary.truncated = true;
+                    }
                     entries.push(TrajectoryEntry::Lifecycle {
                         seq: ev.seq,
                         ts_ms: ev.ts_ms,
                         event: "routed".to_owned(),
-                        detail: format!(
-                            "Routed to slot {} ({h_label}, tier {t_label}, policy {policy})",
-                            slot_id.as_str()
-                        ),
+                        detail,
                     });
                 } else {
                     summary.truncated = true;
@@ -499,15 +546,26 @@ pub fn project_trajectory(
             SwarmEventKind::SessionStarted { session_id: sid, reused } => {
                 session_id = Some(sid.as_str().to_owned());
                 if entries.len() < opts.max_entries {
+                    let raw = if *reused {
+                        format!("Reused session {}", sid.as_str())
+                    } else {
+                        format!("Started session {}", sid.as_str())
+                    };
+                    let mut detail = String::new();
+                    if append_bounded_utf8(
+                        &mut detail,
+                        &raw,
+                        opts.max_entry_bytes,
+                        &mut total_text_bytes,
+                        opts.max_total_text_bytes,
+                    ) {
+                        summary.truncated = true;
+                    }
                     entries.push(TrajectoryEntry::Lifecycle {
                         seq: ev.seq,
                         ts_ms: ev.ts_ms,
                         event: "session_started".to_owned(),
-                        detail: if *reused {
-                            format!("Reused session {}", sid.as_str())
-                        } else {
-                            format!("Started session {}", sid.as_str())
-                        },
+                        detail,
                     });
                 } else {
                     summary.truncated = true;
@@ -515,11 +573,22 @@ pub fn project_trajectory(
             }
             SwarmEventKind::QuotaRotated { from_slot, to_slot, reason } => {
                 if entries.len() < opts.max_entries {
+                    let raw = format!("{from_slot} -> {to_slot}: {reason}");
+                    let mut detail = String::new();
+                    if append_bounded_utf8(
+                        &mut detail,
+                        &raw,
+                        opts.max_entry_bytes,
+                        &mut total_text_bytes,
+                        opts.max_total_text_bytes,
+                    ) {
+                        summary.truncated = true;
+                    }
                     entries.push(TrajectoryEntry::Lifecycle {
                         seq: ev.seq,
                         ts_ms: ev.ts_ms,
                         event: "quota_rotated".to_owned(),
-                        detail: format!("{from_slot} -> {to_slot}: {reason}"),
+                        detail,
                     });
                 } else {
                     summary.truncated = true;
@@ -530,11 +599,22 @@ pub fn project_trajectory(
                 let to_l = serde_enum_label(to);
                 summary.harness = Some(to_l.clone());
                 if entries.len() < opts.max_entries {
+                    let raw = format!("{from_l} -> {to_l}: {reason}");
+                    let mut detail = String::new();
+                    if append_bounded_utf8(
+                        &mut detail,
+                        &raw,
+                        opts.max_entry_bytes,
+                        &mut total_text_bytes,
+                        opts.max_total_text_bytes,
+                    ) {
+                        summary.truncated = true;
+                    }
                     entries.push(TrajectoryEntry::Lifecycle {
                         seq: ev.seq,
                         ts_ms: ev.ts_ms,
                         event: "harness_fallback".to_owned(),
-                        detail: format!("{from_l} -> {to_l}: {reason}"),
+                        detail,
                     });
                 } else {
                     summary.truncated = true;
@@ -542,8 +622,17 @@ pub fn project_trajectory(
             }
             SwarmEventKind::CapsuleImported { report } => {
                 if entries.len() < opts.max_entries {
-                    let detail =
-                        serde_json::to_string(report).unwrap_or_else(|_| "Session capsule imported".to_owned());
+                    let raw = serde_json::to_string(report).unwrap_or_else(|_| "Session capsule imported".to_owned());
+                    let mut detail = String::new();
+                    if append_bounded_utf8(
+                        &mut detail,
+                        &raw,
+                        opts.max_entry_bytes,
+                        &mut total_text_bytes,
+                        opts.max_total_text_bytes,
+                    ) {
+                        summary.truncated = true;
+                    }
                     entries.push(TrajectoryEntry::Lifecycle {
                         seq: ev.seq,
                         ts_ms: ev.ts_ms,
@@ -560,11 +649,21 @@ pub fn project_trajectory(
                     summary.has_buffer_gap = true;
                 }
                 if entries.len() < opts.max_entries {
+                    let mut bounded_msg = String::new();
+                    if append_bounded_utf8(
+                        &mut bounded_msg,
+                        message,
+                        opts.max_entry_bytes,
+                        &mut total_text_bytes,
+                        opts.max_total_text_bytes,
+                    ) {
+                        summary.truncated = true;
+                    }
                     entries.push(TrajectoryEntry::Log {
                         seq: ev.seq,
                         ts_ms: ev.ts_ms,
                         level: level.clone(),
-                        message: message.clone(),
+                        message: bounded_msg,
                         is_gap_warning,
                     });
                 } else {
@@ -577,22 +676,43 @@ pub fn project_trajectory(
                 finished_at_ms = Some(ev.ts_ms);
                 if let Some(err_msg) = error.as_deref().filter(|s| !s.is_empty()) {
                     if entries.len() < opts.max_entries {
+                        let mut bounded_err = String::new();
+                        if append_bounded_utf8(
+                            &mut bounded_err,
+                            err_msg,
+                            opts.max_entry_bytes,
+                            &mut total_text_bytes,
+                            opts.max_total_text_bytes,
+                        ) {
+                            summary.truncated = true;
+                        }
                         entries.push(TrajectoryEntry::Error {
                             seq: ev.seq,
                             ts_ms: ev.ts_ms,
                             code: Some(fin_label.to_owned()),
-                            message: err_msg.to_owned(),
+                            message: bounded_err,
                         });
                     } else {
                         summary.truncated = true;
                     }
                 }
                 if entries.len() < opts.max_entries {
+                    let raw = format!("Task finished with status {fin_label}");
+                    let mut detail = String::new();
+                    if append_bounded_utf8(
+                        &mut detail,
+                        &raw,
+                        opts.max_entry_bytes,
+                        &mut total_text_bytes,
+                        opts.max_total_text_bytes,
+                    ) {
+                        summary.truncated = true;
+                    }
                     entries.push(TrajectoryEntry::Lifecycle {
                         seq: ev.seq,
                         ts_ms: ev.ts_ms,
                         event: "finished".to_owned(),
-                        detail: format!("Task finished with status {fin_label}"),
+                        detail,
                     });
                 } else {
                     summary.truncated = true;
@@ -607,11 +727,22 @@ pub fn project_trajectory(
         orphans.sort_by_key(|p| p.seq);
         for perm in orphans {
             if entries.len() < opts.max_entries {
+                let raw = format!("{}: {}", perm.tool, perm.decision);
+                let mut detail = String::new();
+                if append_bounded_utf8(
+                    &mut detail,
+                    &raw,
+                    opts.max_entry_bytes,
+                    &mut total_text_bytes,
+                    opts.max_total_text_bytes,
+                ) {
+                    summary.truncated = true;
+                }
                 entries.push(TrajectoryEntry::Lifecycle {
                     seq: perm.seq,
                     ts_ms: last_ts,
                     event: "permission_decision".to_owned(),
-                    detail: format!("{}: {}", perm.tool, perm.decision),
+                    detail,
                 });
             } else {
                 summary.truncated = true;
@@ -639,32 +770,50 @@ pub fn project_trajectory(
         // Eviction fallback: synthesize final message from TaskResult.output if chunks were dropped.
         let has_message =
             entries.iter().any(|e| matches!(e, TrajectoryEntry::Message { text, .. } if !text.trim().is_empty()));
-        if !has_message && !res.output.trim().is_empty() && entries.len() < opts.max_entries {
-            let mut buf = String::new();
-            if append_bounded_utf8(
-                &mut buf,
-                &res.output,
-                opts.max_entry_bytes,
-                &mut total_text_bytes,
-                opts.max_total_text_bytes,
-            ) {
+        if !has_message && !res.output.trim().is_empty() {
+            if entries.len() < opts.max_entries {
+                let mut buf = String::new();
+                if append_bounded_utf8(
+                    &mut buf,
+                    &res.output,
+                    opts.max_entry_bytes,
+                    &mut total_text_bytes,
+                    opts.max_total_text_bytes,
+                ) {
+                    summary.truncated = true;
+                }
+                entries.push(TrajectoryEntry::Message {
+                    seq: last_seq.saturating_add(1),
+                    ts_ms: finished_at_ms.unwrap_or(last_ts),
+                    text: buf,
+                });
+            } else {
                 summary.truncated = true;
             }
-            entries.push(TrajectoryEntry::Message {
-                seq: last_seq.saturating_add(1),
-                ts_ms: finished_at_ms.unwrap_or(last_ts),
-                text: buf,
-            });
         }
         if let Some(err_msg) = res.error.as_deref().filter(|s| !s.is_empty()) {
             let has_err = entries.iter().any(|e| matches!(e, TrajectoryEntry::Error { .. }));
-            if !has_err && entries.len() < opts.max_entries {
-                entries.push(TrajectoryEntry::Error {
-                    seq: last_seq.saturating_add(2),
-                    ts_ms: finished_at_ms.unwrap_or(last_ts),
-                    code: Some(task_status_label(res.status).to_owned()),
-                    message: err_msg.to_owned(),
-                });
+            if !has_err {
+                if entries.len() < opts.max_entries {
+                    let mut bounded_err = String::new();
+                    if append_bounded_utf8(
+                        &mut bounded_err,
+                        err_msg,
+                        opts.max_entry_bytes,
+                        &mut total_text_bytes,
+                        opts.max_total_text_bytes,
+                    ) {
+                        summary.truncated = true;
+                    }
+                    entries.push(TrajectoryEntry::Error {
+                        seq: last_seq.saturating_add(2),
+                        ts_ms: finished_at_ms.unwrap_or(last_ts),
+                        code: Some(task_status_label(res.status).to_owned()),
+                        message: bounded_err,
+                    });
+                } else {
+                    summary.truncated = true;
+                }
             }
         }
     } else if saw_usage {
@@ -804,12 +953,15 @@ mod tests {
             tool_names: vec!["quote_lookup".into()],
             web_searches_count: 0,
         };
-        let opts = TrajectoryProjectionOptions { max_entries: 100, max_entry_bytes: 12, max_total_text_bytes: 12 };
+        // Log entry ("event_buffer_gap: ...") and synthesized Message both share max_total_text_bytes (12 + 12).
+        let opts = TrajectoryProjectionOptions { max_entries: 100, max_entry_bytes: 12, max_total_text_bytes: 24 };
         let doc = project_trajectory(&events, Some(&res), opts);
         assert!(doc.summary.has_buffer_gap);
         assert!(doc.summary.truncated);
         assert_eq!(doc.summary.tool_calls_count, 2);
-        assert!(matches!(&doc.entries[0], TrajectoryEntry::Log { is_gap_warning: true, .. }));
+        assert!(
+            matches!(&doc.entries[0], TrajectoryEntry::Log { is_gap_warning: true, message, .. } if message.len() == 12)
+        );
         assert!(matches!(&doc.entries[1], TrajectoryEntry::Message { text, .. } if text == "Final synthe"));
     }
 }

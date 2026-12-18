@@ -146,10 +146,37 @@ impl SessionCapsule {
         let footer = "[end of capsule] Continue from here.\n";
         let mut budget = max_envelope_bytes.saturating_sub(header.len() + footer.len());
         let mut kept: Vec<String> = Vec::new();
-        let summary_block = self.summary.as_ref().map(|s| format!("<summary>\n{s}\n</summary>\n"));
-        if let Some(block) = &summary_block {
-            budget = budget.saturating_sub(block.len());
-        }
+        let mut summary_truncated = false;
+        let summary_block = if let Some(s) = self.summary.as_ref() {
+            const PREFIX: &str = "<summary>\n";
+            const SUFFIX: &str = "\n</summary>\n";
+            let overhead = PREFIX.len() + SUFFIX.len();
+            if budget <= overhead {
+                summary_truncated = !s.is_empty();
+                None
+            } else {
+                let avail = budget - overhead;
+                let text = if s.len() <= avail {
+                    s.as_str()
+                } else {
+                    summary_truncated = true;
+                    let mut cut = avail;
+                    while cut > 0 && !s.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    &s[..cut]
+                };
+                if text.is_empty() && !s.is_empty() {
+                    None
+                } else {
+                    let block = format!("{PREFIX}{text}{SUFFIX}");
+                    budget = budget.saturating_sub(block.len());
+                    Some(block)
+                }
+            }
+        } else {
+            None
+        };
         for turn in self.turns.iter().rev() {
             let role = match turn.role {
                 TurnRole::System => "system",
@@ -180,6 +207,9 @@ impl SessionCapsule {
         let mut notes = Vec::new();
         if &self.source_harness != target {
             notes.push(format!("cross-harness handoff {} -> {}", self.source_harness, target));
+        }
+        if summary_truncated {
+            notes.push("summary truncated to fit envelope budget".into());
         }
         if dropped > 0 {
             notes.push(format!("{dropped} oldest turn(s) dropped to fit envelope budget"));

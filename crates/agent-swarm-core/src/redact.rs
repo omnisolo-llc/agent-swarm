@@ -7,11 +7,20 @@ use std::fmt;
 /// Sentinel line marking the end of stdin-delivered environment variables.
 pub const GUEST_ENV_END: &str = "__SWARM_ENV_END__";
 
+/// Internal shell variable names reserved by [`POSIX_ENV_EXEC`].
+pub const RESERVED_GUEST_ENV_KEYS: &[&str] = &["_ok", "_l", "_k", "_v"];
+
+/// Return `true` if `key` is reserved for internal use by [`POSIX_ENV_EXEC`].
+#[must_use]
+pub fn is_reserved_guest_env_key(key: &str) -> bool {
+    RESERVED_GUEST_ENV_KEYS.contains(&key)
+}
+
 /// POSIX `/bin/sh -c` preamble that reads `KEY=ESCAPED` lines from stdin until
 /// [`GUEST_ENV_END`], exports them without exposing secret values on `argv`,
-/// fails closed if the sentinel is absent, cleans temporary shell variables,
-/// `cd`s to `$0`, and `exec`s `"$@"`.
-pub const POSIX_ENV_EXEC: &str = "_ok=0; while IFS= read -r _l; do if [ \"$_l\" = \"__SWARM_ENV_END__\" ]; then _ok=1; break; fi; _k=${_l%%=*}; _v=$(printf '%bx' \"${_l#*=}\"); _v=${_v%x}; export \"$_k=$_v\"; done; unset _l _k _v; [ \"$_ok\" = 1 ] && unset _ok && cd -- \"$0\" && exec \"$@\"";
+/// fails closed if the sentinel is absent or `$1` begins with `-`, cleans
+/// temporary shell variables, `cd`s to `$0`, and `exec`s `"$@"`.
+pub const POSIX_ENV_EXEC: &str = "unset _ok _l _k _v; _ok=0; while IFS= read -r _l; do if [ \"$_l\" = \"__SWARM_ENV_END__\" ]; then _ok=1; break; fi; _k=${_l%%=*}; case \"$_k\" in _ok|_l|_k|_v) continue ;; esac; _v=$(printf '%bx' \"${_l#*=}\"); _v=${_v%x}; export \"$_k=$_v\"; done; unset _l _k _v; [ \"$_ok\" = 1 ] && unset _ok && case \"${1:-}\" in \"\"|-*) exit 126 ;; esac && cd -- \"$0\" && exec \"$@\"";
 
 /// [`fmt::Debug`] adapter for `BTreeMap<String, String>` that prints keys and
 /// `<redacted>` placeholders while never exposing values.
@@ -106,8 +115,8 @@ pub fn is_valid_posix_env_key(key: &str) -> bool {
 pub fn encode_guest_env_stdin(vars: &BTreeMap<String, String>) -> Result<Vec<u8>> {
     let mut out = String::new();
     for (k, v) in vars {
-        if !is_valid_posix_env_key(k) {
-            return Err(SwarmError::InvalidRequest(format!("invalid environment variable name `{k}`")));
+        if !is_valid_posix_env_key(k) || is_reserved_guest_env_key(k) {
+            return Err(SwarmError::InvalidRequest(format!("invalid or reserved environment variable name `{k}`")));
         }
         if v.contains('\0') {
             return Err(SwarmError::InvalidRequest(format!("null byte not allowed in environment variable `{k}`")));

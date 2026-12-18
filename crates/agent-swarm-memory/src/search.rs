@@ -27,32 +27,76 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f64> {
     (na > f64::EPSILON && nb > f64::EPSILON).then(|| (dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0))
 }
 
+const MAX_FTS5_QUERY_TOKENS: usize = 64;
+
 pub(crate) fn sanitize_fts5_query(raw: &str) -> Option<String> {
     let toks: Vec<String> = raw
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|t| !t.is_empty())
+        .take(MAX_FTS5_QUERY_TOKENS)
         .map(|t| format!("\"{t}\""))
         .collect();
     (!toks.is_empty()).then(|| toks.join(" OR "))
 }
 
 pub(crate) fn normalize_bm25(raw_bm25: f64) -> f64 {
+    if !raw_bm25.is_finite() {
+        return 0.0;
+    }
     let rel = (-raw_bm25).max(0.0);
     rel / (1.0 + rel)
+}
+
+pub(crate) fn ts_to_i64(label: &str, value: u64) -> Result<i64> {
+    i64::try_from(value).map_err(|_| SwarmError::InvalidRequest(format!("{label} exceeds i64::MAX ({value})")))
+}
+
+pub(crate) fn validate_embedding(embedding: &[f32]) -> Result<()> {
+    if embedding.iter().any(|v| !v.is_finite()) {
+        return Err(SwarmError::InvalidRequest("embedding contains non-finite float value".into()));
+    }
+    Ok(())
 }
 
 fn map_sql_err(err: rusqlite::Error) -> SwarmError {
     SwarmError::Io(std::io::Error::other(format!("memory sqlite error: {err}")))
 }
 
+#[derive(Debug)]
+struct ScoredId {
+    score: f64,
+    id: String,
+}
+
+impl PartialEq for ScoredId {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.to_bits() == other.score.to_bits() && self.id == other.id
+    }
+}
+impl Eq for ScoredId {}
+impl PartialOrd for ScoredId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ScoredId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Reversed for min-heap eviction of the lowest score.
+        other.score.total_cmp(&self.score).then_with(|| other.id.cmp(&self.id))
+    }
+}
+
 pub(crate) fn search_records_locked(conn: &Connection, query: &MemorySearchQuery) -> Result<Vec<MemorySearchHit>> {
     let limit = query.limit.clamp(1, 200);
-    let weight = f64::from(query.vector_weight.clamp(0.0, 1.0));
+    let weight = if query.vector_weight.is_finite() { f64::from(query.vector_weight.clamp(0.0, 1.0)) } else { 0.0 };
     let mut bm25_by_id: HashMap<String, f64> = HashMap::new();
+    let mut cosine_by_id: HashMap<String, f64> = HashMap::new();
     let mut records_by_id: HashMap<String, MemoryRecord> = HashMap::new();
-    let as_of = query.as_of_ms.map(|v| v as i64);
+    let as_of = query.as_of_ms.map(|v| ts_to_i64("as_of_ms", v)).transpose()?;
+    let fts_query = sanitize_fts5_query(&query.text);
+    let has_fts = fts_query.is_some();
 
-    if let Some(fts_query) = sanitize_fts5_query(&query.text) {
+    if let Some(ref fts_q) = fts_query {
         let mut stmt = conn
             .prepare(
                 "SELECT r.memory_id,r.namespace,r.scope,r.key,r.version,r.title,r.content,r.content_hash,\
@@ -65,7 +109,7 @@ pub(crate) fn search_records_locked(conn: &Connection, query: &MemorySearchQuery
             )
             .map_err(map_sql_err)?;
         let rows = stmt
-            .query_map(params![fts_query, query.namespace.as_deref(), as_of, (limit * 4) as i64], |r| {
+            .query_map(params![fts_q, query.namespace.as_deref(), as_of, (limit * 4) as i64], |r| {
                 Ok((row_to_record(r)?, r.get::<_, f64>(15)?))
             })
             .map_err(map_sql_err)?;
@@ -77,6 +121,7 @@ pub(crate) fn search_records_locked(conn: &Connection, query: &MemorySearchQuery
     }
 
     if let Some(ref qvec) = query.query_embedding {
+        validate_embedding(qvec)?;
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {RECORD_COLS} FROM memory_records WHERE embedding_json IS NOT NULL \
@@ -84,11 +129,36 @@ pub(crate) fn search_records_locked(conn: &Connection, query: &MemorySearchQuery
                  OR (?2 IS NOT NULL AND valid_from_ms<=?2 AND (valid_until_ms IS NULL OR valid_until_ms>?2)))"
             ))
             .map_err(map_sql_err)?;
+        let cap = limit * 4;
+        let mut heap: std::collections::BinaryHeap<ScoredId> = std::collections::BinaryHeap::with_capacity(cap + 1);
+        let mut vec_candidates: HashMap<String, MemoryRecord> = HashMap::new();
         for item in stmt.query_map(params![query.namespace.as_deref(), as_of], row_to_record).map_err(map_sql_err)? {
             let rec = item.map_err(map_sql_err)?;
-            if rec.embedding.as_deref().and_then(|e| cosine_similarity(qvec, e)).is_some() {
-                records_by_id.entry(rec.memory_id.clone()).or_insert(rec);
+            let Some(cos) = rec.embedding.as_deref().and_then(|e| cosine_similarity(qvec, e)) else { continue };
+            if records_by_id.contains_key(&rec.memory_id) {
+                cosine_by_id.insert(rec.memory_id.clone(), cos);
+                continue;
             }
+            if heap.len() < cap {
+                let id = rec.memory_id.clone();
+                cosine_by_id.insert(id.clone(), cos);
+                vec_candidates.insert(id.clone(), rec);
+                heap.push(ScoredId { score: cos, id });
+            } else if heap.peek().is_some_and(|top| cos > top.score) {
+                if let Some(evicted) = heap.pop() {
+                    if !records_by_id.contains_key(&evicted.id) {
+                        vec_candidates.remove(&evicted.id);
+                        cosine_by_id.remove(&evicted.id);
+                    }
+                }
+                let id = rec.memory_id.clone();
+                cosine_by_id.insert(id.clone(), cos);
+                vec_candidates.insert(id.clone(), rec);
+                heap.push(ScoredId { score: cos, id });
+            }
+        }
+        for (id, rec) in vec_candidates {
+            records_by_id.entry(id).or_insert(rec);
         }
     }
 
@@ -96,14 +166,14 @@ pub(crate) fn search_records_locked(conn: &Connection, query: &MemorySearchQuery
         .into_values()
         .map(|rec| {
             let bm25_score = bm25_by_id.get(&rec.memory_id).copied().unwrap_or(0.0);
-            let cosine_score = query
-                .query_embedding
-                .as_deref()
-                .and_then(|q| rec.embedding.as_deref().and_then(|e| cosine_similarity(q, e)));
+            let cosine_score = cosine_by_id.get(&rec.memory_id).copied().or_else(|| {
+                query
+                    .query_embedding
+                    .as_deref()
+                    .and_then(|q| rec.embedding.as_deref().and_then(|e| cosine_similarity(q, e)))
+            });
             let hybrid_score = match cosine_score {
-                Some(cos) if !query.text.trim().is_empty() => {
-                    (1.0 - weight) * bm25_score + weight * ((cos + 1.0) * 0.5)
-                }
+                Some(cos) if has_fts => (1.0 - weight) * bm25_score + weight * ((cos + 1.0) * 0.5),
                 Some(cos) => (cos + 1.0) * 0.5,
                 None => bm25_score,
             };

@@ -337,11 +337,21 @@ pub struct WsTicketRequest {
 }
 
 /// Single-use signed WebSocket ticket minted by `POST /v1/rooms/:roomId/ws-ticket`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WsTicketResponse {
     pub ticket: String,
     pub expires_at_utc: String,
     pub ws_path: String,
+}
+
+impl std::fmt::Debug for WsTicketResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsTicketResponse")
+            .field("ticket", &"[REDACTED]")
+            .field("expires_at_utc", &self.expires_at_utc)
+            .field("ws_path", &crate::ws::redact_ticket_text(&self.ws_path))
+            .finish()
+    }
 }
 
 /// Terminal outcome returned by [`crate::AgentRoomClient::wait_for_resolution`].

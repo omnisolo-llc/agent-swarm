@@ -2,7 +2,7 @@
 //! planning (`Planner` / `Executor` / `Reviewer`), live multi-plan quota
 //! updates, and reset-time prewarm / recovery-probe ticks.
 
-use crate::AppState;
+use crate::{ApiError, CallerScope, ServerState, api_err_from_swarm};
 use agent_swarm_core::now_ms;
 use agent_swarm_orchestrator::{OrchestratorPipelinePlan, WorkflowRole};
 use agent_swarm_quota::{
@@ -10,7 +10,8 @@ use agent_swarm_quota::{
     ScheduledQuotaAction, TierFallbackDirection, TierRoutingStrategy, TierSelectionDecision,
 };
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Extension, State};
+use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -46,6 +47,7 @@ pub struct TieredCatalogEntry {
 
 /// Request body for `POST /v1/models/select`.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SelectModelRequest {
     /// Explicit tier (`l1`..`l4`). Ignored when `role` is provided.
     #[serde(default)]
@@ -62,18 +64,19 @@ pub struct SelectModelRequest {
     /// Optional model family to avoid (e.g. cross-family review diversity).
     #[serde(default)]
     pub avoid_family: Option<String>,
-    /// Optional explicit epoch ms timestamp (defaults to current server clock).
+    /// Ignored on server routes (always uses server wall clock); retained for wire compatibility.
     #[serde(default)]
     pub now_ms: Option<u64>,
 }
 
 /// Request body for `POST /v1/models/plan-workflow`.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanWorkflowRequest {
     /// Number of parallel execution subtasks to assign (`default = 1`).
     #[serde(default = "default_one")]
     pub executor_count: usize,
-    /// Optional explicit epoch ms timestamp (defaults to current server clock).
+    /// Ignored on server routes (always uses server wall clock); retained for wire compatibility.
     #[serde(default)]
     pub now_ms: Option<u64>,
 }
@@ -84,18 +87,20 @@ fn default_one() -> usize {
 
 /// Request body for `POST /v1/models/buckets`.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateBucketsRequest {
     /// Full replacement list of live plan quota buckets.
     pub buckets: Vec<PlanQuotaBucket>,
-    /// Optional explicit epoch ms timestamp for the returned utilization summary.
+    /// Ignored on mutating routes (always uses server wall clock).
     #[serde(default)]
     pub now_ms: Option<u64>,
 }
 
 /// Request body for `POST /v1/quota/scheduler/tick`.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchedulerTickRequest {
-    /// Optional explicit epoch ms timestamp (defaults to current server clock).
+    /// Ignored on mutating routes (always uses server wall clock).
     #[serde(default)]
     pub now_ms: Option<u64>,
 }
@@ -111,6 +116,7 @@ pub struct SchedulerActionsResponse {
 
 /// Request body for `POST /v1/quota/scheduler/probe-result`.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecordProbeResultRequest {
     /// Plan identifier.
     pub plan_id: String,
@@ -118,9 +124,21 @@ pub struct RecordProbeResultRequest {
     pub bucket_id: String,
     /// Evaluated probe result (`quota_available`, `still_exhausted`, `transient_probe_error`).
     pub evaluation: ProbeEvaluation,
-    /// Optional explicit epoch ms timestamp.
+    /// Ignored on mutating routes (always uses server wall clock).
     #[serde(default)]
     pub now_ms: Option<u64>,
+}
+
+fn require_admin(caller: &CallerScope) -> Result<(), ApiError> {
+    if matches!(caller, CallerScope::Admin) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "operator admin credential is required for global tiering/scheduler mutations",
+        ))
+    }
 }
 
 fn format_tiers(catalog: &ModelCatalog, basis: ModelCostBasis) -> BTreeMap<ModelTier, Vec<TieredCatalogEntry>> {
@@ -144,7 +162,7 @@ fn format_tiers(catalog: &ModelCatalog, basis: ModelCostBasis) -> BTreeMap<Model
         .collect()
 }
 
-pub(crate) async fn get_model_tiers(State(state): State<AppState>) -> Json<ModelTiersResponse> {
+pub(crate) async fn get_model_tiers(State(state): State<ServerState>) -> Json<ModelTiersResponse> {
     let disp = state.orchestrator.tiered_dispatcher();
     let catalog = disp.catalog();
     let cfg = disp.config();
@@ -158,11 +176,11 @@ pub(crate) async fn get_model_tiers(State(state): State<AppState>) -> Json<Model
 }
 
 pub(crate) async fn select_model(
-    State(state): State<AppState>,
+    State(state): State<ServerState>,
     Json(req): Json<SelectModelRequest>,
 ) -> Json<TierSelectionDecision> {
     let disp = state.orchestrator.tiered_dispatcher();
-    let ts = req.now_ms.unwrap_or_else(now_ms);
+    let ts = now_ms();
     let decision = if let Some(role) = req.role {
         disp.select_for_role(role, req.avoid_family, ts)
     } else {
@@ -173,40 +191,45 @@ pub(crate) async fn select_model(
 }
 
 pub(crate) async fn plan_workflow(
-    State(state): State<AppState>,
+    State(state): State<ServerState>,
     Json(req): Json<PlanWorkflowRequest>,
 ) -> Json<OrchestratorPipelinePlan> {
     let disp = state.orchestrator.tiered_dispatcher();
-    let ts = req.now_ms.unwrap_or_else(now_ms);
+    let ts = now_ms();
     Json(disp.plan_workflow(req.executor_count.clamp(1, 64), ts))
 }
 
 pub(crate) async fn update_buckets(
-    State(state): State<AppState>,
+    State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     Json(req): Json<UpdateBucketsRequest>,
-) -> Json<PlanUtilizationSummary> {
+) -> Result<Json<PlanUtilizationSummary>, ApiError> {
+    require_admin(&caller)?;
     let disp = state.orchestrator.tiered_dispatcher();
-    let ts = req.now_ms.unwrap_or_else(now_ms);
-    disp.update_buckets(req.buckets);
-    Json(disp.utilization_report(ts))
+    disp.try_update_buckets(req.buckets).map_err(|e| api_err_from_swarm(&state.orchestrator, e))?;
+    Ok(Json(disp.utilization_report(now_ms())))
 }
 
 pub(crate) async fn scheduler_tick(
-    State(state): State<AppState>,
-    req: Option<Json<SchedulerTickRequest>>,
-) -> Json<SchedulerActionsResponse> {
+    State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
+    _req: Option<Json<SchedulerTickRequest>>,
+) -> Result<Json<SchedulerActionsResponse>, ApiError> {
+    require_admin(&caller)?;
     let disp = state.orchestrator.tiered_dispatcher();
-    let ts = req.and_then(|j| j.0.now_ms).unwrap_or_else(now_ms);
+    let ts = now_ms();
     let actions = disp.tick_scheduler(ts);
-    Json(SchedulerActionsResponse { evaluated_at_ms: ts, actions })
+    Ok(Json(SchedulerActionsResponse { evaluated_at_ms: ts, actions }))
 }
 
 pub(crate) async fn record_probe_result(
-    State(state): State<AppState>,
+    State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     Json(req): Json<RecordProbeResultRequest>,
-) -> Json<SchedulerActionsResponse> {
+) -> Result<Json<SchedulerActionsResponse>, ApiError> {
+    require_admin(&caller)?;
     let disp = state.orchestrator.tiered_dispatcher();
-    let ts = req.now_ms.unwrap_or_else(now_ms);
+    let ts = now_ms();
     let actions = disp.record_probe_result(&req.plan_id, &req.bucket_id, req.evaluation, ts);
-    Json(SchedulerActionsResponse { evaluated_at_ms: ts, actions })
+    Ok(Json(SchedulerActionsResponse { evaluated_at_ms: ts, actions }))
 }

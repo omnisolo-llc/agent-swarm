@@ -99,8 +99,21 @@ async fn spawn_upstream() -> (SocketAddr, Arc<UpstreamState>) {
 #[tokio::test]
 async fn mcp_proxy_forwards_post_delete_strips_untrusted_headers_blocks_abuse_and_tears_down() {
     let (up_addr, up_state) = spawn_upstream().await;
-    let hub = McpProxyHub::bind_in_runtime().await.unwrap();
+    let default_hub = McpProxyHub::bind_in_runtime().await.unwrap();
+    let (blocked_urls, _blocked_guard) = default_hub
+        .register_routes(
+            &SessionId::new("ses-ssrf"),
+            &[("docs".into(), format!("http://{up_addr}/mcp/v1"), BTreeMap::new())],
+        )
+        .unwrap();
     let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().build().unwrap();
+    let ssrf_resp = client.post(&blocked_urls["docs"]).body("{}").send().await.unwrap();
+    assert_eq!(ssrf_resp.status(), 403, "default McpProxyHub must block loopback SSRF");
+    default_hub.shutdown();
+
+    let mut policy = agent_swarm_sandbox::EgressPolicy::with_defaults();
+    policy.allow_private = vec!["127.0.0.1/32".parse().unwrap()];
+    let hub = McpProxyHub::bind_in_runtime_with_policy(policy).await.unwrap();
 
     let mut pinned = BTreeMap::new();
     pinned.insert("Authorization".into(), "Bearer super-secret-upstream-token".into());
@@ -423,6 +436,10 @@ for raw in sys.stdin:
         allowed_mcp_url_prefixes: vec![format!("http://{up_addr}/allowed")],
         permission_mode: PermissionMode::ReadOnlyAndMcp,
         additional_dirs: vec!["/extra/ro-shared".into()],
+        sentinel: agent_swarm_orchestrator::OrchestratorSentinelConfig {
+            allow_private_for_tests: vec!["127.0.0.1/32".parse().unwrap()],
+            ..Default::default()
+        },
         default_task_timeout_ms: 15_000,
         ..OrchestratorConfig::default()
     };

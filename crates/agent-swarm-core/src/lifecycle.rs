@@ -73,7 +73,7 @@ pub fn check_recovery_safety(input: &RecoveryPreFlightInput) -> Result<(), Vec<S
                 .push(SafetyGuardViolation::PendingInteractiveApproval { approval_id: approval_id.trim().to_owned() });
         }
     }
-    if input.max_recovery_attempts > 0 && input.prior_recovery_attempts >= input.max_recovery_attempts {
+    if input.prior_recovery_attempts >= input.max_recovery_attempts {
         violations.push(SafetyGuardViolation::RecoveryAttemptCapReached {
             attempts: input.prior_recovery_attempts,
             max_attempts: input.max_recovery_attempts,
@@ -303,19 +303,138 @@ pub struct ExtractedMemoryCandidate {
     pub source_turn: usize,
 }
 
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_aws_access_key(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.len() < 20 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 20 {
+        if (&bytes[i..i + 4] == b"AKIA" || &bytes[i..i + 4] == b"ASIA")
+            && (i == 0 || !is_word_byte(bytes[i - 1]))
+            && (i + 20 == bytes.len() || !is_word_byte(bytes[i + 20]))
+            && bytes[i + 4..i + 20].iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_credential_assignment(lower: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "api_key",
+        "apikey",
+        "api-key",
+        "x-api-key",
+        "secret",
+        "client_secret",
+        "webhook_secret",
+        "signing_key",
+        "private_key",
+        "password",
+        "passwd",
+        "token",
+        "access_token",
+        "refresh_token",
+        "oauth_token",
+        "auth_token",
+        "session_token",
+        "authorization",
+    ];
+    let bytes = lower.as_bytes();
+    for key in KEYS {
+        let mut start = 0;
+        while let Some(rel) = lower[start..].find(key) {
+            let idx = start + rel;
+            let end = idx + key.len();
+            start = end;
+            if idx > 0 && is_word_byte(bytes[idx - 1]) {
+                continue;
+            }
+            if end < bytes.len() && is_word_byte(bytes[end]) {
+                continue;
+            }
+            let rest = lower[end..].trim_start();
+            if let Some(after_sep) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) {
+                let val = after_sep.trim_start().trim_start_matches(['"', '\'']);
+                let tok_len = val
+                    .bytes()
+                    .take_while(|b| !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b';' | b')'))
+                    .count();
+                if tok_len >= 4 {
+                    return true;
+                }
+            }
+        }
+    }
+    for scheme in ["bearer ", "oauth ", "basic "] {
+        let mut start = 0;
+        while let Some(rel) = lower[start..].find(scheme) {
+            let idx = start + rel;
+            let end = idx + scheme.len();
+            start = end;
+            if idx > 0 && is_word_byte(bytes[idx - 1]) {
+                continue;
+            }
+            let val = lower[end..].trim_start();
+            let tok_len = val
+                .bytes()
+                .take_while(|b| !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b';'))
+                .count();
+            if tok_len >= 6 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn looks_like_secret_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     if lower.contains("-----begin ") && lower.contains("private key-----") {
         return true;
     }
-    for prefix in
-        ["sk-proj-", "sk-ant-", "sk-live-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "akia", "asia"]
-    {
-        if lower.contains(prefix) {
+    if contains_aws_access_key(line) {
+        return true;
+    }
+    for prefix in [
+        "sk-proj-",
+        "sk-ant-",
+        "sk-live-",
+        "sk-test-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "eyj",
+    ] {
+        if prefix == "eyj" {
+            // Require three dot-separated JWT segments starting with `eyJ`.
+            if line.split_whitespace().any(|w| {
+                let mut parts = w.split('.');
+                matches!(
+                    (parts.next(), parts.next(), parts.next(), parts.next()),
+                    (Some(h), Some(p), Some(_), None) if h.starts_with("eyJ") && p.starts_with("eyJ")
+                )
+            }) {
+                return true;
+            }
+        } else if lower.contains(prefix) {
             return true;
         }
     }
-    (lower.contains("api_key=") || lower.contains("password=") || lower.contains("bearer ")) && line.len() > 24
+    contains_credential_assignment(&lower)
 }
 
 /// Extract deduplicated durable memory candidates from transcript lines while

@@ -141,6 +141,7 @@ pub struct BudgetEntry {
 
 /// Model tiering (`L1`..`L4`), Orchestrator Mode, and multi-plan bucket config.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelTieringConfig {
     /// Intelligence-indexed model catalog (defaults to an empty catalog until configured).
     #[serde(default)]
@@ -155,6 +156,7 @@ pub struct ModelTieringConfig {
 
 /// Whole daemon configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
     /// State directory (sandbox roots live below it).
     #[serde(default)]
@@ -366,7 +368,7 @@ impl DaemonConfig {
     /// Build the orchestrator with all configured sandbox providers.
     pub async fn build(&self) -> Result<Arc<SwarmOrchestrator>> {
         let state_dir = self.state_dir.clone().unwrap_or_else(default_state_dir);
-        std::fs::create_dir_all(&state_dir)?;
+        agent_swarm_sandbox::create_dir_mode_0700(&state_dir)?;
         let ledger = UsageLedger::new();
         for b in &self.budgets {
             ledger.set_budget(BudgetScope { tenant: b.tenant.clone(), payer: b.payer }, b.micro_usd);

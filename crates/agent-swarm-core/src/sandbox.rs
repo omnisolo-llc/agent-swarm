@@ -94,7 +94,8 @@ pub enum WorkspaceIsolation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum NetworkMode {
-    /// No network at all.
+    /// No network at all (fail-closed default).
+    #[default]
     None,
     /// Only the given egress proxy (e.g. the Sentinel proxy) is reachable.
     ProxyOnly {
@@ -102,7 +103,6 @@ pub enum NetworkMode {
         proxy_url: String,
     },
     /// Host networking (trusted single-tenant development only).
-    #[default]
     Host,
 }
 

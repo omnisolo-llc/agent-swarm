@@ -168,11 +168,15 @@ struct TopicState {
     ring: VecDeque<MeshEvent>,
 }
 
+/// Default maximum number of distinct topics retained simultaneously by [`LocalBroadcastMesh`].
+pub const DEFAULT_MAX_TOPICS: usize = 1024;
+
 /// In-process mesh built on `tokio::sync::broadcast` plus a bounded replay ring per topic.
 pub struct LocalBroadcastMesh {
     topics: Mutex<HashMap<String, TopicState>>,
     replay_capacity: usize,
     channel_capacity: usize,
+    max_topics: usize,
 }
 
 impl LocalBroadcastMesh {
@@ -183,7 +187,19 @@ impl LocalBroadcastMesh {
             topics: Mutex::new(HashMap::new()),
             replay_capacity: replay_capacity.max(1),
             channel_capacity: channel_capacity.max(1),
+            max_topics: DEFAULT_MAX_TOPICS,
         }
+    }
+
+    /// Override the maximum number of retained topics (clamped to at least 1).
+    #[must_use]
+    pub fn with_max_topics(mut self, max_topics: usize) -> Self {
+        self.max_topics = max_topics.max(1);
+        self
+    }
+
+    fn prune_inactive(map: &mut HashMap<String, TopicState>) {
+        map.retain(|_, s| s.tx.receiver_count() > 0 || !s.ring.is_empty());
     }
 
     fn state<'a>(&self, map: &'a mut HashMap<String, TopicState>, topic: &MeshTopic) -> &'a mut TopicState {
@@ -208,6 +224,12 @@ impl TeammateMesh for LocalBroadcastMesh {
             return Err(WorkflowError::Mesh("sender_id and kind must not be empty".into()));
         }
         let mut map = self.topics.lock();
+        if !map.contains_key(event.topic.as_str()) {
+            Self::prune_inactive(&mut map);
+            if map.len() >= self.max_topics {
+                return Err(WorkflowError::Mesh(format!("topic limit reached ({})", self.max_topics)));
+            }
+        }
         let state = self.state(&mut map, &event.topic);
         if state.ring.len() == self.replay_capacity {
             state.ring.pop_front();
@@ -219,7 +241,16 @@ impl TeammateMesh for LocalBroadcastMesh {
     }
 
     fn subscribe(&self, topic: &MeshTopic) -> MeshSubscription {
+        if topic.as_str().trim().is_empty() {
+            let (_tx, rx) = broadcast::channel(1);
+            return MeshSubscription::new(Vec::new(), rx);
+        }
         let mut map = self.topics.lock();
+        Self::prune_inactive(&mut map);
+        if !map.contains_key(topic.as_str()) && map.len() >= self.max_topics {
+            let (_tx, rx) = broadcast::channel(1);
+            return MeshSubscription::new(Vec::new(), rx);
+        }
         let state = self.state(&mut map, topic);
         MeshSubscription::new(state.ring.iter().cloned().collect(), state.tx.subscribe())
     }

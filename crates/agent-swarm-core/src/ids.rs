@@ -95,19 +95,57 @@ impl fmt::Display for FenceToken {
     }
 }
 
-/// Lock-free issuer of strictly increasing [`FenceToken`]s.
+/// Maximum byte length for validated task, session, and tenant identifiers.
+pub const MAX_SAFE_ID_LEN: usize = 64;
+
+/// Validate a task or session identifier (`1..=64` ASCII bytes, starting with an
+/// ASCII alphanumeric character, containing only `[A-Za-z0-9_-]`).
+pub fn validate_identifier(kind: &str, value: &str) -> crate::Result<()> {
+    let ok = !value.is_empty()
+        && value.len() <= MAX_SAFE_ID_LEN
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok { Ok(()) } else { Err(crate::SwarmError::InvalidRequest(format!("invalid {kind} `{value}`"))) }
+}
+
+/// Validate a tenant identifier (`1..=64` ASCII bytes, starting with an ASCII
+/// alphanumeric character, containing only `[A-Za-z0-9._-]`, no `..`).
+pub fn validate_tenant_id(value: &str) -> crate::Result<()> {
+    let ok = !value.is_empty()
+        && value.len() <= MAX_SAFE_ID_LEN
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && !value.contains("..")
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if ok { Ok(()) } else { Err(crate::SwarmError::InvalidRequest(format!("invalid tenant_id `{value}`"))) }
+}
+
+/// Normalize an optional tenant identifier identically across queue, pool, and
+/// ledger (`None` or blank-only -> `None`; otherwise trimmed).
+#[must_use]
+pub fn normalize_tenant_id(value: Option<&str>) -> Option<String> {
+    value.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// Lock-free issuer of strictly increasing [`FenceToken`]s (saturating at `u64::MAX`).
 #[derive(Debug, Default)]
 pub struct FenceCounter(AtomicU64);
 
 impl FenceCounter {
-    /// Create a counter whose first issued token is `start + 1`.
+    /// Create a counter whose first issued token is `start.saturating_add(1)`.
     pub fn starting_at(start: u64) -> Self {
         Self(AtomicU64::new(start))
     }
 
-    /// Issue the next strictly increasing fence token.
+    /// Issue the next strictly increasing fence token, saturating at `u64::MAX`.
     pub fn issue(&self) -> FenceToken {
-        FenceToken(self.0.fetch_add(1, Ordering::AcqRel).saturating_add(1))
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(1);
+            match self.0.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return FenceToken(next),
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Most recently issued token (or `ZERO`).

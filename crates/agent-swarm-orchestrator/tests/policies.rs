@@ -321,7 +321,25 @@ async fn auth_pool_rotation_budget_and_cross_harness_fallback() {
     assert_eq!(env.orch.run(within).await.unwrap().output, "echo: spend");
     let mut native = TaskRequest::new(mock_kind(), "native").with_tenant("t1").with_budget_micro_usd(10_000);
     native.payer = PayerMode::NativeSubscription;
-    assert!(env.orch.run(native).await.is_ok(), "subscription payer is not billed against the USD budget");
+    // H-1: by default (allow_caller_payer = false), an unpooled request cannot bypass the USD budget via caller-supplied payer.
+    assert_eq!(env.orch.run(native.clone()).await.unwrap_err().code, "BUDGET_EXCEEDED");
+    let opted_ledger = UsageLedger::new();
+    opted_ledger.set_budget(BudgetScope { tenant: "t1".into(), payer: PayerMode::ManagedApi }, 5_000);
+    let opted_dir = tempfile::tempdir().unwrap();
+    let opted_script = CustomCliDriver::write_mock_script(opted_dir.path()).unwrap();
+    let mut opted_reg = HarnessRegistry::new();
+    opted_reg.register(Arc::new(CustomCliDriver::mock_agent("mock", &opted_script)));
+    let opted_provider =
+        Arc::new(LocalProcessProvider::new(LocalProcessConfig::new(opted_dir.path().join("sb"))).unwrap());
+    let opted_orch = SwarmOrchestrator::builder()
+        .registry(opted_reg)
+        .provider(opted_provider)
+        .ledger(Arc::new(opted_ledger))
+        .config(OrchestratorConfig { allow_caller_payer: true, ..OrchestratorConfig::default() })
+        .build()
+        .unwrap();
+    assert!(opted_orch.run(native).await.is_ok(), "subscription payer is not billed against USD budget when enabled");
+    opted_orch.shutdown(Duration::from_secs(1)).await;
 
     let metrics = env.orch.render_metrics();
     assert!(metrics.contains("agent_swarm_quota_rotations_total"));

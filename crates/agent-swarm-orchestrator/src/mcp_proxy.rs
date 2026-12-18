@@ -85,6 +85,7 @@ impl Drop for McpRouteGuard {
 struct HubState {
     routes: Arc<RwLock<HashMap<String, RegisteredRoute>>>,
     client: reqwest::Client,
+    policy: agent_swarm_sandbox::EgressPolicy,
 }
 
 /// Ephemeral loopback HTTP forwarder for authenticated HTTP MCP servers.
@@ -110,8 +111,14 @@ impl Drop for McpProxyHub {
 }
 
 impl McpProxyHub {
-    /// Bind a loopback HTTP listener on `127.0.0.1:0` and spawn its router task.
+    /// Bind a loopback HTTP listener on `127.0.0.1:0` with the default fail-closed
+    /// [`agent_swarm_sandbox::EgressPolicy`] (blocks loopback/private/IMDS targets).
     pub async fn bind_in_runtime() -> Result<Arc<Self>> {
+        Self::bind_in_runtime_with_policy(agent_swarm_sandbox::EgressPolicy::with_defaults()).await
+    }
+
+    /// Bind a loopback HTTP listener on `127.0.0.1:0` with an explicit egress policy.
+    pub async fn bind_in_runtime_with_policy(policy: agent_swarm_sandbox::EgressPolicy) -> Result<Arc<Self>> {
         let std_listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .map_err(|e| SwarmError::Sandbox(format!("failed to bind MCP loopback proxy: {e}")))?;
         std_listener
@@ -119,11 +126,19 @@ impl McpProxyHub {
             .map_err(|e| SwarmError::Sandbox(format!("failed to set MCP loopback socket nonblocking: {e}")))?;
         let listener = TcpListener::from_std(std_listener)
             .map_err(|e| SwarmError::Sandbox(format!("failed to register MCP loopback socket: {e}")))?;
-        Self::serve_listener(listener)
+        Self::serve_listener(listener, policy)
     }
 
     /// Bind using an already-created [`std::net::TcpListener`] (sync-friendly wrapper for builders).
     pub fn bind_on(handle: &tokio::runtime::Handle) -> Result<Arc<Self>> {
+        Self::bind_on_with_policy(handle, agent_swarm_sandbox::EgressPolicy::with_defaults())
+    }
+
+    /// Sync-friendly wrapper binding with an explicit [`agent_swarm_sandbox::EgressPolicy`].
+    pub fn bind_on_with_policy(
+        handle: &tokio::runtime::Handle,
+        policy: agent_swarm_sandbox::EgressPolicy,
+    ) -> Result<Arc<Self>> {
         let std_listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .map_err(|e| SwarmError::Sandbox(format!("failed to bind MCP loopback proxy: {e}")))?;
         std_listener
@@ -132,10 +147,10 @@ impl McpProxyHub {
         let _guard = handle.enter();
         let listener = TcpListener::from_std(std_listener)
             .map_err(|e| SwarmError::Sandbox(format!("failed to register MCP loopback socket: {e}")))?;
-        Self::serve_listener(listener)
+        Self::serve_listener(listener, policy)
     }
 
-    fn serve_listener(listener: TcpListener) -> Result<Arc<Self>> {
+    fn serve_listener(listener: TcpListener, policy: agent_swarm_sandbox::EgressPolicy) -> Result<Arc<Self>> {
         let addr = listener
             .local_addr()
             .map_err(|e| SwarmError::Sandbox(format!("MCP loopback proxy missing local addr: {e}")))?;
@@ -146,7 +161,7 @@ impl McpProxyHub {
             .build()
             .map_err(|e| SwarmError::Sandbox(format!("failed to build MCP proxy client: {e}")))?;
         let routes = Arc::new(RwLock::new(HashMap::new()));
-        let state = Arc::new(HubState { routes: Arc::clone(&routes), client });
+        let state = Arc::new(HubState { routes: Arc::clone(&routes), client, policy });
         let app = Router::new()
             .route("/mcp/{token}", any(handle_mcp_request))
             .fallback(not_found_handler)
@@ -158,6 +173,12 @@ impl McpProxyHub {
         });
 
         Ok(Arc::new(Self { addr, routes, task_abort: task.abort_handle() }))
+    }
+
+    /// Immediately stop the proxy listener task and revoke all registered routes.
+    pub fn shutdown(&self) {
+        self.routes.write().clear();
+        self.task_abort.abort();
     }
 
     /// Bound loopback socket address.
@@ -268,7 +289,10 @@ fn is_stripped_request_header(name: &str, connection_tokens: &BTreeSet<String>) 
             | "accept-encoding"
             | "x-api-key"
             | "api-key"
-    ) || (lower.starts_with("x-") && lower.ends_with("-api-key"))
+            | "forwarded"
+            | "x-real-ip"
+    ) || lower.starts_with("x-forwarded-")
+        || (lower.starts_with("x-") && lower.ends_with("-api-key"))
         || connection_tokens.contains(&lower)
 }
 
@@ -277,6 +301,44 @@ fn is_preserved_response_header(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "content-type" | "mcp-session-id" | "mcp-protocol-version" | "cache-control"
     )
+}
+
+async fn resolve_pinned_mcp_client(
+    state: &HubState,
+    url: &Url,
+    method: &str,
+) -> std::result::Result<reqwest::Client, (StatusCode, &'static str)> {
+    let host = url.host_str().ok_or((StatusCode::FORBIDDEN, "MCP upstream URL missing host"))?;
+    let port = url.port_or_known_default().ok_or((StatusCode::FORBIDDEN, "MCP upstream URL missing port"))?;
+    if port == 0 {
+        return Err((StatusCode::FORBIDDEN, "MCP upstream port 0 is disallowed"));
+    }
+    let bare = host.trim_matches(['[', ']']);
+    state.policy.check_host(bare).map_err(|_| (StatusCode::FORBIDDEN, "MCP upstream blocked by egress policy"))?;
+    state
+        .policy
+        .check_method(bare, method)
+        .map_err(|_| (StatusCode::FORBIDDEN, "MCP upstream HTTP method blocked by egress policy"))?;
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        state.policy.check(bare, port, &[ip]).map_err(|_| (StatusCode::FORBIDDEN, "MCP upstream IP blocked"))?;
+        return Ok(state.client.clone());
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare, port))
+        .await
+        .map_err(|_| (StatusCode::BAD_GATEWAY, "MCP upstream DNS resolution failed"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err((StatusCode::BAD_GATEWAY, "MCP upstream DNS returned no addresses"));
+    }
+    let ips: Vec<std::net::IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+    state.policy.check(bare, port, &ips).map_err(|_| (StatusCode::FORBIDDEN, "MCP upstream IP blocked"))?;
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(MCP_UPSTREAM_TIMEOUT)
+        .resolve_to_addrs(bare, &addrs)
+        .build()
+        .map_err(|_| (StatusCode::BAD_GATEWAY, "failed to build pinned MCP proxy client"))
 }
 
 async fn handle_mcp_request(
@@ -304,6 +366,11 @@ async fn handle_mcp_request(
         }
     };
 
+    let upstream_client = match resolve_pinned_mcp_client(&state, &route.upstream_url, req_method.as_str()).await {
+        Ok(c) => c,
+        Err((status, msg)) => return (status, msg).into_response(),
+    };
+
     let body_bytes = match to_bytes(body, MAX_MCP_REQUEST_BYTES).await {
         Ok(b) => b,
         Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds 2 MiB limit").into_response(),
@@ -319,7 +386,7 @@ async fn handle_mcp_request(
         .collect();
 
     let pinned_names: BTreeSet<String> = route.headers.keys().map(|k| k.to_ascii_lowercase()).collect();
-    let mut req_builder = state.client.request(req_method, route.upstream_url.clone());
+    let mut req_builder = upstream_client.request(req_method, route.upstream_url.clone());
     for (name, val) in &headers {
         let lower = name.as_str().to_ascii_lowercase();
         if is_stripped_request_header(&lower, &connection_tokens) || pinned_names.contains(&lower) {

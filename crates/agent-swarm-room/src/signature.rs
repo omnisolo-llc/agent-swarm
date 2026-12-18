@@ -70,10 +70,20 @@ pub fn verify_timestamped_callback_signature(
     now_epoch_secs: Option<u64>,
 ) -> bool {
     let ts_trimmed = timestamp_header.trim();
+    if ts_trimmed.is_empty() || !ts_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
     let Ok(ts_val) = ts_trimmed.parse::<u64>() else {
         return false;
     };
-    if let (Some(max_skew), Some(now_secs)) = (max_skew_secs, now_epoch_secs) {
+    if let Some(max_skew) = max_skew_secs {
+        let now_secs = match now_epoch_secs {
+            Some(v) => v,
+            None => match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => d.as_secs(),
+                Err(_) => return false,
+            },
+        };
         if now_secs.abs_diff(ts_val) > max_skew {
             return false;
         }

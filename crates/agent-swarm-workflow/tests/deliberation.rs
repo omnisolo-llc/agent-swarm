@@ -53,7 +53,7 @@ fn full_lifecycle_materializes_plan_and_publishes_every_transition() {
     for (id, _) in [("build", 0), ("test", 0), ("docs", 0)] {
         let t = store.claim_next_ready("w", 100, 7).unwrap().unwrap();
         assert_eq!(t.task_id, id);
-        store.complete_task(id, "w", &json!(null), 8).unwrap();
+        store.complete_task(id, "w", t.attempt, &json!(null), 8).unwrap();
     }
     d.complete(&store, 9).unwrap();
     assert_eq!(d.phase(), P::Completed);

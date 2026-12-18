@@ -5,8 +5,8 @@
 use agent_swarm_core::{HarnessKind, PayerMode};
 use agent_swarm_orchestrator::{OrchestratorModeConfig, TieredTaskDispatcher};
 use agent_swarm_quota::{ModelCatalog, ModelSpec, PlanQuotaBucket, TierScoreThresholds};
+use agent_swarm_server::AppState;
 use agent_swarm_server::config::{DaemonConfig, ModelTieringConfig};
-use agent_swarm_server::{AppState, router};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -227,7 +227,9 @@ fn sample_plan_buckets(now_ms: u64) -> Vec<PlanQuotaBucket> {
 
 #[tokio::test]
 async fn model_tiering_orchestrator_mode_and_reset_scheduler_http_e2e() {
-    let now = 1_765_000_000_000u64;
+    let real_now = agent_swarm_core::now_ms();
+    // Place bucket-shared reset 5s in the past so the real server clock makes PrewarmWindow due.
+    let now = real_now.saturating_sub(66_000);
     let dir =
         tempfile::Builder::new().prefix("agent-swarm-tiering-it").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let mut mode = OrchestratorModeConfig::standard_plan_execute_review();
@@ -244,7 +246,15 @@ async fn model_tiering_orchestrator_mode_and_reset_scheduler_http_e2e() {
         ..DaemonConfig::default()
     };
     let orch = cfg.build().await.unwrap();
-    let app = router(AppState { orchestrator: Arc::clone(&orch), token: Some(Arc::from(TOKEN)) });
+    const ADMIN_TOKEN: &str = "admin-token-0123456789abcdef";
+    let app = agent_swarm_server::router_with_options(
+        AppState { orchestrator: Arc::clone(&orch), token: Some(Arc::from(TOKEN)) },
+        agent_swarm_server::RouterOptions {
+            admin_token: Some(Arc::from(ADMIN_TOKEN)),
+            require_explicit_admin_token: true,
+            ..Default::default()
+        },
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -253,6 +263,7 @@ async fn model_tiering_orchestrator_mode_and_reset_scheduler_http_e2e() {
     let base = format!("http://{addr}");
     let http = reqwest::Client::new();
     let auth = format!("Bearer {TOKEN}");
+    let admin_auth = format!("Bearer {ADMIN_TOKEN}");
 
     // 1. Unauthenticated request is rejected (fail closed).
     let unauth = http.get(format!("{base}/v1/models/tiers")).send().await.unwrap();
@@ -272,7 +283,7 @@ async fn model_tiering_orchestrator_mode_and_reset_scheduler_http_e2e() {
     let resp = http
         .post(format!("{base}/v1/models/plan-workflow"))
         .header("authorization", &auth)
-        .json(&json!({ "executor_count": 3, "now_ms": now }))
+        .json(&json!({ "executor_count": 3 }))
         .send()
         .await
         .unwrap();
@@ -288,7 +299,7 @@ async fn model_tiering_orchestrator_mode_and_reset_scheduler_http_e2e() {
     let resp = http
         .post(format!("{base}/v1/models/select"))
         .header("authorization", &auth)
-        .json(&json!({ "tier": "l1", "strategy": "lowest_cost_first", "now_ms": now }))
+        .json(&json!({ "tier": "l1", "strategy": "lowest_cost_first" }))
         .send()
         .await
         .unwrap();
@@ -296,16 +307,35 @@ async fn model_tiering_orchestrator_mode_and_reset_scheduler_http_e2e() {
     let sel: Value = resp.json().await.unwrap();
     assert_eq!(sel["primary"]["model_id"], "model-l-max");
 
-    // 5. POST /v1/quota/scheduler/tick after bucket-shared reset (+5s) emits PrewarmWindow ping using model-l-max.
-    let resp = http
+    // 5a. Shared data-plane token is forbidden from mutating tiering/scheduler state (H-10).
+    let forbidden = http
         .post(format!("{base}/v1/quota/scheduler/tick"))
         .header("authorization", &auth)
-        .json(&json!({ "now_ms": now + 65_000 }))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), 403);
+    let forbidden_buckets = http
+        .post(format!("{base}/v1/models/buckets"))
+        .header("authorization", &auth)
+        .json(&json!({ "buckets": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_buckets.status(), 403);
+
+    // 5b. Admin token ticking with spoofed `now_ms: u64::MAX` ignores caller clock and uses real server clock.
+    let resp = http
+        .post(format!("{base}/v1/quota/scheduler/tick"))
+        .header("authorization", &admin_auth)
+        .json(&json!({ "now_ms": u64::MAX }))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
     let tick: Value = resp.json().await.unwrap();
+    assert!(tick["evaluated_at_ms"].as_u64().unwrap() < u64::MAX - 1_000_000);
     let actions = tick["actions"].as_array().unwrap();
     assert!(
         actions.iter().any(|a| {

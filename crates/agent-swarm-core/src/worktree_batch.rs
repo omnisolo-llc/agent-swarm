@@ -4,15 +4,17 @@
 use crate::error::{Result, SwarmError};
 use crate::time::now_ms;
 use crate::worktree::{
-    ProvisionedWorktree, WorktreeConfig, resolve_worktree_path, sanitize_worktree_component,
-    validate_worktree_include_path,
+    ProvisionedWorktree, WorktreeConfig, is_sensitive_worktree_include, resolve_worktree_path,
+    sanitize_worktree_component, validate_worktree_include_path,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fs;
+use sha2::{Digest as _, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
 /// Allowed total parallel worktree slot bounds across all repositories (`1..=50`).
@@ -127,7 +129,8 @@ pub fn parse_jj_status_dirty(stdout: &str) -> DirtyStatus {
 #[derive(Default)]
 struct BatchState {
     slots: HashMap<String, WorktreeSlot>,
-    reserved: HashMap<String, PathBuf>,
+    reserved: HashMap<String, (PathBuf, PathBuf)>,
+    releasing: HashSet<String>,
 }
 
 /// Parallel worktree slot manager supporting `git worktree` and `jj workspace`.
@@ -139,6 +142,211 @@ pub struct WorktreeBatchManager {
 impl std::fmt::Debug for WorktreeBatchManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorktreeBatchManager").field("config", &self.config).finish_non_exhaustive()
+    }
+}
+
+struct SlotReservationGuard<'a> {
+    state: &'a Mutex<BatchState>,
+    slot_id: String,
+    active: bool,
+}
+
+impl Drop for SlotReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            lock_state(self.state).reserved.remove(&self.slot_id);
+        }
+    }
+}
+
+struct SlotReleaseGuard<'a> {
+    state: &'a Mutex<BatchState>,
+    slot_id: String,
+}
+
+impl Drop for SlotReleaseGuard<'_> {
+    fn drop(&mut self) {
+        lock_state(self.state).releasing.remove(&self.slot_id);
+    }
+}
+
+fn lock_state(mutex: &Mutex<BatchState>) -> MutexGuard<'_, BatchState> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn validate_vcs_ref(
+    repo_root: &Path,
+    backend: WorktreeBackend,
+    label: &str,
+    value: &str,
+    is_branch: bool,
+) -> Result<()> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.bytes().any(|b| b == 0 || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(SwarmError::InvalidRequest(format!("invalid {label} `{value}`")));
+    }
+    if backend == WorktreeBackend::Git && is_branch {
+        run_cmd(repo_root, "git", &["check-ref-format", "--branch", value])
+            .map_err(|_| SwarmError::InvalidRequest(format!("invalid git {label} `{value}`")))?;
+    }
+    Ok(())
+}
+
+fn unique_session_slug(session_id: &str) -> String {
+    let base = sanitize_worktree_component(session_id);
+    let digest = Sha256::digest(session_id.as_bytes());
+    let suffix = hex::encode(&digest[..4]);
+    let mut trimmed = base;
+    let max_base = 55usize;
+    if trimmed.len() > max_base {
+        trimmed.truncate(max_base);
+        while trimmed.ends_with('-') {
+            trimmed.pop();
+        }
+    }
+    if trimmed.is_empty() { format!("session-{suffix}") } else { format!("{trimmed}-{suffix}") }
+}
+
+fn ensure_no_symlink_components(root: &Path, rel: &Path) -> Result<()> {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SwarmError::InvalidRequest(format!(
+                    "refusing symlink in worktree include path `{}`",
+                    rel.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(SwarmError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn copy_include_file_safe(repo_root: &Path, worktree_path: &Path, rel: &Path) -> Result<bool> {
+    ensure_no_symlink_components(repo_root, rel)?;
+    let src = repo_root.join(rel);
+    let meta = match fs::symlink_metadata(&src) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(SwarmError::Io(e)),
+    };
+    if !meta.file_type().is_file() {
+        return Err(SwarmError::InvalidRequest(format!("worktree include `{}` must be a regular file", rel.display())));
+    }
+    let canon_src = fs::canonicalize(&src)?;
+    let canon_rel = canon_src.strip_prefix(repo_root).map_err(|_| {
+        SwarmError::InvalidRequest(format!("worktree include `{}` escapes repository root", rel.display()))
+    })?;
+    if is_sensitive_worktree_include(&canon_rel.to_string_lossy().replace('\\', "/")) {
+        return Err(SwarmError::InvalidRequest(format!(
+            "worktree include `{}` resolves to a sensitive path",
+            rel.display()
+        )));
+    }
+    let mut src_opts = OpenOptions::new();
+    src_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        src_opts.custom_flags(libc_o_nofollow());
+    }
+    let mut reader = src_opts.open(&src)?;
+    ensure_no_symlink_components(worktree_path, rel)?;
+    let dst = worktree_path.join(rel);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Ok(existing) = fs::symlink_metadata(&dst) {
+        if existing.file_type().is_symlink() {
+            return Err(SwarmError::InvalidRequest(format!(
+                "refusing to overwrite symlink at worktree target `{}`",
+                rel.display()
+            )));
+        }
+        fs::remove_file(&dst)?;
+    }
+    let mut writer = OpenOptions::new().write(true).create_new(true).open(&dst)?;
+    io::copy(&mut reader, &mut writer)?;
+    Ok(true)
+}
+
+#[cfg(unix)]
+const fn libc_o_nofollow() -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64"))]
+        {
+            0o100_000
+        }
+        #[cfg(any(target_arch = "mips", target_arch = "mips64"))]
+        {
+            0x20000
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "mips",
+            target_arch = "mips64"
+        )))]
+        {
+            0o400_000
+        }
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        0
+    }
+}
+
+fn rollback_provisioned_worktree(
+    repo_root: &Path,
+    backend: WorktreeBackend,
+    worktree_path: &Path,
+    slug: &str,
+    branch_name: &str,
+) {
+    match backend {
+        WorktreeBackend::Git => {
+            let wt_str = worktree_path.to_string_lossy().into_owned();
+            let _ = run_cmd(repo_root, "git", &["worktree", "remove", "--force", "--", &wt_str]);
+            let _ = run_cmd(repo_root, "git", &["worktree", "prune"]);
+            let _ = run_cmd(repo_root, "git", &["branch", "-D", "--", branch_name]);
+            if worktree_path.exists() {
+                let _ = fs::remove_dir_all(worktree_path);
+            }
+        }
+        WorktreeBackend::Jj => {
+            let _ = run_cmd(repo_root, "jj", &["--no-pager", "workspace", "forget", "--", slug]);
+            if worktree_path.exists() {
+                let _ = fs::remove_dir_all(worktree_path);
+            }
+        }
     }
 }
 
@@ -156,18 +364,18 @@ impl WorktreeBatchManager {
 
     #[must_use]
     pub fn active_slot_count(&self) -> usize {
-        self.state.lock().expect("worktree batch lock").slots.len()
+        lock_state(&self.state).slots.len()
     }
 
     #[must_use]
     pub fn active_slots_for_repo(&self, repo_root: &Path) -> usize {
         let key = canonical_or_raw(repo_root);
-        self.state.lock().expect("worktree batch lock").slots.values().filter(|s| s.repo_root == key).count()
+        lock_state(&self.state).slots.values().filter(|s| s.repo_root == key).count()
     }
 
     #[must_use]
     pub fn list_slots(&self) -> Vec<WorktreeSlot> {
-        self.state.lock().expect("worktree batch lock").slots.values().cloned().collect()
+        lock_state(&self.state).slots.values().cloned().collect()
     }
 
     /// Provision one isolated worktree slot while enforcing total and per-repo caps.
@@ -175,15 +383,21 @@ impl WorktreeBatchManager {
         if !req.repo_root.is_dir() {
             return Err(SwarmError::InvalidRequest(format!("repo root does not exist: {}", req.repo_root.display())));
         }
-        let repo_root = canonical_or_raw(&req.repo_root);
-        let worktree_path = resolve_worktree_path(&repo_root, &req.session_id, &self.config.worktree)?;
-        let slug = sanitize_worktree_component(&req.session_id);
+        let repo_root = fs::canonicalize(&req.repo_root)?;
+        let slug = unique_session_slug(&req.session_id);
+        let worktree_path = resolve_worktree_path(&repo_root, &slug, &self.config.worktree)?;
+        let wt_str = worktree_path.to_string_lossy().into_owned();
+        if wt_str.starts_with('-') || wt_str.contains('\0') {
+            return Err(SwarmError::InvalidRequest(format!("invalid worktree path `{wt_str}`")));
+        }
         let slot_id = format!("wt_{}", Uuid::new_v4().simple());
         let branch_name = req.branch_name.unwrap_or_else(|| format!("swarm/{slug}"));
         let base_ref = req.base_ref.unwrap_or_else(|| match self.config.backend {
             WorktreeBackend::Git => "HEAD".to_owned(),
             WorktreeBackend::Jj => "@".to_owned(),
         });
+        validate_vcs_ref(&repo_root, self.config.backend, "branch_name", &branch_name, true)?;
+        validate_vcs_ref(&repo_root, self.config.backend, "base_ref", &base_ref, false)?;
         let includes: Vec<PathBuf> = self
             .config
             .worktree
@@ -192,43 +406,47 @@ impl WorktreeBatchManager {
             .map(|p| validate_worktree_include_path(p))
             .collect::<Result<_>>()?;
 
-        let mut st = self.state.lock().expect("worktree batch lock");
+        let mut st = lock_state(&self.state);
         if st.slots.len() + st.reserved.len() >= self.config.max_total_slots {
             return Err(SwarmError::NoCapacity(format!("reached max_total_slots ({})", self.config.max_total_slots)));
         }
         let repo_used = st.slots.values().filter(|s| s.repo_root == repo_root).count()
-            + st.reserved.values().filter(|p| **p == repo_root).count();
+            + st.reserved.values().filter(|(r, _)| *r == repo_root).count();
         if repo_used >= self.config.max_slots_per_repo {
             return Err(SwarmError::NoCapacity(format!(
                 "reached max_slots_per_repo ({})",
                 self.config.max_slots_per_repo
             )));
         }
-        st.reserved.insert(slot_id.clone(), repo_root.clone());
+        let path_busy = st.slots.values().any(|s| s.provisioned.worktree_path == worktree_path)
+            || st.reserved.values().any(|(_, wt)| *wt == worktree_path);
+        if path_busy {
+            return Err(SwarmError::InvalidRequest(format!(
+                "worktree path `{}` is already active or reserved",
+                worktree_path.display()
+            )));
+        }
+        st.reserved.insert(slot_id.clone(), (repo_root.clone(), worktree_path.clone()));
         drop(st);
+        let mut reservation_guard = SlotReservationGuard { state: &self.state, slot_id: slot_id.clone(), active: true };
 
+        let mut created = false;
         let res = (|| -> Result<WorktreeSlot> {
             if let Some(parent) = worktree_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let wt_str = worktree_path.to_string_lossy().into_owned();
             match self.config.backend {
                 WorktreeBackend::Git => {
-                    run_cmd(&repo_root, "git", &["worktree", "add", "-b", &branch_name, &wt_str, &base_ref])?;
+                    run_cmd(&repo_root, "git", &["worktree", "add", "-b", &branch_name, "--", &wt_str, &base_ref])?;
                 }
                 WorktreeBackend::Jj => {
-                    run_cmd(&repo_root, "jj", &["--no-pager", "workspace", "add", "--name", &slug, &wt_str])?;
+                    run_cmd(&repo_root, "jj", &["--no-pager", "workspace", "add", "--name", &slug, "--", &wt_str])?;
                 }
             }
+            created = true;
             let mut copied_includes = Vec::new();
             for rel in &includes {
-                let src = repo_root.join(rel);
-                if src.is_file() {
-                    let dst = worktree_path.join(rel);
-                    if let Some(parent) = dst.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::copy(&src, &dst)?;
+                if copy_include_file_safe(&repo_root, &worktree_path, rel)? {
                     copied_includes.push(rel.to_string_lossy().replace('\\', "/"));
                 }
             }
@@ -236,11 +454,11 @@ impl WorktreeBatchManager {
                 slot_id: slot_id.clone(),
                 repo_root: repo_root.clone(),
                 backend: self.config.backend,
-                workspace_name: slug,
+                workspace_name: slug.clone(),
                 provisioned: ProvisionedWorktree {
                     session_id: req.session_id,
-                    worktree_path,
-                    branch_name,
+                    worktree_path: worktree_path.clone(),
+                    branch_name: branch_name.clone(),
                     base_ref,
                     created_at_epoch_ms: now_ms(),
                     copied_includes,
@@ -248,8 +466,13 @@ impl WorktreeBatchManager {
             })
         })();
 
-        let mut st = self.state.lock().expect("worktree batch lock");
+        if res.is_err() && created {
+            rollback_provisioned_worktree(&repo_root, self.config.backend, &worktree_path, &slug, &branch_name);
+        }
+
+        let mut st = lock_state(&self.state);
         st.reserved.remove(&slot_id);
+        reservation_guard.active = false;
         res.inspect(|slot| {
             st.slots.insert(slot.slot_id.clone(), slot.clone());
         })
@@ -283,14 +506,20 @@ impl WorktreeBatchManager {
 
     /// Unlink and remove a provisioned worktree slot with mandatory dirty guard.
     pub fn release_slot(&self, slot_id: &str, policy: ReleasePolicy) -> Result<()> {
-        let slot = self
-            .state
-            .lock()
-            .expect("worktree batch lock")
-            .slots
-            .get(slot_id)
-            .cloned()
-            .ok_or_else(|| SwarmError::InvalidRequest(format!("unknown worktree slot: {slot_id}")))?;
+        let slot = {
+            let mut st = lock_state(&self.state);
+            if st.releasing.contains(slot_id) {
+                return Err(SwarmError::InvalidRequest(format!("worktree slot is already being released: {slot_id}")));
+            }
+            let slot = st
+                .slots
+                .get(slot_id)
+                .cloned()
+                .ok_or_else(|| SwarmError::InvalidRequest(format!("unknown worktree slot: {slot_id}")))?;
+            st.releasing.insert(slot_id.to_owned());
+            slot
+        };
+        let _release_guard = SlotReleaseGuard { state: &self.state, slot_id: slot_id.to_owned() };
         let dirty = self.inspect_dirty_status(&slot)?;
         let force = match &policy {
             ReleasePolicy::SafeOnly if dirty.is_dirty => {
@@ -311,25 +540,29 @@ impl WorktreeBatchManager {
         match slot.backend {
             WorktreeBackend::Git => {
                 let wt_str = slot.provisioned.worktree_path.to_string_lossy().into_owned();
-                let args: &[&str] =
-                    if force { &["worktree", "remove", "--force", &wt_str] } else { &["worktree", "remove", &wt_str] };
+                let args: &[&str] = if force {
+                    &["worktree", "remove", "--force", "--", &wt_str]
+                } else {
+                    &["worktree", "remove", "--", &wt_str]
+                };
                 run_cmd(&slot.repo_root, "git", args)?;
                 let _ = run_cmd(&slot.repo_root, "git", &["worktree", "prune"]);
             }
             WorktreeBackend::Jj => {
-                run_cmd(&slot.repo_root, "jj", &["--no-pager", "workspace", "forget", &slot.workspace_name])?;
+                run_cmd(&slot.repo_root, "jj", &["--no-pager", "workspace", "forget", "--", &slot.workspace_name])?;
                 if slot.provisioned.worktree_path.exists() {
                     fs::remove_dir_all(&slot.provisioned.worktree_path)?;
                 }
             }
         }
-        self.state.lock().expect("worktree batch lock").slots.remove(slot_id);
+        let mut st = lock_state(&self.state);
+        st.slots.remove(slot_id);
         Ok(())
     }
 
     /// Release all tracked slots using `policy`, returning how many were removed.
     pub fn release_all(&self, policy: ReleasePolicy) -> Result<usize> {
-        let ids: Vec<String> = self.state.lock().expect("worktree batch lock").slots.keys().cloned().collect();
+        let ids: Vec<String> = lock_state(&self.state).slots.keys().cloned().collect();
         for id in &ids {
             self.release_slot(id, policy.clone())?;
         }

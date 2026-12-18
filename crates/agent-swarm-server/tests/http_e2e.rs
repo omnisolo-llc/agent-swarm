@@ -153,8 +153,17 @@ async fn http_sse_end_to_end() {
         .await
         .unwrap();
     assert_eq!(budget.status(), 402);
-    let bad =
+    let missing_ct =
         http.post(format!("{base}/v1/tasks")).header("authorization", &auth).body("{not json").send().await.unwrap();
+    assert_eq!(missing_ct.status(), 415);
+    let bad = http
+        .post(format!("{base}/v1/tasks"))
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(bad.status(), 400);
 
     // Pool + quota status, metrics.

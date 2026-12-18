@@ -46,27 +46,94 @@ pub struct PermissionInstructionContext {
     pub allow_sandboxed_shell: bool,
 }
 
+fn is_forbidden_web_v4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    matches!(o, [0, ..] | [10, ..] | [127, ..] | [169, 254, ..] | [192, 0, 0, _] | [192, 168, ..] | [224..=255, ..])
+        || (o[0] == 100 && (o[1] & 0xC0) == 64)
+        || (o[0] == 172 && (o[1] & 0xF0) == 16)
+        || (o[0] == 198 && (o[1] & 0xFE) == 18)
+}
+
+fn is_forbidden_web_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => is_forbidden_web_v4(v4),
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            if v6.is_unspecified()
+                || v6.is_loopback()
+                || (s[0] & 0xFE00) == 0xFC00
+                || (s[0] & 0xFFC0) == 0xFE80
+                || (s[0] & 0xFFC0) == 0xFEC0
+                || (s[0] & 0xFF00) == 0xFF00
+            {
+                return true;
+            }
+            let emb = |hi: u16, lo: u16| std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
+            if (s[0] == 0x64 && s[1] == 0xFF9B && s[2..6].iter().all(|&x| x == 0)) || s[..6].iter().all(|&x| x == 0) {
+                return is_forbidden_web_v4(emb(s[6], s[7]));
+            }
+            if s[0] == 0x2002 {
+                return is_forbidden_web_v4(emb(s[1], s[2]));
+            }
+            false
+        }
+    }
+}
+
+fn is_forbidden_web_host(host: &str) -> bool {
+    let bare = host.trim().trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    if bare.is_empty() {
+        return true;
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return is_forbidden_web_ip(ip);
+    }
+    if bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare == "metadata"
+        || bare == "instance-data"
+        || bare.ends_with(".internal")
+        || bare.ends_with(".local")
+        || bare.ends_with(".localdomain")
+        || bare.ends_with(".home.arpa")
+        || bare.ends_with(".invalid")
+    {
+        return true;
+    }
+    // Reject single-label hosts (including integer/hex/octal IPv4 encodings).
+    !bare.contains('.')
+}
+
 /// Validate a URL targeted by a built-in web-fetch / URL-reader tool.
 ///
-/// Permits strictly `http://` and `https://` URLs with a non-empty host, zero
-/// embedded userinfo credentials (`user:pass@`), zero whitespace/control chars,
-/// and zero shell metacharacters.
+/// Permits strictly `http://` and `https://` URLs with a non-empty public host
+/// (rejecting loopback, private, link-local/IMDS, reserved IPs, metadata/internal
+/// hostnames, and single-label hosts), zero embedded userinfo credentials
+/// (`user:pass@`), zero whitespace/control chars, and zero shell metacharacters.
+///
+/// Callers performing network fetches must still enforce connect-time DNS/IP
+/// validation against DNS rebinding.
 #[must_use]
 pub fn validate_web_fetch_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-        || trimmed.contains(['|', ';', '`', '<', '>'])
-        || trimmed.contains("$(")
+        || trimmed.contains(['|', ';', '`', '<', '>', '\\', '$', '!', '\'', '"'])
         || trimmed.contains("&&")
     {
+        return false;
+    }
+    // Permit single `&` strictly as a query-parameter separator after `?`.
+    let before_query = trimmed.split_once('?').map_or(trimmed, |(left, _)| left);
+    if before_query.contains('&') {
         return false;
     }
     let Ok(parsed) = Url::parse(trimmed) else {
         return false;
     };
     matches!(parsed.scheme(), "http" | "https")
-        && parsed.host_str().is_some_and(|h| !h.is_empty())
+        && parsed.port() != Some(0)
+        && parsed.host_str().is_some_and(|h| !is_forbidden_web_host(h))
         && parsed.username().is_empty()
         && parsed.password().is_none()
 }
@@ -262,24 +329,24 @@ pub enum McpTransportSpec {
         /// CLI arguments.
         #[serde(default)]
         args: Vec<String>,
-        /// Environment variables (redacted in `Debug`).
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        /// Environment variables (omitted on serialize and redacted in `Debug`).
+        #[serde(default, skip_serializing)]
         env: BTreeMap<String, String>,
     },
     /// Streamable HTTP MCP endpoint.
     Http {
         /// Endpoint URL (`http://` or `https://`).
         url: String,
-        /// Optional HTTP request headers (redacted in `Debug`).
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        /// Optional HTTP request headers (omitted on serialize and redacted in `Debug`).
+        #[serde(default, skip_serializing)]
         headers: BTreeMap<String, String>,
     },
     /// Legacy SSE HTTP MCP endpoint.
     Sse {
         /// Endpoint URL (`http://` or `https://`).
         url: String,
-        /// Optional HTTP request headers (redacted in `Debug`).
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        /// Optional HTTP request headers (omitted on serialize and redacted in `Debug`).
+        #[serde(default, skip_serializing)]
         headers: BTreeMap<String, String>,
     },
 }
@@ -384,34 +451,44 @@ pub fn validate_mcp_server_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_header_kv(server_name: &str, key: &str, val: &str) -> Result<()> {
+fn validate_header_kv(server_name: &str, key: &str, val: &str, is_http_header: bool) -> Result<()> {
     if key.is_empty() || key.bytes().any(|b| b.is_ascii_control() || b == b' ' || b == b':') {
         return Err(SwarmError::InvalidRequest(format!(
             "MCP server `{server_name}` contains invalid header/env name `{key}`"
         )));
     }
-    if val.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+    let bad_val = if is_http_header {
+        val.bytes().any(|b| (b.is_ascii_control() && b != b'\t') || b == 0x7f || !b.is_ascii())
+    } else {
+        val.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+    };
+    if bad_val {
         return Err(SwarmError::InvalidRequest(format!(
-            "MCP server `{server_name}` header/env `{key}` contains control bytes"
+            "MCP server `{server_name}` header/env `{key}` contains invalid control bytes"
         )));
     }
     Ok(())
 }
 
 fn validate_caller_header_name(server_name: &str, key: &str) -> Result<()> {
+    let lower = key.to_ascii_lowercase();
     if matches!(
-        key.to_ascii_lowercase().as_str(),
+        lower.as_str(),
         "host"
             | "content-length"
             | "transfer-encoding"
             | "connection"
             | "keep-alive"
+            | "proxy-authorization"
             | "proxy-connection"
             | "te"
             | "trailer"
             | "upgrade"
             | "accept-encoding"
-    ) {
+            | "forwarded"
+            | "x-real-ip"
+    ) || lower.starts_with("x-forwarded-")
+    {
         return Err(SwarmError::InvalidRequest(format!(
             "caller MCP server `{server_name}` cannot set restricted HTTP header `{key}`"
         )));
@@ -593,7 +670,7 @@ pub fn validate_and_merge_mcp_servers(
                     )));
                 }
                 for (k, v) in headers {
-                    validate_header_kv(&spec.name, k, v)?;
+                    validate_header_kv(&spec.name, k, v, true)?;
                     validate_caller_header_name(&spec.name, k)?;
                 }
                 merged.push(spec.clone());
@@ -616,7 +693,7 @@ fn expand_default_spec(spec: &McpServerSpec, lookup_env: &dyn Fn(&str) -> Option
             let mut out_env = BTreeMap::new();
             for (k, v) in env {
                 let exp = expand_env_placeholders(v, lookup_env)?;
-                validate_header_kv(&spec.name, k, &exp)?;
+                validate_header_kv(&spec.name, k, &exp, false)?;
                 out_env.insert(k.clone(), exp);
             }
             McpTransportSpec::Stdio { command: command.clone(), args: args.clone(), env: out_env }
@@ -626,7 +703,7 @@ fn expand_default_spec(spec: &McpServerSpec, lookup_env: &dyn Fn(&str) -> Option
             let mut out_headers = BTreeMap::new();
             for (k, v) in headers {
                 let exp = expand_env_placeholders(v, lookup_env)?;
-                validate_header_kv(&spec.name, k, &exp)?;
+                validate_header_kv(&spec.name, k, &exp, true)?;
                 out_headers.insert(k.clone(), exp);
             }
             McpTransportSpec::Http { url: url.clone(), headers: out_headers }
@@ -636,7 +713,7 @@ fn expand_default_spec(spec: &McpServerSpec, lookup_env: &dyn Fn(&str) -> Option
             let mut out_headers = BTreeMap::new();
             for (k, v) in headers {
                 let exp = expand_env_placeholders(v, lookup_env)?;
-                validate_header_kv(&spec.name, k, &exp)?;
+                validate_header_kv(&spec.name, k, &exp, true)?;
                 out_headers.insert(k.clone(), exp);
             }
             McpTransportSpec::Sse { url: url.clone(), headers: out_headers }

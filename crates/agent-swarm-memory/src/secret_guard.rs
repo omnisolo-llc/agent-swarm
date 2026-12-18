@@ -110,7 +110,7 @@ impl SecretGuard {
                 findings.push(SecretFinding { rule: rule.name.to_owned(), match_len: m.len() });
             }
         }
-        if findings.is_empty() && self.redactor.contains_leak(text) {
+        if self.redactor.contains_leak(text) {
             findings.push(SecretFinding { rule: "sandbox_redactor_match".to_owned(), match_len: 0 });
         }
         SecretScanReport { findings }
@@ -144,10 +144,14 @@ impl SecretGuard {
     }
 
     /// Redact detected secrets using the underlying [`LeakRedactor`] plus
-    /// assignment-value redaction.
+    /// all named credential, OAuth, and assignment-value rules.
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
-        self.redactor.redact(text)
+        let mut out = self.redactor.redact(text);
+        for rule in NAMED_RULES.iter() {
+            out = rule.regex.replace_all(&out, "[REDACTED]").into_owned();
+        }
+        out
     }
 }
 

@@ -145,7 +145,8 @@ impl MemoryConsolidator {
 
         for task in tasks {
             let key = task.effective_key();
-            let mut fields: Vec<&str> = vec![&task.namespace, &key, &task.title, &task.summary];
+            let mut fields: Vec<&str> =
+                vec![&task.namespace, &task.session_id, &task.task_id, &key, &task.title, &task.summary];
             fields.extend(task.tags.iter().map(String::as_str));
             if task.namespace.trim().is_empty()
                 || task.summary.trim().is_empty()
@@ -168,6 +169,11 @@ impl MemoryConsolidator {
                         group.len()
                     )));
                 }
+                for v in &vecs {
+                    if v.iter().any(|x| !x.is_finite()) {
+                        return Err(SwarmError::Protocol("embedding provider returned non-finite float".into()));
+                    }
+                }
                 Some(vecs)
             } else {
                 None
@@ -187,7 +193,13 @@ impl MemoryConsolidator {
                 })
                 .collect();
 
-            let rep = self.store.consolidate_session_entries(&namespace, self.scope, &entries, now_ms)?;
+            let store = Arc::clone(&self.store);
+            let scope = self.scope;
+            let rep = tokio::task::spawn_blocking(move || {
+                store.consolidate_session_entries(&namespace, scope, &entries, now_ms)
+            })
+            .await
+            .map_err(|e| SwarmError::Io(std::io::Error::other(format!("memory consolidation task failed: {e}"))))??;
             total.created += rep.created;
             total.updated += rep.updated;
             total.deduplicated += rep.deduplicated;
