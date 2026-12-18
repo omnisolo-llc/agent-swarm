@@ -23,9 +23,24 @@
 #   your `agent-swarmd` Docker provider config to promote containers to
 #   `sandbox_tier = "gvisor"`.
 
+# Security notes:
+#   - `docker-socket-proxy` with CONTAINERS=1 + POST=1 is still host-root-equivalent
+#     if `agent-swarmd` is compromised (it can call POST /containers/create with
+#     arbitrary mounts/capabilities). Place a policy-enforcing admission proxy
+#     in front of the Docker socket for untrusted operator workloads, and pin
+#     every image below to an immutable `@sha256:` digest in production.
+#   - `agent-swarmd` binds its control-plane API (`:7878`) strictly to its
+#     `mgmt-net` interface (`172.30.10.2:7878`), never to `agent-llm-net`, so
+#     spawned agent containers cannot reach `:7878`.
+#   - Configure a `docker.exec_wrapper` (or mount a runtime `docker` CLI binary)
+#     when using `transport.mode = "engine_api"` for interactive exec turns.
+#   - `SentinelProxy` swaps surrogates only on plain `http://` auth headers, not
+#     inside opaque TLS `CONNECT` tunnels; pair it with a TLS-originating
+#     reverse gateway or per-session credentials for HTTPS LLM endpoints.
+
 services:
   docker-socket-proxy:
-    image: tecnativa/docker-socket-proxy:0.3
+    image: tecnativa/docker-socket-proxy:0.3.0
     restart: unless-stopped
     read_only: true
     tmpfs:
@@ -36,7 +51,6 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
-      # Minimal API surface required for on-demand ephemeral sandbox containers.
       CONTAINERS: "1"
       EXEC: "1"
       POST: "1"
@@ -45,7 +59,6 @@ services:
       ALLOW_RESTARTS: "1"
       INFO: "1"
       PING: "1"
-      # Explicitly deny every dangerous Docker daemon API surface.
       AUTH: "0"
       BUILD: "0"
       COMMIT: "0"
@@ -71,7 +84,7 @@ services:
     mem_limit: 128m
 
   agent-swarmd:
-    image: ghcr.io/omnisolo-llc/agent-swarmd:latest
+    image: ghcr.io/omnisolo-llc/agent-swarmd:0.3.0
     restart: unless-stopped
     depends_on:
       - docker-socket-proxy
@@ -85,12 +98,10 @@ services:
       - /tmp:rw,nosuid,nodev,size=128m
       - /var/lib/agent-swarm:rw,nosuid,nodev,size=256m,uid=65534,gid=65534
     environment:
-      AGENT_SWARM_BIND: "0.0.0.0:7878"
+      AGENT_SWARM_BIND: "172.30.10.2:7878"
       AGENT_SWARM_TOKEN: "${AGENT_SWARM_TOKEN:?set AGENT_SWARM_TOKEN}"
       AGENT_SWARM_CONFIG: "/etc/agent-swarm/config.json"
       DOCKER_HOST: "http://docker-socket-proxy:2375"
-      # AI-provider keys only (read by Sentinel proxy / AuthPool; never exposed
-      # directly when surrogate swapping is enabled). Never inject backend keys.
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
     command:
@@ -104,25 +115,25 @@ services:
     volumes:
       - ./config.on-demand.json:/etc/agent-swarm/config.json:ro
     networks:
-      - docker-proxy-net
-      - agent-llm-net
-      - sentinel-egress-net
+      mgmt-net:
+        ipv4_address: 172.30.10.2
+      docker-proxy-net: {}
+      agent-llm-net: {}
+      sentinel-egress-net: {}
     pids_limit: 256
     mem_limit: 512m
 
 networks:
-  # Internal-only link between agent-swarmd and the restricted Docker socket proxy.
+  mgmt-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.10.0/29
   docker-proxy-net:
     internal: true
-  # Dedicated internal-only network for ephemeral agent containers + Sentinel proxy.
-  # Because `internal: true` removes any default gateway / NAT route, spawned agent
-  # containers CANNOT bypass the Sentinel proxy to reach the internet, LAN, IMDS,
-  # databases, internal backends, or service gateways directly.
   agent-llm-net:
     name: agent-llm-net
     driver: bridge
     internal: true
-  # Outbound network attached ONLY to `agent-swarmd` so the Sentinel proxy can reach
-  # allowlisted LLM / read-only endpoints on behalf of confined agent containers.
   sentinel-egress-net:
     driver: bridge

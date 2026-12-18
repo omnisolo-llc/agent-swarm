@@ -9,8 +9,6 @@
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
-const MAX_SYMLINK_HOPS: usize = 16;
-
 const PATH_KEYS: &[&str] = &[
     "path",
     "paths",
@@ -67,6 +65,14 @@ const PATH_KEYS: &[&str] = &[
     "output_path",
     "filename",
     "file_name",
+    "cwd",
+    "workingdirectory",
+    "working_directory",
+    "basedir",
+    "base_dir",
+    "root",
+    "rootdir",
+    "root_dir",
 ];
 
 const WRITE_TITLE_VERBS: &[&str] = &[
@@ -185,8 +191,8 @@ pub(crate) fn normalize_root(raw: &Path, workdir: Option<&Path>) -> Option<PathB
         return None;
     }
     let combined = if raw.is_absolute() { raw.to_path_buf() } else { workdir?.join(raw) };
-    let lexical = lexical_normalize(&combined)?;
-    canonicalize_preserving_tail(&lexical)
+    let resolved = agent_swarm_sandbox::resolve_path_strict(&combined).ok()?;
+    (resolved.is_absolute() && resolved != Path::new("/")).then_some(resolved)
 }
 
 /// Resolve a candidate path string against `workdir` and verify containment within `allowed_roots`.
@@ -203,25 +209,49 @@ pub(crate) fn is_path_within_roots(raw_path: &str, workdir: Option<&Path>, allow
 /// Resolve a candidate write/edit/delete path against `workdir` and verify strict
 /// containment inside `workdir` ONLY (never `additional_dirs` or `allowed_read_roots`).
 pub(crate) fn is_path_strictly_within_workdir(raw_path: &str, workdir: &Path, forbid_root_itself: bool) -> bool {
-    let Some(resolved) = resolve_candidate_path(raw_path, Some(workdir)) else {
+    let Some(canon_workdir) = normalize_root(workdir, None) else {
         return false;
     };
-    if !resolved.starts_with(workdir) {
+    let Some(resolved) = resolve_candidate_path(raw_path, Some(&canon_workdir)) else {
+        return false;
+    };
+    if !resolved.starts_with(&canon_workdir) {
         return false;
     }
-    if forbid_root_itself && resolved == workdir {
+    if forbid_root_itself && resolved == canon_workdir {
         return false;
     }
     let lower = resolved.to_string_lossy().to_ascii_lowercase();
-    !(lower.contains("acp-cli") || lower.contains("oauth_creds.json"))
+    const PROTECTED: &[&str] = &[
+        "acp-cli",
+        "oauth_creds.json",
+        "/.git/hooks",
+        "/.git/config",
+        "/.mcp.json",
+        "/.ssh",
+        "/.codex",
+        "/.claude",
+        "/.bashrc",
+        "/.profile",
+        "/.zshrc",
+    ];
+    !PROTECTED.iter().any(|p| lower.contains(p))
 }
 
 fn resolve_candidate_path(raw: &str, workdir: Option<&Path>) -> Option<PathBuf> {
     let cleaned = parse_raw_path(raw)?;
     let path = Path::new(&cleaned);
     let combined = if path.is_absolute() { path.to_path_buf() } else { workdir?.join(path) };
-    let lexical = lexical_normalize(&combined)?;
-    canonicalize_preserving_tail(&lexical)
+    if !combined.is_absolute() {
+        return None;
+    }
+    // Expand symlinks component-by-component BEFORE collapsing `..` so
+    // `allowed/symlink/..` resolves to the symlink target's parent (not `allowed`).
+    let resolved = agent_swarm_sandbox::resolve_path_strict(&combined).ok()?;
+    if !resolved.is_absolute() || resolved.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    Some(resolved)
 }
 
 fn parse_raw_path(raw: &str) -> Option<String> {
@@ -275,97 +305,6 @@ fn decode_file_uri_path(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn lexical_normalize(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-    let mut out = PathBuf::new();
-    let mut normal_depth: usize = 0;
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if normal_depth == 0 {
-                    return None;
-                }
-                if !out.pop() {
-                    return None;
-                }
-                normal_depth -= 1;
-            }
-            Component::Normal(seg) => {
-                out.push(seg);
-                normal_depth += 1;
-            }
-        }
-    }
-    Some(out)
-}
-
-/// Resolve symlinks (including dangling symlinks) up to `MAX_SYMLINK_HOPS`,
-/// canonicalizing the deepest existing prefix and appending any non-existent tail.
-fn canonicalize_preserving_tail(initial: &Path) -> Option<PathBuf> {
-    let mut current_target = initial.to_path_buf();
-    let mut hops: usize = 0;
-
-    'resolve: loop {
-        let components: Vec<Component<'_>> = current_target.components().collect();
-        let mut prefix = PathBuf::new();
-        for (idx, comp) in components.iter().enumerate() {
-            match comp {
-                Component::Prefix(p) => {
-                    prefix.push(p.as_os_str());
-                    continue;
-                }
-                Component::RootDir => {
-                    prefix.push(comp.as_os_str());
-                    continue;
-                }
-                Component::CurDir | Component::ParentDir => return None,
-                Component::Normal(seg) => prefix.push(seg),
-            }
-
-            match std::fs::symlink_metadata(&prefix) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    hops += 1;
-                    if hops > MAX_SYMLINK_HOPS {
-                        return None;
-                    }
-                    let link_target = std::fs::read_link(&prefix).ok()?;
-                    let mut rebuilt =
-                        if link_target.is_absolute() { link_target } else { prefix.parent()?.join(link_target) };
-                    for tail in &components[idx + 1..] {
-                        rebuilt.push(tail.as_os_str());
-                    }
-                    current_target = lexical_normalize(&rebuilt)?;
-                    continue 'resolve;
-                }
-                Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    let existing_ancestor = prefix.parent()?;
-                    let mut canon = if existing_ancestor.as_os_str().is_empty() {
-                        PathBuf::from("/")
-                    } else {
-                        std::fs::canonicalize(existing_ancestor).ok()?
-                    };
-                    canon.push(comp.as_os_str());
-                    for tail in &components[idx + 1..] {
-                        match tail {
-                            Component::Normal(s) => canon.push(s),
-                            _ => return None,
-                        }
-                    }
-                    return Some(canon);
-                }
-                Err(_) => return None,
-            }
-        }
-        return std::fs::canonicalize(&prefix).ok();
-    }
-}
-
 /// Extract all filesystem path arguments from `request.raw` and (when applicable) `title`/`tool`.
 pub(crate) fn extract_request_paths(kind: Option<&str>, tool: &str, raw: &Value) -> ExtractedPaths {
     extract_request_paths_inner(kind, tool, raw, false)
@@ -400,9 +339,13 @@ fn extract_request_paths_inner(
         }
     }
 
-    // 2. Structured path keys on `rawInput`, `args`, and top-level `raw`.
-    for container in [raw.get("rawInput"), raw.get("args"), Some(raw)].into_iter().flatten() {
-        extract_object_path_keys(container, &mut out);
+    // 2. Structured path keys on `rawInput`, `args`, `input`, `arguments`, `parameters`, and top-level `raw`.
+    for container in
+        [raw.get("rawInput"), raw.get("args"), raw.get("input"), raw.get("arguments"), raw.get("parameters"), Some(raw)]
+            .into_iter()
+            .flatten()
+    {
+        extract_object_path_keys(container, 0, &mut out);
     }
 
     // 3. Title / tool fallback (required when `kind` is `read` or a file mutation with
@@ -447,7 +390,11 @@ fn extract_location_item(item: &Value, out: &mut ExtractedPaths) {
     }
 }
 
-fn extract_object_path_keys(container: &Value, out: &mut ExtractedPaths) {
+fn extract_object_path_keys(container: &Value, depth: usize, out: &mut ExtractedPaths) {
+    if depth >= 8 {
+        out.malformed = true;
+        return;
+    }
     let Some(map) = container.as_object() else {
         return;
     };
@@ -461,9 +408,10 @@ fn extract_object_path_keys(container: &Value, out: &mut ExtractedPaths) {
                 Value::String(s) => out.paths.push(s.clone()),
                 Value::Array(arr) => {
                     for elem in arr {
-                        match elem.as_str() {
-                            Some(s) => out.paths.push(s.to_owned()),
-                            None => out.malformed = true,
+                        match elem {
+                            Value::String(s) => out.paths.push(s.to_owned()),
+                            Value::Object(_) => extract_object_path_keys(elem, depth + 1, out),
+                            _ => out.malformed = true,
                         }
                     }
                 }
@@ -479,6 +427,14 @@ fn extract_object_path_keys(container: &Value, out: &mut ExtractedPaths) {
                 || trimmed.starts_with('~')
             {
                 out.paths.push(trimmed.to_owned());
+            }
+        } else if v.is_object() {
+            extract_object_path_keys(v, depth + 1, out);
+        } else if let Some(arr) = v.as_array() {
+            for elem in arr {
+                if elem.is_object() {
+                    extract_object_path_keys(elem, depth + 1, out);
+                }
             }
         }
     }
@@ -902,14 +858,8 @@ pub(crate) fn is_web_fetch_tool(acp_kind: Option<&str>, tool: &str, title: Optio
         found_url |= has_url;
     }
 
-    if explicit_fetch_name {
-        return found_url || (arg_containers.is_empty() && (text_has_url || is_fetch_kind));
-    }
-    if title_fetch_verb {
+    if explicit_fetch_name || title_fetch_verb || is_fetch_kind {
         return found_url || (arg_containers.is_empty() && text_has_url);
-    }
-    if is_fetch_kind {
-        return found_url || arg_containers.is_empty();
     }
     false
 }

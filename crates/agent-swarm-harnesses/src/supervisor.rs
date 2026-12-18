@@ -252,7 +252,14 @@ impl SessionSupervisor {
                 }
                 outcome.text = self.redactor.redact_owned(outcome.text);
                 outcome.stop_reason = self.redactor.redact_owned(outcome.stop_reason);
+                for name in &mut outcome.tool_names {
+                    *name = self.redactor.redact(name);
+                }
                 let mut t = self.transcript.lock();
+                if t.len() >= 4096 {
+                    let drop_n = t.len() - 4094;
+                    t.drain(..drop_n);
+                }
                 t.push(CapsuleTurn { role: TurnRole::User, content: self.redactor.redact(text) });
                 t.push(CapsuleTurn { role: TurnRole::Assistant, content: outcome.text.clone() });
                 Ok(outcome)

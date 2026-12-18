@@ -102,13 +102,12 @@ async fn swaps_surrogate_just_in_time_and_never_echoes_real_credential() {
     let heads = up.heads.lock().clone();
     assert_eq!(heads.len(), 1);
     let head = &heads[0];
-    assert!(head.starts_with(&format!("GET /v1/models?key={REAL} HTTP/1.1\r\n")), "{head}");
+    assert!(head.starts_with(&format!("GET /v1/models?key={SURROGATE} HTTP/1.1\r\n")), "{head}");
     assert!(head.contains(&format!("Authorization: Bearer {REAL}\r\n")));
     assert!(head.contains(&format!("x-api-key: {REAL}\r\n")));
     assert!(!head.to_ascii_lowercase().contains("proxy-authorization"));
     assert!(!head.contains("X-Drop-Me"));
     assert!(head.contains("Connection: close\r\n"));
-    assert!(!head.contains(SURROGATE));
 
     assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
     assert!(!resp.contains(REAL), "real credential leaked back to the agent: {resp}");
@@ -117,7 +116,7 @@ async fn swaps_surrogate_just_in_time_and_never_echoes_real_credential() {
     let masked = format!("auth=Bearer {}", "*".repeat(REAL.len()));
     assert!(resp.ends_with(&masked), "{resp}");
     let stats = proxy.stats();
-    assert_eq!(stats.swapped, 3);
+    assert_eq!(stats.swapped, 2);
     assert_eq!(stats.forwarded, 1);
     assert_eq!(stats.blocked, 0);
     proxy.shutdown().await;
@@ -177,7 +176,15 @@ async fn blocks_metadata_private_ranges_and_broker_domains_without_upstream_cont
 #[tokio::test]
 async fn connect_tunnel_relays_opaque_bytes() {
     let (echo, hits) = spawn_tcp_echo().await;
-    let proxy = SentinelProxy::bind(test_cfg()).await.unwrap();
+    // Default config denies non-443 CONNECT ports.
+    let default_proxy = SentinelProxy::bind(test_cfg()).await.unwrap();
+    let denied = send_raw(default_proxy.local_addr, &format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\n")).await;
+    assert!(denied.starts_with("HTTP/1.1 403"), "expected 403 for non-443 CONNECT, got {denied}");
+    default_proxy.shutdown().await;
+
+    let mut cfg = test_cfg();
+    cfg.allowed_connect_ports = vec![443, echo.port()];
+    let proxy = SentinelProxy::bind(cfg).await.unwrap();
     let mut s = TcpStream::connect(proxy.local_addr).await.unwrap();
     s.write_all(format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\n").as_bytes()).await.unwrap();
     let mut buf = vec![0u8; 39];

@@ -132,6 +132,7 @@ pub(super) fn validate_k8s_api_version(api_version: &str, label: &str) -> Result
 }
 
 /// Connected `kube::Client` for `K8sTransport::HttpApi`.
+#[derive(Clone)]
 pub(super) struct K8sApiClient {
     client: Client,
     namespace: String,
@@ -214,7 +215,20 @@ impl K8sApiClient {
         let api: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), &self.namespace);
         match self.timed(self.timeout_ms, api.create(&PostParams::default(), np)).await? {
             Ok(_) => Ok(()),
-            Err(e) if is_api_status(&e, 409) => Ok(()),
+            Err(e) if is_api_status(&e, 409) => {
+                let name = np.metadata.name.as_deref().unwrap_or_default();
+                let existing = self
+                    .timed(self.timeout_ms, api.get(name))
+                    .await?
+                    .map_err(|ge| self.map_err(ge, "k8s API GET existing NetworkPolicy failed", secrets))?;
+                if existing.spec == np.spec {
+                    Ok(())
+                } else {
+                    Err(SwarmError::Sandbox(format!(
+                        "existing NetworkPolicy `{name}` does not match expected egress policy"
+                    )))
+                }
+            }
             Err(e) => Err(self.map_err(e, "k8s API create NetworkPolicy failed", secrets)),
         }
     }
@@ -285,8 +299,9 @@ impl K8sApiClient {
 
     pub(super) async fn wait_pod_ready(&self, name: &str, ready_timeout_s: u64) -> Result<()> {
         let secs = ready_timeout_s.max(1);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(secs));
         let api: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        let mut backoff_ms = 25u64;
         loop {
             let pod = self
                 .timed(self.timeout_ms, api.get(name))
@@ -297,10 +312,11 @@ impl K8sApiClient {
                 Ok(false) => {}
                 Err(reason) => return Err(SwarmError::Sandbox(format!("pod/{name} failed readiness: {reason}"))),
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(SwarmError::Timeout(secs * 1000));
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                return Err(SwarmError::Timeout(secs.saturating_mul(1000)));
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            backoff_ms = (backoff_ms.saturating_mul(2)).min(500);
         }
     }
 
@@ -313,8 +329,9 @@ impl K8sApiClient {
         ready_timeout_s: u64,
     ) -> Result<()> {
         let secs = ready_timeout_s.max(1);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(secs));
         let api = self.dynamic_api(api_version, kind, plural);
+        let mut backoff_ms = 25u64;
         loop {
             let obj = self
                 .timed(self.timeout_ms, api.get(name))
@@ -325,10 +342,11 @@ impl K8sApiClient {
                 Ok(false) => {}
                 Err(reason) => return Err(SwarmError::Sandbox(format!("{plural}/{name} failed readiness: {reason}"))),
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(SwarmError::Timeout(secs * 1000));
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                return Err(SwarmError::Timeout(secs.saturating_mul(1000)));
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            backoff_ms = (backoff_ms.saturating_mul(2)).min(500);
         }
     }
 
@@ -340,8 +358,9 @@ impl K8sApiClient {
         secrets: &[String],
     ) -> Result<String> {
         let secs = ready_timeout_s.max(1);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(secs));
         let api = self.dynamic_api(api_version, "SandboxClaim", "sandboxclaims");
+        let mut backoff_ms = 50u64;
         loop {
             let obj = self
                 .timed(self.timeout_ms, api.get(name))
@@ -350,10 +369,11 @@ impl K8sApiClient {
             if let Some(bound) = claim_sandbox_name(&obj.data) {
                 return Ok(bound);
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(SwarmError::Timeout(secs * 1000));
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                return Err(SwarmError::Timeout(secs.saturating_mul(1000)));
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            backoff_ms = (backoff_ms.saturating_mul(2)).min(1_000);
         }
     }
 

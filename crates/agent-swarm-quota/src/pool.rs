@@ -23,14 +23,7 @@ fn default_weight() -> u32 {
     1
 }
 
-/// Debug helper that prints env keys but never their values.
-struct RedactedEnv<'a>(&'a BTreeMap<String, String>);
-
-impl fmt::Debug for RedactedEnv<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_map().entries(self.0.keys().map(|k| (k, "<redacted>"))).finish()
-    }
-}
+use agent_swarm_core::RedactedMap as RedactedEnv;
 
 /// One credential (account / API key / subscription seat) for a provider.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,14 +342,14 @@ impl Inner {
             PoolStrategy::RoundRobin => {
                 let total: i64 = eligible.iter().map(|&i| slots[i].weight()).sum();
                 for &i in &eligible {
-                    slots[i].rr_current += slots[i].weight();
+                    slots[i].rr_current = slots[i].rr_current.saturating_add(slots[i].weight());
                 }
                 let pick = eligible
                     .iter()
                     .copied()
                     .max_by(|&a, &b| slots[a].rr_current.cmp(&slots[b].rr_current).then(b.cmp(&a)));
                 if let Some(p) = pick {
-                    slots[p].rr_current -= total;
+                    slots[p].rr_current = slots[p].rr_current.saturating_sub(total);
                 }
                 pick
             }
@@ -463,7 +456,7 @@ impl AuthPool {
         }
         for _ in 0..steps {
             for slot in &mut guard.slots {
-                slot.rr_current += slot.weight();
+                slot.rr_current = slot.rr_current.saturating_add(slot.weight());
             }
             if let Some((idx, _)) = guard
                 .slots
@@ -471,7 +464,7 @@ impl AuthPool {
                 .enumerate()
                 .max_by(|(ia, a), (ib, b)| a.rr_current.cmp(&b.rr_current).then(ib.cmp(ia)))
             {
-                guard.slots[idx].rr_current -= total;
+                guard.slots[idx].rr_current = guard.slots[idx].rr_current.saturating_sub(total);
             }
         }
     }
@@ -635,12 +628,22 @@ impl AuthPool {
                 .map(|secs| secs.saturating_mul(1_000));
             if let Some(r_ms) = primary_reset_ms {
                 s.reset_at_ms = Some(r_ms);
-                if snapshot.disposition == AgentQuotaDisposition::Exhausted && r_ms > probed_at_ms {
-                    let until = r_ms.min(probed_at_ms.saturating_add(MAX_HORIZON_MS));
+            }
+            match snapshot.disposition {
+                AgentQuotaDisposition::Exhausted => {
+                    let until = match primary_reset_ms {
+                        Some(r_ms) if r_ms > probed_at_ms => r_ms.min(probed_at_ms.saturating_add(MAX_HORIZON_MS)),
+                        _ => s
+                            .cooldown_until_ms
+                            .filter(|&c| c > probed_at_ms)
+                            .unwrap_or_else(|| probed_at_ms.saturating_add(60_000)),
+                    };
                     s.cooldown_until_ms = Some(until);
-                } else if snapshot.disposition == AgentQuotaDisposition::Available {
+                }
+                AgentQuotaDisposition::Available => {
                     s.cooldown_until_ms = None;
                 }
+                _ => {}
             }
             s.probed_at_ms = Some(probed_at_ms);
             s.quota_snapshot = Some(snapshot);

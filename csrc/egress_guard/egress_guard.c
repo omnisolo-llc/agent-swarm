@@ -35,6 +35,7 @@
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -43,55 +44,99 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <time.h>
 
+#define EG_MAX_PROXY_SPECS 8
 #define EG_MAX_PROXY_ADDRS 16
 #define EG_MAX_DOMAINS 64
 #define EG_MAX_DOMAIN_LEN 256
+#define EG_PROXY_DNS_TTL_SECS 30
+
+struct sigevent;
 
 typedef int (*connect_fn)(int, const struct sockaddr *, socklen_t);
 typedef ssize_t (*sendto_fn)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
 typedef ssize_t (*sendmsg_fn)(int, const struct msghdr *, int);
+typedef int (*sendmmsg_fn)(int, struct mmsghdr *, unsigned int, int);
 typedef int (*getaddrinfo_fn)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+typedef int (*getaddrinfo_a_fn)(int, struct gaicb *[], int, struct sigevent *);
 typedef void (*freeaddrinfo_fn)(struct addrinfo *);
 typedef struct hostent *(*gethostbyname_fn)(const char *);
 typedef struct hostent *(*gethostbyname2_fn)(const char *, int);
+typedef int (*gethostbyname_r_fn)(
+    const char *, struct hostent *, char *, size_t, struct hostent **, int *);
+typedef int (*gethostbyname2_r_fn)(
+    const char *, int, struct hostent *, char *, size_t, struct hostent **, int *);
+typedef int (*res_query_fn)(const char *, int, int, unsigned char *, int);
+typedef int (*res_send_fn)(const unsigned char *, int, unsigned char *, int);
 
 static connect_fn real_connect;
 static sendto_fn real_sendto;
 static sendmsg_fn real_sendmsg;
+static sendmmsg_fn real_sendmmsg;
 static getaddrinfo_fn real_getaddrinfo;
+static getaddrinfo_a_fn real_getaddrinfo_a;
 static freeaddrinfo_fn real_freeaddrinfo;
 static gethostbyname_fn real_gethostbyname;
 static gethostbyname2_fn real_gethostbyname2;
+static gethostbyname_r_fn real_gethostbyname_r;
+static gethostbyname2_r_fn real_gethostbyname2_r;
+static res_query_fn real_res_query;
+static res_query_fn real_res_search;
+static res_send_fn real_res_send;
 
-static int eg_require_proxy;
+static pthread_once_t eg_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t eg_proxy_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int eg_resolving_proxy;
+
+static int eg_require_proxy = 1; /* Fail closed until eg_init_once completes. */
 static int eg_allow_private_dns;
+static int eg_block_all_domains;
+
+struct eg_proxy_spec {
+    char host[EG_MAX_DOMAIN_LEN];
+    char port[16];
+    int is_literal;
+};
+
+static struct eg_proxy_spec eg_proxy_specs[EG_MAX_PROXY_SPECS];
+static size_t eg_proxy_spec_count;
+static int eg_has_hostname_proxy;
+static time_t eg_proxy_resolved_at;
 static struct sockaddr_storage eg_proxy[EG_MAX_PROXY_ADDRS];
 static size_t eg_proxy_count;
+
 static char eg_domains[EG_MAX_DOMAINS][EG_MAX_DOMAIN_LEN];
 static size_t eg_domain_count;
 
-static void *eg_sym(const char *name)
-{
-    return dlsym(RTLD_NEXT, name);
-}
+#define EG_LOAD_SYM(dst, name)              \
+    do {                                    \
+        void *sym_ = dlsym(RTLD_NEXT, name);\
+        memcpy(&(dst), &sym_, sizeof(dst)); \
+    } while (0)
 
 static void eg_resolve_symbols(void)
 {
-    if (!real_connect)
-        *(void **)&real_connect = eg_sym("connect");
-    if (!real_sendto)
-        *(void **)&real_sendto = eg_sym("sendto");
-    if (!real_sendmsg)
-        *(void **)&real_sendmsg = eg_sym("sendmsg");
-    if (!real_getaddrinfo)
-        *(void **)&real_getaddrinfo = eg_sym("getaddrinfo");
-    if (!real_freeaddrinfo)
-        *(void **)&real_freeaddrinfo = eg_sym("freeaddrinfo");
-    if (!real_gethostbyname)
-        *(void **)&real_gethostbyname = eg_sym("gethostbyname");
-    if (!real_gethostbyname2)
-        *(void **)&real_gethostbyname2 = eg_sym("gethostbyname2");
+    EG_LOAD_SYM(real_connect, "connect");
+    EG_LOAD_SYM(real_sendto, "sendto");
+    EG_LOAD_SYM(real_sendmsg, "sendmsg");
+    EG_LOAD_SYM(real_sendmmsg, "sendmmsg");
+    EG_LOAD_SYM(real_getaddrinfo, "getaddrinfo");
+    EG_LOAD_SYM(real_getaddrinfo_a, "getaddrinfo_a");
+    EG_LOAD_SYM(real_freeaddrinfo, "freeaddrinfo");
+    EG_LOAD_SYM(real_gethostbyname, "gethostbyname");
+    EG_LOAD_SYM(real_gethostbyname2, "gethostbyname2");
+    EG_LOAD_SYM(real_gethostbyname_r, "gethostbyname_r");
+    EG_LOAD_SYM(real_gethostbyname2_r, "gethostbyname2_r");
+    EG_LOAD_SYM(real_res_query, "__res_query");
+    if (!real_res_query)
+        EG_LOAD_SYM(real_res_query, "res_query");
+    EG_LOAD_SYM(real_res_search, "__res_search");
+    if (!real_res_search)
+        EG_LOAD_SYM(real_res_search, "res_search");
+    EG_LOAD_SYM(real_res_send, "__res_send");
+    if (!real_res_send)
+        EG_LOAD_SYM(real_res_send, "res_send");
 }
 
 static int eg_flag(const char *name)
@@ -116,23 +161,55 @@ static void eg_parse_domains(void)
     if (!list)
         return;
     const char *p = list;
-    while (*p && eg_domain_count < EG_MAX_DOMAINS) {
+    while (*p) {
         while (*p == ',' || *p == ' ' || *p == '\t')
             p++;
+        if (!*p)
+            break;
         const char *start = p;
         while (*p && *p != ',')
             p++;
         const char *end = p;
         while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
             end--;
-        if (end > start && (size_t)(end - start) < EG_MAX_DOMAIN_LEN) {
-            if (end - start > 2 && start[0] == '*' && start[1] == '.')
-                start += 2;
-            eg_copy_lower(eg_domains[eg_domain_count], EG_MAX_DOMAIN_LEN, start, (size_t)(end - start));
-            if (eg_domains[eg_domain_count][0] != '\0')
-                eg_domain_count++;
+        if (end <= start)
+            continue;
+        size_t len = (size_t)(end - start);
+        if (len >= EG_MAX_DOMAIN_LEN || eg_domain_count >= EG_MAX_DOMAINS) {
+            /* Fail closed rather than silently dropping a blocked-domain entry. */
+            eg_block_all_domains = 1;
+            return;
+        }
+        if (len > 2 && start[0] == '*' && start[1] == '.') {
+            start += 2;
+            len -= 2;
+        }
+        eg_copy_lower(eg_domains[eg_domain_count], EG_MAX_DOMAIN_LEN, start, len);
+        if (eg_domains[eg_domain_count][0] != '\0')
+            eg_domain_count++;
+    }
+}
+
+static void eg_add_proxy_literal(const char *host, const char *port)
+{
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    if (!real_getaddrinfo)
+        return;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+    if (real_getaddrinfo(host, port, &hints, &res) != 0)
+        return;
+    for (struct addrinfo *ai = res; ai && eg_proxy_count < EG_MAX_PROXY_ADDRS; ai = ai->ai_next) {
+        if (ai->ai_addrlen <= sizeof(struct sockaddr_storage)) {
+            memcpy(&eg_proxy[eg_proxy_count], ai->ai_addr, ai->ai_addrlen);
+            eg_proxy_count++;
         }
     }
+    if (res && real_freeaddrinfo)
+        real_freeaddrinfo(res);
 }
 
 static void eg_parse_one_proxy(const char *start, size_t len)
@@ -141,8 +218,10 @@ static void eg_parse_one_proxy(const char *start, size_t len)
     char *host;
     char *port;
     const char *raw;
+    struct in_addr v4;
+    struct in6_addr v6;
 
-    if (len == 0 || len >= sizeof(buf) || !real_getaddrinfo)
+    if (len == 0 || len >= sizeof(buf) || eg_proxy_spec_count >= EG_MAX_PROXY_SPECS)
         return;
     memcpy(buf, start, len);
     buf[len] = '\0';
@@ -170,25 +249,19 @@ static void eg_parse_one_proxy(const char *start, size_t len)
             return;
         *port++ = '\0';
     }
-    if (!*host || !*port)
+    if (!*host || !*port || strlen(host) >= EG_MAX_DOMAIN_LEN || strlen(port) >= 16)
         return;
 
-    struct addrinfo hints;
-    struct addrinfo *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_NUMERICSERV;
-    if (real_getaddrinfo(host, port, &hints, &res) != 0)
-        return;
-    for (struct addrinfo *ai = res; ai && eg_proxy_count < EG_MAX_PROXY_ADDRS; ai = ai->ai_next) {
-        if (ai->ai_addrlen <= sizeof(struct sockaddr_storage)) {
-            memcpy(&eg_proxy[eg_proxy_count], ai->ai_addr, ai->ai_addrlen);
-            eg_proxy_count++;
-        }
+    struct eg_proxy_spec *sp = &eg_proxy_specs[eg_proxy_spec_count];
+    memcpy(sp->host, host, strlen(host) + 1);
+    memcpy(sp->port, port, strlen(port) + 1);
+    sp->is_literal = (inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1);
+    eg_proxy_spec_count++;
+    if (sp->is_literal) {
+        eg_add_proxy_literal(sp->host, sp->port);
+    } else {
+        eg_has_hostname_proxy = 1;
     }
-    if (res && real_freeaddrinfo)
-        real_freeaddrinfo(res);
 }
 
 static void eg_parse_proxy(void)
@@ -197,7 +270,7 @@ static void eg_parse_proxy(void)
     if (!list || !*list)
         return;
     const char *p = list;
-    while (*p && eg_proxy_count < EG_MAX_PROXY_ADDRS) {
+    while (*p && eg_proxy_spec_count < EG_MAX_PROXY_SPECS) {
         while (*p == ',' || *p == ' ' || *p == '\t')
             p++;
         const char *start = p;
@@ -211,13 +284,58 @@ static void eg_parse_proxy(void)
     }
 }
 
-__attribute__((constructor)) static void eg_init(void)
+static void eg_refresh_hostname_proxies_locked(void)
+{
+    struct timespec ts;
+    time_t now;
+    if (!eg_has_hostname_proxy || !real_getaddrinfo || eg_resolving_proxy)
+        return;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return;
+    now = ts.tv_sec;
+    if (eg_proxy_resolved_at != 0 && now - eg_proxy_resolved_at < EG_PROXY_DNS_TTL_SECS)
+        return;
+    eg_resolving_proxy = 1;
+    eg_proxy_count = 0;
+    for (size_t i = 0; i < eg_proxy_spec_count && eg_proxy_count < EG_MAX_PROXY_ADDRS; i++) {
+        struct addrinfo hints;
+        struct addrinfo *res = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = eg_proxy_specs[i].is_literal ? (AI_NUMERICHOST | AI_NUMERICSERV) : AI_NUMERICSERV;
+        if (real_getaddrinfo(eg_proxy_specs[i].host, eg_proxy_specs[i].port, &hints, &res) == 0) {
+            for (struct addrinfo *ai = res; ai && eg_proxy_count < EG_MAX_PROXY_ADDRS; ai = ai->ai_next) {
+                if (ai->ai_addrlen <= sizeof(struct sockaddr_storage)) {
+                    memcpy(&eg_proxy[eg_proxy_count], ai->ai_addr, ai->ai_addrlen);
+                    eg_proxy_count++;
+                }
+            }
+            if (res && real_freeaddrinfo)
+                real_freeaddrinfo(res);
+        }
+    }
+    eg_proxy_resolved_at = now;
+    eg_resolving_proxy = 0;
+}
+
+static void eg_init_once(void)
 {
     eg_resolve_symbols();
-    eg_require_proxy = eg_flag("SWARM_EGRESS_REQUIRE_PROXY");
     eg_allow_private_dns = eg_flag("SWARM_EGRESS_ALLOW_PRIVATE_DNS");
     eg_parse_domains();
     eg_parse_proxy();
+    eg_require_proxy = eg_flag("SWARM_EGRESS_REQUIRE_PROXY");
+}
+
+static void eg_ensure_init(void)
+{
+    pthread_once(&eg_once, eg_init_once);
+}
+
+__attribute__((constructor)) static void eg_init(void)
+{
+    eg_ensure_init();
 }
 
 /* Canonical endpoint: IPv4 in host order, or a raw IPv6 address. */
@@ -265,9 +383,20 @@ static int eg_v4_private(uint32_t a)
     return (a & 0xFF000000U) == 0x00000000U    /* 0.0.0.0/8 */
         || (a & 0xFF000000U) == 0x0A000000U    /* 10.0.0.0/8 */
         || (a & 0xFFC00000U) == 0x64400000U    /* 100.64.0.0/10 */
+        || (a & 0xFF000000U) == 0x7F000000U    /* 127.0.0.0/8 */
         || (a & 0xFFFF0000U) == 0xA9FE0000U    /* 169.254.0.0/16 */
         || (a & 0xFFF00000U) == 0xAC100000U    /* 172.16.0.0/12 */
-        || (a & 0xFFFF0000U) == 0xC0A80000U;   /* 192.168.0.0/16 */
+        || (a & 0xFFFFFF00U) == 0xC0000000U    /* 192.0.0.0/24 */
+        || (a & 0xFFFF0000U) == 0xC0A80000U    /* 192.168.0.0/16 */
+        || (a & 0xFFFE0000U) == 0xC6120000U    /* 198.18.0.0/15 */
+        || a >= 0xE0000000U;                   /* 224.0.0.0/4+ */
+}
+
+static int eg_v4_rfc1918(uint32_t a)
+{
+    return (a & 0xFF000000U) == 0x0A000000U
+        || (a & 0xFFF00000U) == 0xAC100000U
+        || (a & 0xFFFF0000U) == 0xC0A80000U;
 }
 
 static uint32_t eg_load_v4(const unsigned char *p)
@@ -275,14 +404,37 @@ static uint32_t eg_load_v4(const unsigned char *p)
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
+static int eg_v6_is_zero(const unsigned char *a, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != 0)
+            return 0;
+    }
+    return 1;
+}
+
 static int eg_v6_private(const unsigned char *a)
 {
     static const unsigned char nat64[12] = {0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0};
 
+    if (eg_v6_is_zero(a, 12))                      /* ::/96 incl. :: and ::1 */
+        return 1;
     if ((a[0] & 0xFE) == 0xFC)                     /* fc00::/7 */
         return 1;
     if (a[0] == 0xFE && (a[1] & 0xC0) == 0x80)     /* fe80::/10 */
         return 1;
+    if (a[0] == 0xFE && (a[1] & 0xC0) == 0xC0)     /* fec0::/10 */
+        return 1;
+    if (a[0] == 0xFF)                              /* ff00::/8 */
+        return 1;
+    if (a[0] == 0x00 && a[1] == 0x64 && a[2] == 0xFF && a[3] == 0x9B && a[4] == 0x00 && a[5] == 0x01)
+        return 1;                                  /* 64:ff9b:1::/48 */
+    if (a[0] == 0x20 && a[1] == 0x01 && a[2] == 0x00 && a[3] == 0x00)
+        return 1;                                  /* 2001::/32 Teredo */
+    if (a[0] == 0x20 && a[1] == 0x01 && a[2] == 0x0D && a[3] == 0xB8)
+        return 1;                                  /* 2001:db8::/32 */
+    if (a[0] == 0x01 && a[1] == 0x00 && eg_v6_is_zero(a + 2, 6))
+        return 1;                                  /* 100::/64 */
     if (memcmp(a, nat64, sizeof(nat64)) == 0)      /* 64:ff9b::/96 */
         return eg_v4_private(eg_load_v4(a + 12));
     if (a[0] == 0x20 && a[1] == 0x02)              /* 2002::/16 */
@@ -290,8 +442,47 @@ static int eg_v6_private(const unsigned char *a)
     return 0;
 }
 
-static int eg_is_proxy(const struct eg_endpoint *ep)
+static int eg_v6_is_ec2_imds(const unsigned char *a)
 {
+    static const unsigned char imds[16] = {
+        0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54
+    };
+    return memcmp(a, imds, sizeof(imds)) == 0;
+}
+
+static int eg_is_stream_socket(int fd)
+{
+    int stype = 0;
+    socklen_t slen = (socklen_t)sizeof(stype);
+    if (fd < 0)
+        return 0;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0)
+        return 0;
+    return stype == SOCK_STREAM;
+}
+
+static int eg_is_proxy(int fd, const struct eg_endpoint *ep)
+{
+    int found = 0;
+    if (!eg_is_stream_socket(fd))
+        return 0;
+    if (eg_has_hostname_proxy) {
+        pthread_mutex_lock(&eg_proxy_mu);
+        eg_refresh_hostname_proxies_locked();
+        for (size_t i = 0; i < eg_proxy_count; i++) {
+            struct eg_endpoint px;
+            if (eg_endpoint_from((const struct sockaddr *)&eg_proxy[i], sizeof(eg_proxy[i]), &px) != 0)
+                continue;
+            if (px.port != ep->port || px.is_v4 != ep->is_v4)
+                continue;
+            if (ep->is_v4 ? px.v4 == ep->v4 : memcmp(px.v6, ep->v6, 16) == 0) {
+                found = 1;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&eg_proxy_mu);
+        return found;
+    }
     for (size_t i = 0; i < eg_proxy_count; i++) {
         struct eg_endpoint px;
         if (eg_endpoint_from((const struct sockaddr *)&eg_proxy[i], sizeof(eg_proxy[i]), &px) != 0)
@@ -305,7 +496,7 @@ static int eg_is_proxy(const struct eg_endpoint *ep)
 }
 
 /* Returns 1 when the destination may be reached. */
-static int eg_allowed(const struct sockaddr *sa, socklen_t len)
+static int eg_allowed(int fd, const struct sockaddr *sa, socklen_t len)
 {
     struct eg_endpoint ep;
 
@@ -326,31 +517,68 @@ static int eg_allowed(const struct sockaddr *sa, socklen_t len)
     }
     if (eg_endpoint_from(sa, len, &ep) != 0)
         return 0;
-    if (eg_is_proxy(&ep))
+    if (eg_is_proxy(fd, &ep))
         return 1;
     if (eg_require_proxy)
         return 0;
     if (ep.is_v4 ? eg_v4_private(ep.v4) : eg_v6_private(ep.v6)) {
-        int link_local = ep.is_v4 && (ep.v4 & 0xFFFF0000U) == 0xA9FE0000U;
-        return eg_allow_private_dns && ep.port == 53 && !link_local;
+        if (!eg_allow_private_dns || ep.port != 53)
+            return 0;
+        if (ep.is_v4)
+            return eg_v4_rfc1918(ep.v4);
+        /* Deny IPv6 link-local (fe80::/10) and EC2 IPv6 IMDS (fd00:ec2::254). */
+        if ((ep.v6[0] == 0xFE && (ep.v6[1] & 0xC0) == 0x80) || eg_v6_is_ec2_imds(ep.v6))
+            return 0;
+        return (ep.v6[0] & 0xFE) == 0xFC;
     }
     return 1;
+}
+
+static int eg_ends_with(const char *s, size_t sl, const char *suf, size_t sufl)
+{
+    return sl >= sufl && memcmp(s + sl - sufl, suf, sufl) == 0;
 }
 
 static int eg_domain_blocked(const char *name)
 {
     char host[EG_MAX_DOMAIN_LEN];
+    size_t raw_len;
     size_t hl;
 
-    if (!name || eg_domain_count == 0)
+    if (!name)
         return 0;
-    eg_copy_lower(host, sizeof(host), name, strlen(name));
+    if (eg_block_all_domains)
+        return 1;
+    if (eg_domain_count == 0)
+        return 0;
+    raw_len = strlen(name);
+    if (raw_len >= EG_MAX_DOMAIN_LEN)
+        return 1; /* Fail closed on overlong domain names instead of truncating. */
+    eg_copy_lower(host, sizeof(host), name, raw_len);
     hl = strlen(host);
     for (size_t i = 0; i < eg_domain_count; i++) {
-        size_t dl = strlen(eg_domains[i]);
-        if (hl == dl && memcmp(host, eg_domains[i], dl) == 0)
+        const char *pat = eg_domains[i];
+        size_t dl = strlen(pat);
+        if (dl > 1 && pat[0] == '*') {
+            const char *tail = pat + 1;
+            size_t tl = dl - 1;
+            if (eg_ends_with(host, hl, tail, tl))
+                return 1;
+            const char *lbl = host;
+            for (const char *c = host; ; c++) {
+                if (*c == '.' || *c == '\0') {
+                    if (eg_ends_with(lbl, (size_t)(c - lbl), tail, tl))
+                        return 1;
+                    if (*c == '\0')
+                        break;
+                    lbl = c + 1;
+                }
+            }
+            continue;
+        }
+        if (hl == dl && memcmp(host, pat, dl) == 0)
             return 1;
-        if (hl > dl && host[hl - dl - 1] == '.' && memcmp(host + hl - dl, eg_domains[i], dl) == 0)
+        if (hl > dl && host[hl - dl - 1] == '.' && memcmp(host + hl - dl, pat, dl) == 0)
             return 1;
     }
     return 0;
@@ -358,9 +586,8 @@ static int eg_domain_blocked(const char *name)
 
 int connect(int fd, const struct sockaddr *addr, socklen_t len)
 {
-    if (!real_connect)
-        eg_resolve_symbols();
-    if (!eg_allowed(addr, len)) {
+    eg_ensure_init();
+    if (!eg_resolving_proxy && !eg_allowed(fd, addr, len)) {
         errno = EACCES;
         return -1;
     }
@@ -373,9 +600,8 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len)
 
 ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *addr, socklen_t len)
 {
-    if (!real_sendto)
-        eg_resolve_symbols();
-    if (addr && !eg_allowed(addr, len)) {
+    eg_ensure_init();
+    if (!eg_resolving_proxy && addr && !eg_allowed(fd, addr, len)) {
         errno = EACCES;
         return -1;
     }
@@ -388,9 +614,9 @@ ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockad
 
 ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 {
-    if (!real_sendmsg)
-        eg_resolve_symbols();
-    if (msg && msg->msg_name && !eg_allowed((const struct sockaddr *)msg->msg_name, msg->msg_namelen)) {
+    eg_ensure_init();
+    if (!eg_resolving_proxy && msg && msg->msg_name
+        && !eg_allowed(fd, (const struct sockaddr *)msg->msg_name, msg->msg_namelen)) {
         errno = EACCES;
         return -1;
     }
@@ -401,10 +627,28 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
     return real_sendmsg(fd, msg, flags);
 }
 
+int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags)
+{
+    eg_ensure_init();
+    if (!eg_resolving_proxy && msgvec) {
+        for (unsigned int i = 0; i < vlen; i++) {
+            const struct msghdr *m = &msgvec[i].msg_hdr;
+            if (m->msg_name && !eg_allowed(fd, (const struct sockaddr *)m->msg_name, m->msg_namelen)) {
+                errno = EACCES;
+                return -1;
+            }
+        }
+    }
+    if (!real_sendmmsg) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return real_sendmmsg(fd, msgvec, vlen, flags);
+}
+
 int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
 {
-    if (!real_getaddrinfo)
-        eg_resolve_symbols();
+    eg_ensure_init();
     if (eg_domain_blocked(node))
         return EAI_FAIL;
     if (!real_getaddrinfo)
@@ -412,10 +656,23 @@ int getaddrinfo(const char *node, const char *service, const struct addrinfo *hi
     return real_getaddrinfo(node, service, hints, res);
 }
 
+int getaddrinfo_a(int mode, struct gaicb *list[restrict], int nitems, struct sigevent *restrict sevp)
+{
+    eg_ensure_init();
+    if (list && nitems > 0) {
+        for (int i = 0; i < nitems; i++) {
+            if (list[i] && eg_domain_blocked(list[i]->ar_name))
+                return EAI_FAIL;
+        }
+    }
+    if (!real_getaddrinfo_a)
+        return EAI_SYSTEM;
+    return real_getaddrinfo_a(mode, list, nitems, sevp);
+}
+
 struct hostent *gethostbyname(const char *name)
 {
-    if (!real_gethostbyname)
-        eg_resolve_symbols();
+    eg_ensure_init();
     if (eg_domain_blocked(name) || !real_gethostbyname) {
         h_errno = HOST_NOT_FOUND;
         return NULL;
@@ -425,11 +682,94 @@ struct hostent *gethostbyname(const char *name)
 
 struct hostent *gethostbyname2(const char *name, int af)
 {
-    if (!real_gethostbyname2)
-        eg_resolve_symbols();
+    eg_ensure_init();
     if (eg_domain_blocked(name) || !real_gethostbyname2) {
         h_errno = HOST_NOT_FOUND;
         return NULL;
     }
     return real_gethostbyname2(name, af);
+}
+
+int gethostbyname_r(
+    const char *name,
+    struct hostent *ret,
+    char *buf,
+    size_t buflen,
+    struct hostent **result,
+    int *h_errnop)
+{
+    eg_ensure_init();
+    if (eg_domain_blocked(name) || !real_gethostbyname_r) {
+        if (result)
+            *result = NULL;
+        if (h_errnop)
+            *h_errnop = HOST_NOT_FOUND;
+        return real_gethostbyname_r ? 0 : ENOSYS;
+    }
+    return real_gethostbyname_r(name, ret, buf, buflen, result, h_errnop);
+}
+
+int gethostbyname2_r(
+    const char *name,
+    int af,
+    struct hostent *ret,
+    char *buf,
+    size_t buflen,
+    struct hostent **result,
+    int *h_errnop)
+{
+    eg_ensure_init();
+    if (eg_domain_blocked(name) || !real_gethostbyname2_r) {
+        if (result)
+            *result = NULL;
+        if (h_errnop)
+            *h_errnop = HOST_NOT_FOUND;
+        return real_gethostbyname2_r ? 0 : ENOSYS;
+    }
+    return real_gethostbyname2_r(name, af, ret, buf, buflen, result, h_errnop);
+}
+
+int __res_query(const char *dname, int class, int type, unsigned char *answer, int anslen)
+{
+    eg_ensure_init();
+    if (eg_require_proxy || eg_domain_blocked(dname) || !real_res_query) {
+        errno = EACCES;
+        return -1;
+    }
+    return real_res_query(dname, class, type, answer, anslen);
+}
+
+int res_query(const char *dname, int class, int type, unsigned char *answer, int anslen)
+{
+    return __res_query(dname, class, type, answer, anslen);
+}
+
+int __res_search(const char *dname, int class, int type, unsigned char *answer, int anslen)
+{
+    eg_ensure_init();
+    if (eg_require_proxy || eg_domain_blocked(dname) || !real_res_search) {
+        errno = EACCES;
+        return -1;
+    }
+    return real_res_search(dname, class, type, answer, anslen);
+}
+
+int res_search(const char *dname, int class, int type, unsigned char *answer, int anslen)
+{
+    return __res_search(dname, class, type, answer, anslen);
+}
+
+int __res_send(const unsigned char *msg, int msglen, unsigned char *answer, int anslen)
+{
+    eg_ensure_init();
+    if (eg_require_proxy || eg_block_all_domains || eg_domain_count > 0 || !real_res_send) {
+        errno = EACCES;
+        return -1;
+    }
+    return real_res_send(msg, msglen, answer, anslen);
+}
+
+int res_send(const unsigned char *msg, int msglen, unsigned char *answer, int anslen)
+{
+    return __res_send(msg, msglen, answer, anslen);
 }

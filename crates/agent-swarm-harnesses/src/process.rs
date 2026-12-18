@@ -1,7 +1,7 @@
 //! Process-group managed child processes with graceful escalation and zombie reaping.
 
 use agent_swarm_core::{ProcessSpec, Result, SwarmError, encode_guest_env_stdin};
-use agent_swarm_sandbox::TrackedChildGuard;
+use agent_swarm_sandbox::{ProcessGroupGuard, TrackedChildGuard};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::process::Stdio;
@@ -12,37 +12,31 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// Number of stderr lines retained for diagnostics.
 const STDERR_TAIL_LINES: usize = 64;
+/// Timeout for writing the initial `guest_env_stdin` preamble to a child process.
+const GUEST_ENV_STDIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Sends `SIGKILL` to a process group when dropped unless disarmed.
 ///
 /// Guarantees that no agent process tree outlives its owner, even on panic.
 #[derive(Debug)]
 pub struct ZombieReaperGuard {
-    pgid: Option<i32>,
+    inner: ProcessGroupGuard,
 }
 
 impl ZombieReaperGuard {
     /// Guard the process group `pgid`.
     pub fn new(pgid: i32) -> Self {
-        Self { pgid: (pgid > 1).then_some(pgid) }
+        Self { inner: ProcessGroupGuard::new(u32::try_from(pgid).ok().filter(|&g| g > 1)) }
     }
 
     /// Disarm (the group was already reaped).
     pub fn disarm(&mut self) {
-        self.pgid = None;
+        self.inner.disarm();
     }
 
     /// Process group being guarded.
     pub fn pgid(&self) -> Option<i32> {
-        self.pgid
-    }
-}
-
-impl Drop for ZombieReaperGuard {
-    fn drop(&mut self) {
-        if let Some(pgid) = self.pgid.take() {
-            signal_group(pgid, libc::SIGKILL);
-        }
+        self.inner.pgid()
     }
 }
 
@@ -135,8 +129,13 @@ impl ManagedChild {
             stderr_task,
         };
         if let Some(payload) = stdin_env_payload {
-            let _ = stdin.write_all(&payload).await;
-            let _ = stdin.flush().await;
+            tokio::time::timeout(GUEST_ENV_STDIN_TIMEOUT, async {
+                stdin.write_all(&payload).await?;
+                stdin.flush().await
+            })
+            .await
+            .map_err(|_| SwarmError::Timeout(u64::try_from(GUEST_ENV_STDIN_TIMEOUT.as_millis()).unwrap_or(u64::MAX)))?
+            .map_err(|e| SwarmError::Harness(format!("failed to deliver guest env over stdin: {e}")))?;
         }
         Ok((managed, ChildIo { stdin, stdout: BufReader::new(stdout) }))
     }
@@ -175,8 +174,10 @@ impl ManagedChild {
     /// Use after the child exited so diagnostics (e.g. quota errors printed to
     /// stderr) are fully captured before being inspected.
     pub async fn stderr_drained(&mut self, timeout: Duration) -> Vec<String> {
-        if let Some(task) = self.stderr_task.take() {
-            let _ = tokio::time::timeout(timeout, task).await;
+        if let Some(mut task) = self.stderr_task.take() {
+            if tokio::time::timeout(timeout, &mut task).await.is_err() {
+                task.abort();
+            }
         }
         self.stderr_tail()
     }

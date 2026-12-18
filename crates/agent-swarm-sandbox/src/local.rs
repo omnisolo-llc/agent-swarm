@@ -1,46 +1,29 @@
 //! Local process sandbox: scrubbed environment, isolated `0700` per-session
 //! `HOME`/`TMPDIR`/`XDG_*`, optional bubblewrap wrapping, orphan reaping.
 
-use crate::docker::check_min_tier;
-use crate::env_guard::{is_forbidden_env_key, session_cleanup_roots_opts, session_scoped_handle_opts};
+use crate::docker::{check_min_tier, pid_alive};
+use crate::env_guard::{
+    EnvPolicy, PROTECTED_KEYS, is_swarm_mcp_env_key, is_under_allowed_roots, session_cleanup_roots_opts,
+    session_scoped_handle_opts,
+};
+use crate::process_utils::{copy_file_mode_0600_bounded, create_dir_mode_0700};
 use crate::provider::SandboxProvider;
 use agent_swarm_core::{
-    NetworkMode, ProcessSpec, Result, SandboxHandle, SandboxSpec, SandboxTier, SwarmError, WorkspaceIsolation, now_ms,
+    NetworkMode, POSIX_ENV_EXEC, ProcessSpec, Result, SandboxHandle, SandboxSpec, SandboxTier, SwarmError,
+    WorkspaceIsolation, is_safe_argv_env, now_ms,
 };
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// Marker file identifying a directory as an agent-swarm local sandbox.
+/// Marker file name (kept for public compatibility; stored under `base_dir/.meta/<id>.json`).
 pub const SANDBOX_MARKER: &str = ".agent-swarm-sandbox.json";
-
-/// Environment keys owned by the sandbox; agent env can never override them.
-const PROTECTED_KEYS: &[&str] = &[
-    "HOME",
-    "TMPDIR",
-    "TMP",
-    "TEMP",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_RUNTIME_DIR",
-    "AGENT_SWARM_SANDBOX_ID",
-    "AGENT_SWARM_SESSION_ID",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-    "SWARM_EGRESS_REQUIRE_PROXY",
-    "SWARM_EGRESS_PROXY",
-];
+const META_DIR: &str = ".meta";
+const MAX_COPY_DEPTH: usize = 32;
+const MAX_COPY_FILES: usize = 10_000;
+const MAX_COPY_BYTES: u64 = 512 << 20;
 
 /// Configuration of the local provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +36,15 @@ pub struct LocalProcessConfig {
     pub use_bwrap: bool,
     /// Path of the bubblewrap binary.
     pub bwrap_path: String,
+    /// Environment sanitization policy applied to sandbox and exec variables.
+    #[serde(default)]
+    pub env_policy: EnvPolicy,
+    /// Refuse `source_workspace` outside `allowed_bind_roots`.
+    #[serde(default)]
+    pub deny_host_bind_mounts: bool,
+    /// Allowed host directories when `deny_host_bind_mounts` is `true`.
+    #[serde(default)]
+    pub allowed_bind_roots: Vec<PathBuf>,
 }
 
 impl LocalProcessConfig {
@@ -63,6 +55,9 @@ impl LocalProcessConfig {
             path: "/usr/local/bin:/usr/bin:/bin".into(),
             use_bwrap: false,
             bwrap_path: "bwrap".into(),
+            env_policy: EnvPolicy::default(),
+            deny_host_bind_mounts: false,
+            allowed_bind_roots: Vec::new(),
         }
     }
 
@@ -72,9 +67,16 @@ impl LocalProcessConfig {
         self.use_bwrap = enabled;
         self
     }
+
+    /// Set the environment sanitization policy.
+    #[must_use]
+    pub fn with_env_policy(mut self, policy: EnvPolicy) -> Self {
+        self.env_policy = policy;
+        self
+    }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Marker {
     id: String,
     owner_pid: u32,
@@ -83,34 +85,65 @@ struct Marker {
     source_workspace: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone)]
+struct LiveEntry {
+    network: NetworkMode,
+    workspace_mode: WorkspaceIsolation,
+    source_workspace: Option<PathBuf>,
+}
+
 /// Local process provider.
 #[derive(Debug)]
 pub struct LocalProcessProvider {
     cfg: LocalProcessConfig,
-    live: Mutex<HashMap<String, NetworkMode>>,
+    live: Mutex<HashMap<String, LiveEntry>>,
 }
 
 fn make_private_dir(path: &Path) -> Result<()> {
-    std::fs::create_dir_all(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    create_dir_mode_0700(path)?;
     Ok(())
 }
 
-fn wipe_dir_contents(path: &Path) -> Result<()> {
-    if !path.exists() {
-        return make_private_dir(path);
+/// Verify no existing component between `anchor` and `target` (inclusive) is a symlink.
+fn ensure_no_symlink_under(anchor: &Path, target: &Path) -> Result<()> {
+    let rel =
+        target.strip_prefix(anchor).map_err(|_| SwarmError::Sandbox("sandbox path escaped sandbox root".into()))?;
+    let mut cur = anchor.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SwarmError::Sandbox(format!("refusing to traverse symlink `{}`", cur.display())));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn wipe_dir_contents(anchor: &Path, path: &Path) -> Result<()> {
+    ensure_no_symlink_under(anchor, path)?;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return make_private_dir(path),
+        Err(e) => return Err(e.into()),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(SwarmError::Sandbox(format!("refusing to wipe non-directory/symlink `{}`", path.display())));
+        }
+        Ok(_) => {}
     }
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
         let p = entry.path();
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(&p)?;
-        } else {
+        let ty = entry.file_type()?;
+        if ty.is_symlink() || !ty.is_dir() {
             std::fs::remove_file(&p)?;
+        } else {
+            std::fs::remove_dir_all(&p)?;
         }
     }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    Ok(())
+    make_private_dir(path)
 }
 
 fn lexical_normalize_within_root(rel: &Path) -> Option<PathBuf> {
@@ -121,9 +154,7 @@ fn lexical_normalize_within_root(rel: &Path) -> Option<PathBuf> {
             Component::CurDir => {}
             Component::Normal(part) => normalized.push(part),
             Component::ParentDir => {
-                if !normalized.pop() {
-                    return None;
-                }
+                normalized.pop().then_some(())?;
             }
             Component::RootDir | Component::Prefix(_) => return None,
         }
@@ -131,8 +162,23 @@ fn lexical_normalize_within_root(rel: &Path) -> Option<PathBuf> {
     Some(normalized)
 }
 
-fn copy_tree_checked(root_canon: &Path, src: &Path, dst: &Path, rel_dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst)?;
+struct CopyBudget {
+    files: usize,
+    bytes: u64,
+}
+
+fn copy_tree_checked(
+    root_canon: &Path,
+    src: &Path,
+    dst: &Path,
+    rel_dir: &Path,
+    depth: usize,
+    budget: &mut CopyBudget,
+) -> Result<()> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(SwarmError::Sandbox("ephemeral worktree exceeds maximum directory depth".into()));
+    }
+    make_private_dir(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
@@ -140,9 +186,15 @@ fn copy_tree_checked(root_canon: &Path, src: &Path, dst: &Path, rel_dir: &Path) 
         let entry_path = entry.path();
         let to = dst.join(&name);
         if ty.is_dir() {
-            copy_tree_checked(root_canon, &entry_path, &to, &rel_dir.join(&name))?;
+            copy_tree_checked(root_canon, &entry_path, &to, &rel_dir.join(&name), depth + 1, budget)?;
         } else if ty.is_file() {
-            std::fs::copy(&entry_path, &to)?;
+            budget.files = budget.files.saturating_add(1);
+            if budget.files > MAX_COPY_FILES {
+                return Err(SwarmError::Sandbox("ephemeral worktree exceeds maximum file count".into()));
+            }
+            let remaining = MAX_COPY_BYTES.saturating_sub(budget.bytes);
+            let copied = copy_file_mode_0600_bounded(&entry_path, &to, remaining)?;
+            budget.bytes = budget.bytes.saturating_add(copied);
         } else if ty.is_symlink() {
             let target = std::fs::read_link(&entry_path)?;
             if target.is_absolute() {
@@ -155,7 +207,6 @@ fn copy_tree_checked(root_canon: &Path, src: &Path, dst: &Path, rel_dir: &Path) 
             if lexical_normalize_within_root(&joined_rel).is_none() {
                 return Err(SwarmError::Sandbox(format!("symlink `{}` escapes workspace root", entry_path.display())));
             }
-            // If the target exists on disk, also verify chained symlinks stay inside root_canon.
             if let Ok(resolved) = std::fs::canonicalize(&entry_path) {
                 if !resolved.starts_with(root_canon) {
                     return Err(SwarmError::Sandbox(format!(
@@ -170,16 +221,11 @@ fn copy_tree_checked(root_canon: &Path, src: &Path, dst: &Path, rel_dir: &Path) 
     Ok(())
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+fn copy_tree(root: &Path, src: &Path, dst: &Path) -> Result<()> {
     let root_canon = std::fs::canonicalize(src)?;
-    copy_tree_checked(&root_canon, &root_canon, dst, Path::new(""))
-}
-
-fn pid_alive(pid: u32) -> bool {
-    let Ok(pid) = i32::try_from(pid) else { return false };
-    // SAFETY: signal 0 performs only an existence/permission check.
-    let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    let _ = root;
+    let mut budget = CopyBudget { files: 0, bytes: 0 };
+    copy_tree_checked(&root_canon, &root_canon, dst, Path::new(""), 0, &mut budget)
 }
 
 fn validate_id(id: &str) -> Result<()> {
@@ -187,10 +233,17 @@ fn validate_id(id: &str) -> Result<()> {
     if ok { Ok(()) } else { Err(SwarmError::InvalidRequest(format!("invalid sandbox id `{id}`"))) }
 }
 
+async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| SwarmError::Sandbox(format!("sandbox filesystem worker failed: {e}")))?
+}
+
 impl LocalProcessProvider {
-    /// Create a provider; the base directory is created with mode `0700`.
+    /// Create a provider; the base and metadata directories are created with mode `0700`.
     pub fn new(cfg: LocalProcessConfig) -> Result<Self> {
         make_private_dir(&cfg.base_dir)?;
+        make_private_dir(&cfg.base_dir.join(META_DIR))?;
         Ok(Self { cfg, live: Mutex::new(HashMap::new()) })
     }
 
@@ -202,6 +255,10 @@ impl LocalProcessProvider {
     /// Number of sandboxes created by this provider and not yet destroyed.
     pub fn live_count(&self) -> usize {
         self.live.lock().len()
+    }
+
+    fn meta_path(base_dir: &Path, id: &str) -> PathBuf {
+        base_dir.join(META_DIR).join(format!("{id}.json"))
     }
 
     fn layout(root: &Path) -> [PathBuf; 7] {
@@ -216,8 +273,46 @@ impl LocalProcessProvider {
         ]
     }
 
-    fn read_marker(root: &Path) -> Option<Marker> {
-        let raw = std::fs::read(root.join(SANDBOX_MARKER)).ok()?;
+    fn check_handle(&self, handle: &SandboxHandle) -> Result<PathBuf> {
+        if handle.provider != "local" {
+            return Err(SwarmError::Sandbox(format!("handle `{}` does not belong to the local provider", handle.id)));
+        }
+        validate_id(&handle.id)?;
+        let expected_root = self.cfg.base_dir.join(&handle.id);
+        if expected_root != handle.root {
+            return Err(SwarmError::Sandbox("handle root does not belong to this provider".into()));
+        }
+        Ok(expected_root)
+    }
+
+    fn write_marker(base_dir: &Path, marker: &Marker) -> Result<()> {
+        let meta_dir = base_dir.join(META_DIR);
+        make_private_dir(&meta_dir)?;
+        let path = Self::meta_path(base_dir, &marker.id);
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)?;
+            f.write_all(&serde_json::to_vec(marker)?)?;
+        }
+        #[cfg(not(unix))]
+        std::fs::write(&path, serde_json::to_vec(marker)?)?;
+        Ok(())
+    }
+
+    fn read_marker_file(path: &Path) -> Option<Marker> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 * 1024 {
+            return None;
+        }
+        let raw = std::fs::read(path).ok()?;
         serde_json::from_slice(&raw).ok()
     }
 
@@ -226,12 +321,12 @@ impl LocalProcessProvider {
         match (mode, source) {
             (WorkspaceIsolation::SharedReadOnly, Some(src)) => Ok(src.to_path_buf()),
             (WorkspaceIsolation::EphemeralWorktree, Some(src)) => {
-                wipe_dir_contents(&work)?;
-                copy_tree(src, &work)?;
+                wipe_dir_contents(root, &work)?;
+                copy_tree(root, src, &work)?;
                 Ok(work)
             }
             _ => {
-                wipe_dir_contents(&work)?;
+                wipe_dir_contents(root, &work)?;
                 Ok(work)
             }
         }
@@ -242,10 +337,9 @@ impl LocalProcessProvider {
         handle: &SandboxHandle,
         spec: ProcessSpec,
         cwd: PathBuf,
-        net_none: bool,
+        network: &NetworkMode,
         shared_ro: bool,
-    ) -> ProcessSpec {
-        let root = handle.root.to_string_lossy().into_owned();
+    ) -> Result<ProcessSpec> {
         let mut args: Vec<String> = vec![
             "--ro-bind".into(),
             "/".into(),
@@ -260,32 +354,74 @@ impl LocalProcessProvider {
             "/home".into(),
             "--tmpfs".into(),
             "/root".into(),
-            "--bind".into(),
-            root.clone(),
-            root,
+            "--tmpfs".into(),
+            "/run".into(),
+            "--tmpfs".into(),
+            "/var/tmp".into(),
         ];
+        // Mask `base_dir` (and `.meta` + sibling sandboxes) when outside the standard tmpfs masks.
+        let masked_by_default =
+            ["/tmp", "/home", "/root", "/run", "/var/tmp"].iter().any(|p| self.cfg.base_dir.starts_with(p));
+        if !masked_by_default && self.cfg.base_dir != Path::new("/") {
+            let base_s = self.cfg.base_dir.to_string_lossy().into_owned();
+            args.extend(["--tmpfs".into(), base_s]);
+        }
+        // Bind only the session's subdirectories, never `handle.root` itself.
+        for sub in ["home", "tmp", "xdg"] {
+            let p = handle.root.join(sub).to_string_lossy().into_owned();
+            args.extend(["--bind".into(), p.clone(), p]);
+        }
         if shared_ro {
             let wd = handle.workdir.to_string_lossy().into_owned();
             args.extend(["--ro-bind".into(), wd.clone(), wd]);
+        } else {
+            let w = handle.root.join("work").to_string_lossy().into_owned();
+            args.extend(["--bind".into(), w.clone(), w]);
         }
         args.extend([
+            "--new-session".into(),
+            "--cap-drop".into(),
+            "ALL".into(),
             "--unshare-pid".into(),
             "--unshare-ipc".into(),
             "--unshare-uts".into(),
+            "--unshare-cgroup".into(),
+            "--clearenv".into(),
             "--die-with-parent".into(),
         ]);
-        if net_none {
+        if !matches!(network, NetworkMode::Host) {
             args.push("--unshare-net".into());
         }
-        args.extend(["--chdir".into(), cwd.to_string_lossy().into_owned(), "--".into(), spec.program]);
-        args.extend(spec.args);
-        ProcessSpec {
+        // Never place untrusted guest env vars onto the host `bwrap` process env;
+        // pass safe baseline vars via `--setenv` and everything else via stdin.
+        let mut stdin_env = spec.guest_env_stdin;
+        for (k, v) in spec.env {
+            if is_safe_argv_env(&k, &v) {
+                args.extend(["--setenv".into(), k, v]);
+            } else {
+                stdin_env.insert(k, v);
+            }
+        }
+        let cwd_s = cwd.to_string_lossy().into_owned();
+        args.extend(["--chdir".into(), cwd_s.clone(), "--".into()]);
+        if stdin_env.is_empty() {
+            args.push(spec.program);
+            args.extend(spec.args);
+        } else {
+            args.extend(["/bin/sh".into(), "-c".into(), POSIX_ENV_EXEC.into(), cwd_s, spec.program]);
+            args.extend(spec.args);
+        }
+        let mut host_env = BTreeMap::new();
+        if !self.cfg.bwrap_path.contains('/') {
+            host_env.insert("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into());
+        }
+        Ok(ProcessSpec {
             program: self.cfg.bwrap_path.clone(),
             args,
-            env: spec.env,
-            guest_env_stdin: spec.guest_env_stdin,
+            env: host_env,
+            guest_env_stdin: stdin_env,
             cwd: Some(cwd),
-        }
+        })
     }
 }
 
@@ -301,33 +437,69 @@ impl SandboxProvider for LocalProcessProvider {
 
     async fn create(&self, spec: &SandboxSpec) -> Result<SandboxHandle> {
         check_min_tier(spec, self.tier())?;
+        if self.cfg.use_bwrap && matches!(spec.network, NetworkMode::ProxyOnly { .. }) {
+            return Err(SwarmError::Unsupported(
+                "bubblewrap ProxyOnly mode cannot leave the host network namespace open; use NetworkMode::None or a container/microVM provider".into(),
+            ));
+        }
         let id = spec.sandbox_id.clone().unwrap_or_else(|| format!("sbx-{}", uuid::Uuid::new_v4().simple()));
         validate_id(&id)?;
-        let root = self.cfg.base_dir.join(&id);
-        if root.exists() {
-            return Err(SwarmError::Sandbox(format!("sandbox `{id}` already exists")));
+        if let Some(src) = &spec.source_workspace {
+            if self.cfg.deny_host_bind_mounts && !is_under_allowed_roots(src, &self.cfg.allowed_bind_roots) {
+                return Err(SwarmError::InvalidRequest(format!(
+                    "source workspace `{}` is outside allowed_bind_roots",
+                    src.display()
+                )));
+            }
         }
-        make_private_dir(&root)?;
-        for dir in Self::layout(&root) {
-            make_private_dir(&dir)?;
-        }
-        let workdir = Self::provision_workspace(&root, spec.workspace_mode, spec.source_workspace.as_deref())?;
-        let marker = Marker {
-            id: id.clone(),
-            owner_pid: std::process::id(),
-            created_at_ms: now_ms(),
-            workspace_mode: spec.workspace_mode,
-            source_workspace: spec.source_workspace.clone(),
-        };
-        std::fs::write(root.join(SANDBOX_MARKER), serde_json::to_vec(&marker)?)?;
+        let mut env = self.cfg.env_policy.sanitize(&spec.env)?;
+        env.retain(|k, _| !is_swarm_mcp_env_key(k) && !PROTECTED_KEYS.contains(&k.as_str()));
 
+        let base_dir = self.cfg.base_dir.clone();
+        let root = base_dir.join(&id);
+        let id_clone = id.clone();
+        let mode = spec.workspace_mode;
+        let source = spec.source_workspace.clone();
+        let created_at_ms = now_ms();
+        let workdir = run_blocking(move || {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new().mode(0o700).create(&root).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        SwarmError::Sandbox(format!("sandbox `{id_clone}` already exists"))
+                    } else {
+                        e.into()
+                    }
+                })?;
+            }
+            #[cfg(not(unix))]
+            std::fs::create_dir(&root)?;
+            let setup = (|| {
+                for dir in Self::layout(&root) {
+                    make_private_dir(&dir)?;
+                }
+                let wd = Self::provision_workspace(&root, mode, source.as_deref())?;
+                let marker = Marker {
+                    id: id_clone.clone(),
+                    owner_pid: std::process::id(),
+                    created_at_ms,
+                    workspace_mode: mode,
+                    source_workspace: source,
+                };
+                Self::write_marker(&base_dir, &marker)?;
+                Ok::<_, SwarmError>(wd)
+            })();
+            if setup.is_err() {
+                let _ = std::fs::remove_dir_all(&root);
+                let _ = std::fs::remove_file(Self::meta_path(&base_dir, &id_clone));
+            }
+            setup
+        })
+        .await?;
+
+        let root = self.cfg.base_dir.join(&id);
         let [home, tmp, _, cfg_dir, cache, data, state] = Self::layout(&root);
-        let mut env: BTreeMap<String, String> = spec
-            .env
-            .iter()
-            .filter(|(k, _)| !is_forbidden_env_key(k, &[]))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
         let s = |p: &Path| p.to_string_lossy().into_owned();
         env.insert("PATH".into(), self.cfg.path.clone());
         env.insert("LANG".into(), "C.UTF-8".into());
@@ -355,7 +527,14 @@ impl SandboxProvider for LocalProcessProvider {
             }
             NetworkMode::Host => {}
         }
-        self.live.lock().insert(id.clone(), spec.network.clone());
+        self.live.lock().insert(
+            id.clone(),
+            LiveEntry {
+                network: spec.network.clone(),
+                workspace_mode: spec.workspace_mode,
+                source_workspace: spec.source_workspace.clone(),
+            },
+        );
         Ok(SandboxHandle {
             id,
             tier: self.tier(),
@@ -366,21 +545,24 @@ impl SandboxProvider for LocalProcessProvider {
             workdir,
             env,
             native_id: None,
-            created_at_ms: marker.created_at_ms,
+            created_at_ms,
         })
     }
 
     fn wrap_process(&self, handle: &SandboxHandle, spec: ProcessSpec) -> Result<ProcessSpec> {
+        let _ = self.check_handle(handle)?;
         let mut env = handle.env.clone();
-        for (k, v) in spec.env {
-            if !PROTECTED_KEYS.contains(&k.as_str()) && !is_forbidden_env_key(&k, &[]) {
+        for (k, v) in self.cfg.env_policy.sanitize(&spec.env)? {
+            if !PROTECTED_KEYS.contains(&k.as_str()) {
                 env.insert(k, v);
             }
         }
-        let guest_env_stdin: BTreeMap<String, String> = spec
-            .guest_env_stdin
+        let guest_env_stdin: BTreeMap<String, String> = self
+            .cfg
+            .env_policy
+            .sanitize(&spec.guest_env_stdin)?
             .into_iter()
-            .filter(|(k, _)| !PROTECTED_KEYS.contains(&k.as_str()) && !is_forbidden_env_key(k, &[]))
+            .filter(|(k, _)| !PROTECTED_KEYS.contains(&k.as_str()))
             .collect();
         let cwd = spec.cwd.unwrap_or_else(|| handle.workdir.clone());
         let inner =
@@ -388,85 +570,152 @@ impl SandboxProvider for LocalProcessProvider {
         if !self.cfg.use_bwrap {
             return Ok(inner);
         }
-        let net_none = matches!(self.live.lock().get(&handle.id), Some(NetworkMode::None));
+        let network = self
+            .live
+            .lock()
+            .get(&handle.id)
+            .map(|e| e.network.clone())
+            .ok_or_else(|| SwarmError::Sandbox(format!("unknown or destroyed sandbox `{}`", handle.id)))?;
+        if matches!(network, NetworkMode::ProxyOnly { .. }) {
+            return Err(SwarmError::Unsupported(
+                "bubblewrap ProxyOnly mode cannot leave the host network namespace open".into(),
+            ));
+        }
         let shared_ro = !handle.workdir.starts_with(&handle.root);
-        Ok(self.bwrap_wrap(handle, inner, cwd, net_none, shared_ro))
+        self.bwrap_wrap(handle, inner, cwd, &network, shared_ro)
     }
 
     async fn reset_slot(&self, handle: &SandboxHandle) -> Result<()> {
-        let marker = Self::read_marker(&handle.root)
-            .ok_or_else(|| SwarmError::Sandbox(format!("sandbox `{}` marker missing", handle.id)))?;
-        let layout = Self::layout(&handle.root);
-        for (i, dir) in layout.iter().enumerate() {
-            if i == 2 {
-                continue; // workspace handled below
+        let root = self.check_handle(handle)?;
+        let (mode, source) = if let Some(entry) = self.live.lock().get(&handle.id).cloned() {
+            (entry.workspace_mode, entry.source_workspace)
+        } else {
+            let meta_path = Self::meta_path(&self.cfg.base_dir, &handle.id);
+            let marker = Self::read_marker_file(&meta_path)
+                .ok_or_else(|| SwarmError::Sandbox(format!("sandbox `{}` marker missing", handle.id)))?;
+            (marker.workspace_mode, marker.source_workspace)
+        };
+        run_blocking(move || {
+            let layout = Self::layout(&root);
+            for (i, dir) in layout.iter().enumerate() {
+                if i == 2 {
+                    continue;
+                }
+                wipe_dir_contents(&root, dir)?;
             }
-            wipe_dir_contents(dir)?;
-        }
-        Self::provision_workspace(&handle.root, marker.workspace_mode, marker.source_workspace.as_deref())?;
-        Ok(())
+            Self::provision_workspace(&root, mode, source.as_deref())?;
+            Ok(())
+        })
+        .await
     }
 
     async fn prepare_session(&self, handle: &SandboxHandle, session_id: &str) -> Result<SandboxHandle> {
-        let isolate_workdir = handle.workdir.starts_with(&handle.root);
+        let root = self.check_handle(handle)?;
+        let isolate_workdir = handle.workdir.starts_with(&root);
         let (scoped, dirs) = session_scoped_handle_opts(handle, session_id, isolate_workdir)?;
-        for root in session_cleanup_roots_opts(handle, session_id, isolate_workdir)? {
-            make_private_dir(Path::new(&root))?;
-        }
-        for dir in dirs {
-            make_private_dir(Path::new(&dir))?;
-        }
+        let roots = session_cleanup_roots_opts(handle, session_id, isolate_workdir)?;
+        run_blocking(move || {
+            for r in roots {
+                let p = Path::new(&r);
+                ensure_no_symlink_under(&root, p)?;
+                make_private_dir(p)?;
+            }
+            for dir in dirs {
+                let p = Path::new(&dir);
+                ensure_no_symlink_under(&root, p)?;
+                make_private_dir(p)?;
+            }
+            Ok(())
+        })
+        .await?;
         Ok(scoped)
     }
 
     async fn cleanup_session(&self, handle: &SandboxHandle, session_id: &str) -> Result<()> {
-        let isolate_workdir = handle.workdir.starts_with(&handle.root);
-        for root in session_cleanup_roots_opts(handle, session_id, isolate_workdir)? {
-            let p = Path::new(&root);
-            if p.exists() {
-                std::fs::remove_dir_all(p)?;
+        let root = self.check_handle(handle)?;
+        let isolate_workdir = handle.workdir.starts_with(&root);
+        let roots = session_cleanup_roots_opts(handle, session_id, isolate_workdir)?;
+        run_blocking(move || {
+            for r in roots {
+                let p = Path::new(&r);
+                ensure_no_symlink_under(&root, p)?;
+                match std::fs::symlink_metadata(p) {
+                    Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(p)?,
+                    Ok(_) => std::fs::remove_file(p)?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     async fn destroy(&self, handle: &SandboxHandle) -> Result<()> {
-        validate_id(&handle.id)?;
-        let root = self.cfg.base_dir.join(&handle.id);
-        if root != handle.root {
-            return Err(SwarmError::Sandbox("handle root does not belong to this provider".into()));
-        }
-        if root.exists() {
-            std::fs::remove_dir_all(&root)?;
-        }
-        self.live.lock().remove(&handle.id);
+        let root = self.check_handle(handle)?;
+        let meta_path = Self::meta_path(&self.cfg.base_dir, &handle.id);
+        let id = handle.id.clone();
+        run_blocking(move || {
+            match std::fs::symlink_metadata(&root) {
+                Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&root)?,
+                Ok(_) => std::fs::remove_file(&root)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            let _ = std::fs::remove_file(&meta_path);
+            Ok(())
+        })
+        .await?;
+        self.live.lock().remove(&id);
         Ok(())
     }
 
     async fn reap_orphans(&self) -> Result<usize> {
-        let live = self.live.lock().clone();
-        let mut reaped = 0;
-        for entry in std::fs::read_dir(&self.cfg.base_dir)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
+        let live_ids: std::collections::HashSet<String> = self.live.lock().keys().cloned().collect();
+        let base_dir = self.cfg.base_dir.clone();
+        run_blocking(move || {
+            let meta_dir = base_dir.join(META_DIR);
+            let mut reaped = 0;
+            let entries = match std::fs::read_dir(&meta_dir) {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+                Err(e) => return Err(e.into()),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(marker) = Self::read_marker_file(&path) else { continue };
+                if validate_id(&marker.id).is_err() {
+                    continue;
+                }
+                let ours = marker.owner_pid == std::process::id();
+                let orphan = if ours { !live_ids.contains(&marker.id) } else { !pid_alive(marker.owner_pid) };
+                if orphan {
+                    let root = base_dir.join(&marker.id);
+                    if let Ok(meta) = std::fs::symlink_metadata(&root) {
+                        if meta.is_dir() {
+                            std::fs::remove_dir_all(&root)?;
+                        } else {
+                            std::fs::remove_file(&root)?;
+                        }
+                    }
+                    let _ = std::fs::remove_file(&path);
+                    reaped += 1;
+                }
             }
-            let root = entry.path();
-            let Some(marker) = Self::read_marker(&root) else { continue };
-            let ours = marker.owner_pid == std::process::id();
-            let orphan = if ours { !live.contains_key(&marker.id) } else { !pid_alive(marker.owner_pid) };
-            if orphan {
-                std::fs::remove_dir_all(&root)?;
-                reaped += 1;
-            }
-        }
-        Ok(reaped)
+            Ok(reaped)
+        })
+        .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     fn spec() -> SandboxSpec {
@@ -545,7 +794,7 @@ mod tests {
             workspace_mode: WorkspaceIsolation::CleanScratch,
             source_workspace: None,
         };
-        std::fs::write(orphan.join(SANDBOX_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        LocalProcessProvider::write_marker(base.path(), &marker).unwrap();
         assert_eq!(p.reap_orphans().await.unwrap(), 1);
         assert!(!orphan.exists());
         assert!(h.root.exists());

@@ -26,30 +26,7 @@ pub const LABEL_TTL_MS: &str = "agent-swarm.ttl-ms";
 /// In-container mount point of the read-only source tree for ephemeral copies.
 pub const SOURCE_MOUNT: &str = "/agent-swarm-src";
 
-/// Environment keys owned by the sandbox; agent env can never override them.
-pub(crate) const PROTECTED_KEYS: &[&str] = &[
-    "HOME",
-    "TMPDIR",
-    "TMP",
-    "TEMP",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_RUNTIME_DIR",
-    "AGENT_SWARM_SANDBOX_ID",
-    "AGENT_SWARM_SESSION_ID",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-    "SWARM_EGRESS_REQUIRE_PROXY",
-    "SWARM_EGRESS_PROXY",
-];
+pub(crate) use crate::env_guard::PROTECTED_KEYS;
 
 /// Host variables forwarded to the container CLI itself (never into the sandbox).
 pub(super) const CLI_HOST_ENV: &[&str] =
@@ -84,10 +61,10 @@ pub enum DockerTransport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DockerResetMode {
-    /// Wipe `HOME`, `TMPDIR` and the workspace via `exec`.
-    #[default]
+    /// Wipe `HOME`, `TMPDIR` and the workspace via `exec` (and terminate lingering non-PID-1 processes).
     Exec,
     /// Restart the container (kills every process, remounts every tmpfs).
+    #[default]
     Restart,
 }
 
@@ -213,7 +190,7 @@ impl Default for DockerConfig {
             path: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
             tmpfs_mb: 512,
             keepalive: vec!["sleep".into(), "infinity".into()],
-            reset_mode: DockerResetMode::Exec,
+            reset_mode: DockerResetMode::Restart,
             cli_timeout_ms: 120_000,
             env_policy: EnvPolicy::default(),
             max_concurrent_containers: None,
@@ -284,8 +261,8 @@ impl DockerConfig {
 
     pub(super) fn is_gvisor(&self) -> bool {
         self.runtime.as_deref().is_some_and(|r| {
-            let l = r.to_ascii_lowercase();
-            l == "runsc" || l.contains("gvisor")
+            let l = r.trim().to_ascii_lowercase();
+            matches!(l.as_str(), "runsc" | "runsc-kvm" | "gvisor")
         })
     }
 }
@@ -369,6 +346,7 @@ pub(crate) fn baseline_env_with_policy(
     policy: &EnvPolicy,
 ) -> Result<BTreeMap<String, String>> {
     let mut env = policy.sanitize(&spec.env)?;
+    env.retain(|k, _| !crate::env_guard::is_swarm_mcp_env_key(k) && !PROTECTED_KEYS.contains(&k.as_str()));
     env.insert("PATH".into(), path.into());
     env.insert("LANG".into(), "C.UTF-8".into());
     env.insert("HOME".into(), home.into());
@@ -398,6 +376,28 @@ pub(crate) fn baseline_env_with_policy(
     Ok(env)
 }
 
+/// Non-secret baseline `KEY=VALUE` env pairs placed on a newly created container
+/// (shared between CLI `build_run_args` and Docker Engine API `build_create_spec`).
+pub(crate) fn container_create_env(cfg: &DockerConfig, spec: &SandboxSpec) -> Vec<String> {
+    let mut env = vec![format!("HOME={}", cfg.home), format!("TMPDIR={}", cfg.tmp)];
+    match &spec.network {
+        NetworkMode::ProxyOnly { proxy_url } => {
+            for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+                env.push(format!("{k}={proxy_url}"));
+            }
+            env.push("NO_PROXY=".into());
+            env.push("no_proxy=".into());
+            env.push("SWARM_EGRESS_REQUIRE_PROXY=1".into());
+            env.push(format!("SWARM_EGRESS_PROXY={proxy_url}"));
+        }
+        NetworkMode::None => {
+            env.push("SWARM_EGRESS_REQUIRE_PROXY=1".into());
+        }
+        NetworkMode::Host => {}
+    }
+    env
+}
+
 /// Baseline in-sandbox environment using the default env policy.
 #[cfg(test)]
 pub(crate) fn baseline_env(
@@ -410,8 +410,9 @@ pub(crate) fn baseline_env(
     baseline_env_with_policy(spec, id, home, tmp, path, &EnvPolicy::default())
 }
 
-/// Shell snippet that empties each directory argument (keeps the directory).
-pub(crate) const WIPE_SCRIPT: &str = "set -e; for d in \"$@\"; do [ -d \"$d\" ] || continue; find \"$d\" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; done";
+/// Shell snippet that terminates lingering non-PID-1 background processes
+/// (best-effort) and empties each directory argument (keeping the directory).
+pub(crate) const WIPE_SCRIPT: &str = "set -e; if [ -d /proc ]; then for p in /proc/[0-9]*; do pid=${p#/proc/}; case \"$pid\" in 1|\"$$\"|\"$PPID\") continue ;; esac; kill -9 \"$pid\" 2>/dev/null || true; done; fi; for d in \"$@\"; do [ -d \"$d\" ] && [ ! -L \"$d\" ] || continue; find \"$d\" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; done";
 
 #[derive(Debug, Clone)]
 pub(super) struct Live {

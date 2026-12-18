@@ -12,14 +12,20 @@ export interface SseMessage {
  * returns every message completed by that chunk. Handles `\n`, `\r\n` and
  * `\r` line endings split across chunk boundaries.
  */
+export const MAX_SSE_EVENT_BYTES = 16 * 1024 * 1024;
+
 export class SseParser {
   private buffer = "";
+  private scanOffset = 0;
   private event = "";
   private data: string[] = [];
+  private dataLen = 0;
   private hasData = false;
   private lastId: string | undefined;
   private retry: number | undefined;
   private pendingCR = false;
+
+  constructor(private readonly maxEventBytes = MAX_SSE_EVENT_BYTES) {}
 
   push(chunk: string): SseMessage[] {
     const out: SseMessage[] = [];
@@ -28,9 +34,12 @@ export class SseParser {
       text = text.slice(1);
     }
     this.pendingCR = false;
+    if (this.buffer.length + text.length > this.maxEventBytes) {
+      throw new RangeError("SSE line exceeds maximum size");
+    }
     this.buffer += text;
     let start = 0;
-    for (let i = 0; i < this.buffer.length; i++) {
+    for (let i = this.scanOffset; i < this.buffer.length; i++) {
       const ch = this.buffer.charCodeAt(i);
       if (ch !== 10 && ch !== 13) continue;
       const line = this.buffer.slice(start, i);
@@ -46,6 +55,7 @@ export class SseParser {
       if (msg) out.push(msg);
     }
     this.buffer = this.buffer.slice(start);
+    this.scanOffset = this.buffer.length;
     return out;
   }
 
@@ -59,6 +69,7 @@ export class SseParser {
       }
       this.event = "";
       this.data = [];
+      this.dataLen = 0;
       this.hasData = false;
       this.retry = undefined;
       return msg;
@@ -73,6 +84,10 @@ export class SseParser {
         this.event = value;
         break;
       case "data":
+        this.dataLen += value.length + 1;
+        if (this.dataLen > this.maxEventBytes) {
+          throw new RangeError("SSE event payload exceeds maximum size");
+        }
         this.data.push(value);
         this.hasData = true;
         break;

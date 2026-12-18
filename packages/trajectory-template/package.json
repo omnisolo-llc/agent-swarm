@@ -27,7 +27,7 @@
     "node": ">=20.3"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && node -e \"require('fs').copyFileSync('src/trajectory.css','dist/trajectory.css')\"",
+    "build": "tsc -p tsconfig.build.json && node --input-type=module -e \"import { copyFileSync } from 'node:fs'; copyFileSync('src/trajectory.css','dist/trajectory.css')\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "prepack": "npm run build"

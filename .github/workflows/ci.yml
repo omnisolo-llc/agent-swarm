@@ -9,15 +9,19 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   rust-check-test-clippy:
     name: rust-check-test-clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install protobuf-compiler
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
       - run: cargo fmt --all -- --check
@@ -28,7 +32,7 @@ jobs:
     name: msrv
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install protobuf-compiler
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
       # Keep in sync with `rust-version` in the root Cargo.toml.
@@ -39,8 +43,8 @@ jobs:
     name: egress-guard-c
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: make -C csrc/egress_guard
       - run: cargo test --locked -p agent-swarm-sandbox --test egress_guard
 
@@ -48,33 +52,32 @@ jobs:
     name: proto-and-sdks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install protobuf-compiler
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
       - name: Validate Protobuf schema
         run: |
           protoc -I proto --descriptor_set_out=/dev/null proto/agent_swarm/v1/swarm.proto
           test -z "$(grep -nE '^[[:space:]]*import[[:space:]]+' proto/agent_swarm/v1/swarm.proto || true)"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Python SDK tests
         run: |
-          python -m pip install --upgrade pip
-          pip install -e "sdks/python[test]"
+          python -m pip install --no-input -e "sdks/python[test]"
           pytest -q sdks/python
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - name: TypeScript SDK typecheck, test, and build
         run: |
-          npm --prefix sdks/ts ci
+          npm --prefix sdks/ts ci --ignore-scripts
           npm --prefix sdks/ts run typecheck
           npm --prefix sdks/ts test
           npm --prefix sdks/ts run build
       - name: Trajectory template package typecheck, test, and build
         run: |
-          npm --prefix packages/trajectory-template ci
+          npm --prefix packages/trajectory-template ci --ignore-scripts
           npm --prefix packages/trajectory-template run typecheck
           npm --prefix packages/trajectory-template test
           npm --prefix packages/trajectory-template run build
@@ -83,10 +86,10 @@ jobs:
     name: security-leak-and-license-gate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Public hygiene, leak, secret, SDK boundary, and SPDX audit
         run: bash scripts/check_public_hygiene.sh
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
-          command: check licenses bans sources
+          command: check advisories licenses bans sources

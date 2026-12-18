@@ -37,6 +37,15 @@ pub struct TokenBudgetDecision {
     pub utilization_pct: f64,
 }
 
+fn ratio_reaches_pct(used: u64, limit: u64, pct: f64, default_pct: f64) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    let p = if pct.is_finite() { pct.clamp(0.0, 100.0) } else { default_pct };
+    let bps = (p * 100.0).round() as u128; // 0..=10_000 (0.01% steps)
+    u128::from(used) * 10_000 >= u128::from(limit) * bps
+}
+
 /// Evaluate token budget utilization against warn, compress, and hard-stop thresholds.
 #[must_use]
 pub fn check_token_budget(
@@ -51,9 +60,9 @@ pub fn check_token_budget(
     let utilization_pct = (used_tokens as f64 / limit_tokens as f64) * 100.0;
     let action = if used_tokens >= limit_tokens {
         BudgetAction::Stop
-    } else if utilization_pct >= compress_pct {
+    } else if ratio_reaches_pct(used_tokens, limit_tokens, compress_pct, DEFAULT_COMPRESS_PCT) {
         BudgetAction::Compress
-    } else if utilization_pct >= warn_pct {
+    } else if ratio_reaches_pct(used_tokens, limit_tokens, warn_pct, DEFAULT_WARN_PCT) {
         BudgetAction::Warn
     } else {
         BudgetAction::Continue
@@ -125,8 +134,8 @@ impl BudgetTracker {
         if token_action == BudgetAction::Stop {
             return BudgetAction::Stop;
         }
-        let cost_warn = self.max_cost_micro_usd > 0
-            && (self.used_cost_micro_usd as f64 / self.max_cost_micro_usd as f64) * 100.0 >= self.warn_pct;
+        let cost_warn =
+            ratio_reaches_pct(self.used_cost_micro_usd, self.max_cost_micro_usd, self.warn_pct, DEFAULT_WARN_PCT);
         match (token_action, cost_warn) {
             (BudgetAction::Compress, _) => BudgetAction::Compress,
             (BudgetAction::Warn, _) | (BudgetAction::Continue, true) => BudgetAction::Warn,

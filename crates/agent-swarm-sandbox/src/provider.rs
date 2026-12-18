@@ -22,18 +22,26 @@ pub struct ExecOutput {
 }
 
 /// Sends `SIGKILL` to a process group when dropped unless disarmed.
-pub(crate) struct ProcessGroupGuard {
+#[derive(Debug)]
+pub struct ProcessGroupGuard {
     pgid: Option<i32>,
 }
 
 impl ProcessGroupGuard {
-    pub(crate) fn new(pid: Option<u32>) -> Self {
+    /// Guard the process group for `pid` (ignored when `None` or `<= 1`).
+    pub fn new(pid: Option<u32>) -> Self {
         let pgid = pid.and_then(|p| i32::try_from(p).ok()).filter(|&g| g > 1);
         Self { pgid }
     }
 
-    pub(crate) fn disarm(&mut self) {
+    /// Disarm the guard once the process group has been reaped.
+    pub fn disarm(&mut self) {
         self.pgid = None;
+    }
+
+    /// Guarded process group id, if armed.
+    pub fn pgid(&self) -> Option<i32> {
+        self.pgid
     }
 }
 
@@ -48,7 +56,89 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-/// Run a host-side spec with a cleared environment and capture its output.
+/// Read at most `limit` bytes from `reader`, returning `(bytes, truncated)`.
+pub(crate) async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = limit.saturating_sub(out.len());
+        if remaining == 0 {
+            truncated = true;
+            continue;
+        }
+        let take = n.min(remaining);
+        out.extend_from_slice(&buf[..take]);
+        if take < n {
+            truncated = true;
+        }
+    }
+    Ok((out, truncated))
+}
+
+/// Collect bounded stdout/stderr (each capped at [`crate::http_client::MAX_RESPONSE_BYTES`]),
+/// concurrently write optional `stdin_payload`, and wait for exit under `timeout`.
+pub(crate) async fn run_command_captured(
+    mut child: tokio::process::Child,
+    stdin_payload: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<ExecOutput> {
+    let mut child_guard = crate::process_utils::TrackedChildGuard::new(child.id());
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
+    let cap = crate::http_client::MAX_RESPONSE_BYTES;
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let io_and_wait = async {
+        let write_fut = async move {
+            if let (Some(payload), Some(mut pipe)) = (stdin_payload, stdin_pipe) {
+                let _ = pipe.write_all(&payload).await;
+                let _ = pipe.shutdown().await;
+            }
+        };
+        let out_fut = async move {
+            match stdout_pipe {
+                Some(p) => read_pipe_bounded(p, cap).await,
+                None => Ok((Vec::new(), false)),
+            }
+        };
+        let err_fut = async move {
+            match stderr_pipe {
+                Some(p) => read_pipe_bounded(p, cap).await,
+                None => Ok((Vec::new(), false)),
+            }
+        };
+        let ((), out_res, err_res) = tokio::join!(write_fut, out_fut, err_fut);
+        let (stdout, out_trunc) = out_res?;
+        let (stderr, err_trunc) = err_res?;
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((status, stdout, out_trunc, stderr, err_trunc))
+    };
+    let (status, stdout, out_trunc, stderr, err_trunc) = tokio::time::timeout(timeout, io_and_wait)
+        .await
+        .map_err(|_| SwarmError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)))??;
+    child_guard.disarm();
+    pg_guard.disarm();
+    let mut stdout_str = String::from_utf8_lossy(&stdout).into_owned();
+    let mut stderr_str = String::from_utf8_lossy(&stderr).into_owned();
+    if out_trunc {
+        stdout_str.push_str("\n...[output truncated]");
+    }
+    if err_trunc {
+        stderr_str.push_str("\n...[stderr truncated]");
+    }
+    Ok(ExecOutput { exit_code: status.code().unwrap_or(-1), stdout: stdout_str, stderr: stderr_str })
+}
+
+/// Run a host-side spec with a cleared environment and capture its bounded output.
 pub async fn run_captured(spec: &ProcessSpec, timeout: Duration) -> Result<ExecOutput> {
     let stdin_payload =
         if spec.guest_env_stdin.is_empty() { None } else { Some(encode_guest_env_stdin(&spec.guest_env_stdin)?) };
@@ -64,26 +154,8 @@ pub async fn run_captured(spec: &ProcessSpec, timeout: Duration) -> Result<ExecO
     if let Some(cwd) = &spec.cwd {
         cmd.current_dir(cwd);
     }
-    let mut child = cmd.spawn().map_err(|e| SwarmError::Sandbox(format!("failed to spawn `{}`: {e}", spec.program)))?;
-    let mut child_guard = crate::process_utils::TrackedChildGuard::new(child.id());
-    let mut pg_guard = ProcessGroupGuard::new(child.id());
-    let io_and_wait = async {
-        if let (Some(payload), Some(mut pipe)) = (stdin_payload, child.stdin.take()) {
-            let _ = pipe.write_all(&payload).await;
-            let _ = pipe.shutdown().await;
-        }
-        child.wait_with_output().await
-    };
-    let out = tokio::time::timeout(timeout, io_and_wait)
-        .await
-        .map_err(|_| SwarmError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)))??;
-    child_guard.disarm();
-    pg_guard.disarm();
-    Ok(ExecOutput {
-        exit_code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
+    let child = cmd.spawn().map_err(|e| SwarmError::Sandbox(format!("failed to spawn `{}`: {e}", spec.program)))?;
+    run_command_captured(child, stdin_payload, timeout).await
 }
 
 /// A pluggable execution sandbox backend.

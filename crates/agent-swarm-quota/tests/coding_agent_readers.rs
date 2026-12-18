@@ -139,23 +139,25 @@ fn claude_reader_handles_cached_transcripts_prose_safety_and_symlinks() {
         r#"{"claudeAiOauth":{"accessToken":"canary-claude-tok","subscriptionType":"max","expiresAt":1760690000000}}"#,
     )
     .unwrap();
-    fs::write(
-        dir.path().join(".claude.json"),
-        json!({
-            "cachedUsageUtilization": {
-                "fetchedAtMs": (NOW - 60) * 1_000,
-                "fiveHour": 32.0,
-                "sevenDay": 12.0
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let cached_payload = json!({
+        "cachedUsageUtilization": {
+            "fetchedAtMs": (NOW - 60) * 1_000,
+            "fiveHour": 32.0,
+            "sevenDay": 12.0
+        }
+    })
+    .to_string();
+    // Sibling ../.claude.json outside caller-supplied claude_home must NOT be read (M-7).
+    fs::write(dir.path().join(".claude.json"), &cached_payload).unwrap();
 
     // Assistant prose mentioning rate limits must not trigger false exhaustion.
     let prose_only = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"rate_limit 100% used resets in 4h"}]}}"#;
     fs::write(proj_dir.join("s1.jsonl"), format!("{prose_only}\n")).unwrap();
 
+    let snap_without_local = read_claude_quota(&claude_home, NOW).expect("claude snapshot");
+    assert_eq!(snap_without_local.disposition, AgentQuotaDisposition::Unavailable);
+
+    fs::write(claude_home.join(".claude.json"), &cached_payload).unwrap();
     let snap = read_claude_quota(&claude_home, NOW).expect("claude cached snapshot");
     assert_eq!(snap.agent, CodingAgentKind::Claude);
     assert_eq!(snap.disposition, AgentQuotaDisposition::Available);

@@ -108,12 +108,34 @@ export function validateHarness(harness: string): HarnessKind {
 
 export type TaskRequestOptions = Omit<TaskRequest, "harness" | "prompt">;
 
-/** Build a validated `TaskRequest`, dropping `undefined` fields. */
+const ALLOWED_TASK_OPTION_KEYS = new Set<string>([
+  "task_id",
+  "tenant_id",
+  "fallback_harnesses",
+  "policy",
+  "multi_tenant",
+  "min_tier",
+  "required_capabilities",
+  "priority",
+  "model",
+  "workspace",
+  "env",
+  "timeout_ms",
+  "budget_micro_usd",
+  "payer",
+  "capsule",
+  "metadata",
+  "isolation_mode",
+  "sandbox_tier",
+  "mcp_servers",
+]);
+
+/** Build a validated `TaskRequest`, dropping `undefined` and unknown/prototype fields. */
 export function taskRequest(harness: HarnessKind, prompt: string, opts: TaskRequestOptions = {}): TaskRequest {
   const req: TaskRequest = { harness: validateHarness(harness), prompt };
-  for (const [key, value] of Object.entries(opts) as Array<[keyof TaskRequestOptions, unknown]>) {
-    if (value === undefined) continue;
-    (req as unknown as Record<string, unknown>)[key] = value;
+  for (const [key, value] of Object.entries(opts)) {
+    if (value === undefined || !ALLOWED_TASK_OPTION_KEYS.has(key)) continue;
+    Object.defineProperty(req, key, { value, enumerable: true, writable: true, configurable: true });
   }
   if (req.fallback_harnesses) req.fallback_harnesses = req.fallback_harnesses.map(validateHarness);
   if (req.payer !== undefined) check(req.payer, PAYER_MODES, "payer");

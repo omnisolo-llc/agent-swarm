@@ -40,8 +40,8 @@ impl HttpEndpoint {
         }
         if let Some(rest) = trimmed.strip_prefix("unix://") {
             let path = rest.trim();
-            if path.is_empty() {
-                return Err(SwarmError::InvalidRequest("empty unix socket path".into()));
+            if path.is_empty() || !path.starts_with('/') {
+                return Err(SwarmError::InvalidRequest(format!("unix socket path must be absolute: `{path}`")));
             }
             return Ok(Self::Unix { socket_path: PathBuf::from(path) });
         }

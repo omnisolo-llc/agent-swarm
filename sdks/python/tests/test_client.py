@@ -283,14 +283,17 @@ async def test_resource_exhausted_is_retryable() -> None:
 
 async def test_get_task_and_ids_are_path_encoded() -> None:
     def handler(req: httpx.Request) -> httpx.Response:
-        assert req.url.raw_path == b"/v1/tasks/tsk%2Fodd"
+        assert req.url.raw_path == b"/v1/tasks/tsk%20odd"
         return _pb_resp(
             200,
-            encode_task_status_response({"task_id": "tsk/odd", "state": "running", "result": None, "error": None}),
+            encode_task_status_response({"task_id": "tsk odd", "state": "running", "result": None, "error": None}),
         )
 
     async with _client(handler) as c:
-        st = await c.get_task("tsk/odd")
+        for bad in (".", "..", "tsk/odd", "tsk\\odd", "tsk\x00odd"):
+            with pytest.raises(ValueError):
+                await c.get_task(bad)
+        st = await c.get_task("tsk odd")
     assert st["state"] == "running"
 
 

@@ -211,7 +211,7 @@ function normalizeEntry(raw: unknown, idx: number): TrajectoryEntry | null {
       seq,
       ts_ms,
       event: evType,
-      detail: asStr(obj.reason) || asStr(obj.policy) || asStr(obj.detail) || JSON.stringify(obj),
+      detail: asStr(obj.reason) || asStr(obj.policy) || asStr(obj.detail) || safeJsonStringify(obj),
     };
   }
 
@@ -343,7 +343,8 @@ export function normalizeTrajectory(input: unknown, meta: TrajectoryInputMeta = 
       } catch {
         // Parse as JSONL
         value = trimmed
-          .split(/\r?\n/)
+          .split(/\r?\n/, 10_001)
+          .slice(0, 10_000)
           .map((line) => line.trim())
           .filter(Boolean)
           .map((line) => {
@@ -449,13 +450,32 @@ export function previewText(text: string, maxChars = 400): string {
   return `${text.slice(0, Math.max(0, maxChars - 1))}…`;
 }
 
+function safeJsonStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? "";
+  } catch {
+    return "[unserializable]";
+  }
+}
+
 export function sanitizeTrajectory(
   doc: TrajectoryDocument,
   sanitizeFn: (text: string) => string,
 ): TrajectoryDocument {
+  const summary = {
+    ...doc.summary,
+    ...(doc.summary.tool_names ? { tool_names: doc.summary.tool_names.map((n) => sanitizeFn(n)) } : {}),
+    ...(doc.summary.harness ? { harness: sanitizeFn(doc.summary.harness) } : {}),
+    ...(doc.summary.tier ? { tier: sanitizeFn(doc.summary.tier) } : {}),
+    ...(doc.summary.model ? { model: sanitizeFn(doc.summary.model) } : {}),
+  };
   return {
     ...doc,
+    task_id: sanitizeFn(doc.task_id),
+    ...(doc.session_id ? { session_id: sanitizeFn(doc.session_id) } : {}),
     ...(doc.run_label ? { run_label: sanitizeFn(doc.run_label) } : {}),
+    status: sanitizeFn(doc.status),
+    summary,
     entries: doc.entries.map((e) => {
       switch (e.kind) {
         case "thought":
@@ -465,17 +485,33 @@ export function sanitizeTrajectory(
         case "tool_call":
           return {
             ...e,
+            call_id: sanitizeFn(e.call_id),
             title: sanitizeFn(e.title),
+            status: sanitizeFn(e.status),
+            ...(e.tool_kind ? { tool_kind: sanitizeFn(e.tool_kind) } : {}),
             ...(e.target ? { target: sanitizeFn(e.target) } : {}),
+            ...(e.permission
+              ? {
+                  permission: {
+                    ...e.permission,
+                    tool: sanitizeFn(e.permission.tool),
+                    decision: sanitizeFn(e.permission.decision),
+                  },
+                }
+              : {}),
             ...(e.output_preview ? { output_preview: sanitizeFn(e.output_preview) } : {}),
             ...(e.output_full ? { output_full: sanitizeFn(e.output_full) } : {}),
           };
         case "lifecycle":
-          return { ...e, detail: sanitizeFn(e.detail) };
+          return { ...e, event: sanitizeFn(e.event), detail: sanitizeFn(e.detail) };
         case "log":
-          return { ...e, message: sanitizeFn(e.message) };
+          return { ...e, level: sanitizeFn(e.level), message: sanitizeFn(e.message) };
         case "error":
-          return { ...e, message: sanitizeFn(e.message) };
+          return {
+            ...e,
+            ...(e.code ? { code: sanitizeFn(e.code) } : {}),
+            message: sanitizeFn(e.message),
+          };
       }
     }),
   };

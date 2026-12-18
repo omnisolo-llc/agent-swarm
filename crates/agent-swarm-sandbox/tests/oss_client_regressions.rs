@@ -266,7 +266,11 @@ async fn handle_k8s_req(
     let norm = path.strip_prefix("/k8s-proxy").unwrap_or(&path);
     let resp = match (method.as_str(), norm) {
         ("POST", "/apis/networking.k8s.io/v1/namespaces/sbx/networkpolicies") => {
+            let doc: Value = serde_json::from_slice(&raw).unwrap();
             let mut g = st.lock().unwrap();
+            if let Some(name) = doc.pointer("/metadata/name").and_then(Value::as_str) {
+                g.objects.insert(format!("np:{name}"), doc.clone());
+            }
             if g.np_conflict_once {
                 g.np_conflict_once = false;
                 json_resp(
@@ -274,8 +278,18 @@ async fn handle_k8s_req(
                     json!({ "status": "Failure", "reason": "AlreadyExists", "code": 409, "message": "exists" }),
                 )
             } else {
-                let doc: Value = serde_json::from_slice(&raw).unwrap();
                 json_resp(StatusCode::CREATED, doc)
+            }
+        }
+        ("GET", p) if p.starts_with("/apis/networking.k8s.io/v1/namespaces/sbx/networkpolicies/") => {
+            let name = p.trim_start_matches("/apis/networking.k8s.io/v1/namespaces/sbx/networkpolicies/");
+            if let Some(doc) = st.lock().unwrap().objects.get(&format!("np:{name}")).cloned() {
+                json_resp(StatusCode::OK, doc)
+            } else {
+                json_resp(
+                    StatusCode::NOT_FOUND,
+                    json!({ "status": "Failure", "reason": "NotFound", "code": 404, "message": "gone" }),
+                )
             }
         }
         ("DELETE", p) if p.starts_with("/apis/networking.k8s.io/v1/namespaces/sbx/networkpolicies/") => json_resp(

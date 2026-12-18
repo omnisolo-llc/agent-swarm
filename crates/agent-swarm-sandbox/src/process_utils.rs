@@ -139,6 +139,17 @@ fn read_proc_zombie_stat(pid: u32) -> Option<(char, u32, u64)> {
     Some((state, ppid, start_time))
 }
 
+/// Read the Linux `/proc/<pid>/stat` start-time ticks for PID-reuse verification.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_proc_start_time(pid: u32) -> Option<u64> {
+    read_proc_zombie_stat(pid).map(|(_, _, st)| st)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn read_proc_start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
 /// Reap zombie child processes reparented to PID 1 / a subreaper without
 /// racing tracked `tokio::process::Child` handles.
 ///
@@ -236,7 +247,7 @@ fn push_components_rev(path: &Path, stack: &mut Vec<PathPart>) {
 /// encountered via `symlink_metadata` + `read_link` (including dangling
 /// symlinks and symlinks followed by nonexistent components and `..`), and
 /// failing closed on symlink loops (> [`MAX_SYMLINK_HOPS`]).
-fn resolve_path_strict(path: &Path) -> io::Result<PathBuf> {
+pub fn resolve_path_strict(path: &Path) -> io::Result<PathBuf> {
     let mut stack = Vec::new();
     push_components_rev(path, &mut stack);
     let mut resolved = PathBuf::new();
@@ -292,24 +303,11 @@ fn resolve_path_strict(path: &Path) -> io::Result<PathBuf> {
 
 /// Resolve `path` as completely as possible even if its trailing components do
 /// not yet exist: expands every symlink (including dangling symlinks) component
-/// by component and lexically normalizes nonexistent suffixes.
+/// by component. On resolution error, returns `path` unchanged rather than
+/// lexically collapsing `..` across an unresolved symlink.
 #[must_use]
 pub fn resolve_path_best_effort(path: &Path) -> PathBuf {
-    resolve_path_strict(path).unwrap_or_else(|_| normalize_lexical(path))
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+    resolve_path_strict(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Resolve `candidate` under `base` and fail closed if the resolved path
@@ -328,57 +326,88 @@ pub fn safe_resolve_under(base: &Path, candidate: &Path) -> io::Result<PathBuf> 
     Ok(resolved)
 }
 
-/// Create `path` (and missing parents) and restrict its permissions to `0700` on Unix.
+/// Create `path` (and missing parents) with mode `0700` on Unix and refuse
+/// symlinked directories without following symlinks on chmod.
 pub fn create_dir_mode_0700(path: &Path) -> io::Result<()> {
-    fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("path `{}` is not a non-symlink directory", path.display()),
+                ));
+            }
+        } else {
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        }
+        let dir = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path)?;
+        dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)
+    }
 }
 
-/// Copy regular file `src` to `dst` enforcing `0600` permissions on Unix and
-/// refusing symlinks at either endpoint.
+/// Upper bound (256 MiB) for [`copy_file_mode_0600`].
+const MAX_COPY_FILE_BYTES: u64 = 256 << 20;
+
+/// Copy bounded bytes from regular file `src` to `dst` enforcing `0600`
+/// permissions on Unix and refusing symlinks and FIFOs (`O_NOFOLLOW | O_NONBLOCK`).
 pub fn copy_file_mode_0600(src: &Path, dst: &Path) -> io::Result<u64> {
-    let src_meta = fs::symlink_metadata(src)?;
-    if src_meta.file_type().is_symlink() || !src_meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("source `{}` must be a regular non-symlink file", src.display()),
-        ));
-    }
-    if let Ok(dst_meta) = fs::symlink_metadata(dst) {
-        if dst_meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("destination `{}` must not be a symlink", dst.display()),
-            ));
-        }
-    }
+    copy_file_mode_0600_bounded(src, dst, MAX_COPY_FILE_BYTES)
+}
+
+/// Copy up to `max_bytes` from regular file `src` to `dst` (`0600`), failing
+/// closed on symlinks, non-regular files (e.g. FIFOs), or oversized inputs.
+pub(crate) fn copy_file_mode_0600_bounded(src: &Path, dst: &Path, max_bytes: u64) -> io::Result<u64> {
+    use std::io::Read;
     let mut src_opts = OpenOptions::new();
     src_opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        src_opts.custom_flags(libc::O_NOFOLLOW);
+        src_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut reader = src_opts.open(src)?;
+    let reader = src_opts.open(src)?;
+    if !reader.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("source `{}` must be a regular non-symlink file", src.display()),
+        ));
+    }
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut writer = opts.open(dst)?;
+    if !writer.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("destination `{}` must be a regular non-symlink file", dst.display()),
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         writer.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    io::copy(&mut reader, &mut writer)
+    let mut limited = reader.take(max_bytes.saturating_add(1));
+    let copied = io::copy(&mut limited, &mut writer)?;
+    if copied > max_bytes {
+        let _ = fs::remove_file(dst);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("source `{}` exceeds maximum copy size ({max_bytes} bytes)", src.display()),
+        ));
+    }
+    Ok(copied)
 }
 
 /// Truncate `s` to at most `max_chars` Unicode scalar values without splitting

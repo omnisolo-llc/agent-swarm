@@ -279,7 +279,7 @@ fn parse_window_used_pct(obj: &Map<String, Value>) -> Option<f64> {
     if let Some(raw) = obj.get("utilization") {
         if let Some(v) = json_val_as_f64(raw) {
             let has_pct = raw.as_str().is_some_and(|s| s.trim().ends_with('%'));
-            let pct = if has_pct || v > 2.0 { v } else { v * 100.0 };
+            let pct = if has_pct || v > 1.0 { v } else { v * 100.0 };
             return Some(pct.clamp(0.0, 100.0));
         }
     }

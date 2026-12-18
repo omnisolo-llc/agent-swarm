@@ -132,7 +132,7 @@ pub fn evaluate_warmer_window(
         };
     }
 
-    let reset_min = ((u32::from(cur) + cfg.rolling_window_minutes) % 1440) as u16;
+    let reset_min = ((u64::from(cur) + u64::from(cfg.rolling_window_minutes)) % 1440) as u16;
     WarmerDecision::FirePing {
         pool_id: target.pool_id.clone(),
         ping_model: target.ping_model.clone(),
@@ -159,7 +159,9 @@ pub fn plan_warmer_schedule(
                 spent = spent.saturating_add(cfg.ping_cost_micro_usd);
                 *predicted_reset_minute_of_day
             }
-            WarmerDecision::Skip { .. } => ((u32::from(fire_minute_of_day) + cfg.rolling_window_minutes) % 1440) as u16,
+            WarmerDecision::Skip { .. } => {
+                ((u64::from(fire_minute_of_day) + u64::from(cfg.rolling_window_minutes)) % 1440) as u16
+            }
         };
         out.push(WarmerScheduleEntry {
             pool_id: target.pool_id.clone(),

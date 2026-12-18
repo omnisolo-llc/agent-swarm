@@ -18,10 +18,10 @@ use crate::docker::{
     WIPE_SCRIPT, baseline_env_with_policy, check_min_tier, host_name, merged_env_with_policy, pid_alive, validate_id,
 };
 use crate::env_guard::{
-    EnvPolicy, is_under_allowed_roots, redact_swarm_error, validate_image_allowlist, validate_image_syntax,
-    validate_read_only_mount,
+    EnvPolicy, is_under_allowed_roots, redact_swarm_error, validate_image_allowlist, validate_read_only_mount,
 };
-use crate::http_client::http_exchange;
+use crate::http_client::{HttpEndpoint, http_exchange, join_encoded_path};
+use crate::process_utils::read_proc_start_time;
 use crate::provider::{SandboxProvider, run_captured};
 use agent_swarm_core::{
     NetworkMode, POSIX_ENV_EXEC, ProcessSpec, ReadOnlyMount, RedactedMap, Result, SandboxHandle, SandboxSpec,
@@ -132,7 +132,8 @@ impl CommandTemplate {
         (out, stdin_env)
     }
 
-    /// Render a guest command: template + env + cwd handling + program.
+    /// Render a guest command placing all env vars on `argv`.
+    #[deprecated(note = "exposes secrets on argv; prefer `render_exec_with_stdin`")]
     pub fn render_exec(
         &self,
         vars: &BTreeMap<&str, String>,
@@ -173,10 +174,28 @@ impl CommandTemplate {
 }
 
 fn render_arg(arg: &str, vars: &BTreeMap<&str, String>) -> Option<String> {
-    let mut out = arg.to_owned();
-    for (k, v) in vars {
-        out = out.replace(&format!("{{{k}}}"), v);
+    let mut out = String::with_capacity(arg.len());
+    let mut rest = arg;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('}') {
+            let key = &after[..close];
+            if let Some(val) = vars.get(key) {
+                out.push_str(val);
+            } else {
+                out.push('{');
+                out.push_str(key);
+                out.push('}');
+            }
+            rest = &after[close + 1..];
+        } else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        }
     }
+    out.push_str(rest);
     let lone_placeholder = arg.starts_with('{') && arg.ends_with('}') && !arg[1..].contains('{');
     if out.is_empty() && lone_placeholder { None } else { Some(out) }
 }
@@ -470,6 +489,10 @@ struct Marker {
     owner_pid: u32,
     owner_host: String,
     created_at_ms: u64,
+    #[serde(default)]
+    vm_pid: Option<u32>,
+    #[serde(default)]
+    vm_start_time: Option<u64>,
 }
 
 /// MicroVM provider.
@@ -620,10 +643,7 @@ impl MicroVmProvider {
             return Err(not_configured("boxlite create template"));
         }
         let image = spec.image.clone().unwrap_or_else(|| self.cfg.default_image.clone());
-        validate_image_syntax(&image)?;
-        if !self.cfg.allowed_images.is_empty() {
-            validate_image_allowlist(&image, &self.cfg.default_image, &self.cfg.allowed_images)?;
-        }
+        validate_image_allowlist(&image, &self.cfg.default_image, &self.cfg.allowed_images)?;
         let ro_mounts = self.all_read_only_mounts(spec)?;
         let vars = self.vars(id, None, Some(spec), &self.cfg.workdir);
         let mut argv = b.create.render(&vars);
@@ -648,6 +668,9 @@ impl MicroVmProvider {
         let MicroVmBackendConfig::Firecracker(f) = &self.cfg.backend else {
             return Err(SwarmError::Unsupported("backend is not firecracker".into()));
         };
+        if f.uid == 0 || f.gid == 0 {
+            return Err(SwarmError::InvalidRequest("firecracker jailer uid and gid must be non-zero".into()));
+        }
         let fc = f.firecracker_bin.as_deref().ok_or_else(|| not_configured("firecracker binary"))?;
         let jailer = f.jailer_bin.as_deref().ok_or_else(|| not_configured("jailer binary"))?;
         let kernel = f.kernel_image.as_ref().ok_or_else(|| not_configured("kernel image"))?;
@@ -748,6 +771,14 @@ impl MicroVmProvider {
     /// Pure: the hosted-API create request.
     pub fn e2b_create_plan(&self, spec: &SandboxSpec, id: &str) -> Result<HttpRequestPlan> {
         let (e, ep) = self.e2b()?;
+        if spec.image.is_some() {
+            return Err(SwarmError::Unsupported(
+                "e2b backend uses templateID and does not support per-spec image".into(),
+            ));
+        }
+        if !spec.read_only_mounts.is_empty() {
+            return Err(SwarmError::Unsupported("e2b backend does not support host read_only_mounts".into()));
+        }
         let mut metadata = BTreeMap::new();
         metadata.insert("agent-swarm.sandbox", id.to_owned());
         metadata.insert("agent-swarm.owner-pid", std::process::id().to_string());
@@ -769,15 +800,19 @@ impl MicroVmProvider {
     /// Pure: hosted-API lifecycle request (`delete`, `pause`, `resume`).
     pub fn e2b_lifecycle_plan(&self, native_id: &str, action: &str) -> Result<HttpRequestPlan> {
         let (e, ep) = self.e2b()?;
-        let (method, url) = match action {
-            "delete" => ("DELETE", format!("{ep}/sandboxes/{native_id}")),
-            "pause" => ("POST", format!("{ep}/sandboxes/{native_id}/pause")),
-            "resume" => ("POST", format!("{ep}/sandboxes/{native_id}/resume")),
+        if native_id.contains(['?', '#', '/', '\\']) || native_id.chars().any(char::is_control) {
+            return Err(SwarmError::InvalidRequest(format!("invalid e2b sandbox id `{native_id}`")));
+        }
+        let suffix = match action {
+            "delete" => join_encoded_path("/sandboxes", &[native_id])?,
+            "pause" => join_encoded_path("/sandboxes", &[native_id, "pause"])?,
+            "resume" => join_encoded_path("/sandboxes", &[native_id, "resume"])?,
             other => return Err(SwarmError::InvalidRequest(format!("unknown lifecycle action `{other}`"))),
         };
+        let method = if action == "delete" { "DELETE" } else { "POST" };
         Ok(HttpRequestPlan {
             method: method.into(),
-            url,
+            url: format!("{ep}{suffix}"),
             headers: vec![("X-API-Key".into(), format!("${{{}}}", e.api_key_env))],
             body: None,
         })
@@ -804,13 +839,15 @@ impl MicroVmProvider {
     }
 
     async fn execute_http(&self, plan: &HttpRequestPlan) -> Result<(u16, Vec<u8>)> {
-        let rest = plan.url.strip_prefix("http://").ok_or_else(|| {
-            SwarmError::Unsupported(
-                "TLS endpoints require an external TLS-terminating forwarder (use an http:// endpoint)".into(),
-            )
-        })?;
-        let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-        let path = if path.is_empty() { "/" } else { path };
+        let (authority, path) = match HttpEndpoint::parse(&plan.url)? {
+            HttpEndpoint::Tcp { authority, base_path } => {
+                let p = if base_path.is_empty() { "/".to_owned() } else { base_path };
+                (authority, p)
+            }
+            HttpEndpoint::Unix { .. } => {
+                return Err(SwarmError::Unsupported("unix socket endpoints are not supported for E2B API".into()));
+            }
+        };
         let mut headers = Vec::new();
         let mut secrets = Vec::new();
         for (k, v) in &plan.headers {
@@ -826,29 +863,55 @@ impl MicroVmProvider {
             headers.push((k.clone(), value));
         }
         let body = plan.body.as_ref().map(serde_json::to_vec).transpose()?;
-        let stream =
-            tokio::time::timeout(Duration::from_millis(self.cfg.timeout_ms), tokio::net::TcpStream::connect(authority))
-                .await
-                .map_err(|_| SwarmError::Timeout(self.cfg.timeout_ms))?
-                .map_err(|e| redact_swarm_error(SwarmError::Io(e), &secrets))?;
-        http_exchange(stream, &plan.method, authority, path, &headers, body.as_deref(), self.cfg.timeout_ms)
+        let stream = tokio::time::timeout(
+            Duration::from_millis(self.cfg.timeout_ms),
+            tokio::net::TcpStream::connect(&authority),
+        )
+        .await
+        .map_err(|_| SwarmError::Timeout(self.cfg.timeout_ms))?
+        .map_err(|e| redact_swarm_error(SwarmError::Io(e), &secrets))?;
+        http_exchange(stream, &plan.method, &authority, &path, &headers, body.as_deref(), self.cfg.timeout_ms)
             .await
             .map_err(|e| redact_swarm_error(e, &secrets))
     }
 
+    fn read_pid_nofollow(pid_file: &Path) -> Option<u32> {
+        use std::io::Read;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = opts.open(pid_file).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut buf = String::new();
+        file.take(64).read_to_string(&mut buf).ok()?;
+        buf.trim().parse::<u32>().ok().filter(|&p| p > 1)
+    }
+
     async fn launch_firecracker(&self, plan: &FirecrackerPlan, timeout_ms: u64) -> Result<()> {
         let root = plan.chroot_dir.join("root");
-        std::fs::create_dir_all(&root)?;
-        for (src, dst) in &plan.stage {
-            std::fs::copy(src, dst)?;
-        }
+        let stage = plan.stage.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            std::fs::create_dir_all(&root)?;
+            for (src, dst) in &stage {
+                std::fs::copy(src, dst)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| SwarmError::Sandbox(format!("firecracker staging task failed: {e}")))??;
         let out = run_captured(&plan.jailer, Duration::from_millis(self.cfg.timeout_ms)).await?;
         if out.exit_code != 0 {
             return Err(SwarmError::Sandbox(format!("jailer failed ({}): {}", out.exit_code, out.stderr.trim())));
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let deadline = tokio::time::Instant::now().checked_add(Duration::from_millis(timeout_ms));
         while !plan.api_socket.exists() {
-            if tokio::time::Instant::now() > deadline {
+            if deadline.is_some_and(|d| tokio::time::Instant::now() > d) {
                 return Err(SwarmError::Timeout(timeout_ms));
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -863,13 +926,29 @@ impl MicroVmProvider {
         self.cfg.state_dir.join(format!("{id}.{MARKER_EXT}"))
     }
 
-    fn write_marker(&self, id: &str, native: Option<&str>) -> Result<()> {
+    fn write_marker(&self, id: &str, native: Option<&str>, created_at_ms: u64) -> Result<()> {
+        let (vm_pid, vm_start_time) = if let MicroVmBackendConfig::Firecracker(f) = &self.cfg.backend {
+            if let Some(fc) = f.firecracker_bin.as_deref() {
+                let (chroot, _) = Self::fc_paths(f, fc, id);
+                let exec_name = Path::new(fc)
+                    .file_name()
+                    .map_or_else(|| "firecracker".into(), |n| n.to_string_lossy().into_owned());
+                let pid = Self::read_pid_nofollow(&chroot.join("root").join(format!("{exec_name}.pid")));
+                (pid, pid.and_then(read_proc_start_time))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         let m = Marker {
             id: id.into(),
             native_id: native.map(Into::into),
             owner_pid: std::process::id(),
             owner_host: self.host.clone(),
-            created_at_ms: now_ms(),
+            created_at_ms,
+            vm_pid,
+            vm_start_time,
         };
         std::fs::write(self.marker_path(id), serde_json::to_vec(&m)?)?;
         Ok(())
@@ -886,18 +965,30 @@ impl MicroVmProvider {
             MicroVmBackendConfig::Firecracker(f) => {
                 let fc = f.firecracker_bin.as_deref().ok_or_else(|| not_configured("firecracker binary"))?;
                 let (chroot, _) = Self::fc_paths(f, fc, id);
+                let marker =
+                    std::fs::read(self.marker_path(id)).ok().and_then(|b| serde_json::from_slice::<Marker>(&b).ok());
                 let exec_name = Path::new(fc)
                     .file_name()
                     .map_or_else(|| "firecracker".into(), |n| n.to_string_lossy().into_owned());
                 let pid_file = chroot.join("root").join(format!("{exec_name}.pid"));
-                if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
-                    if pid > 0 {
-                        // SAFETY: plain kill(2) on the VMM pid recorded by the jailer.
-                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                let recorded_pid = marker.as_ref().and_then(|m| m.vm_pid);
+                let recorded_st = marker.as_ref().and_then(|m| m.vm_start_time);
+                let pid_opt = recorded_pid.or_else(|| Self::read_pid_nofollow(&pid_file));
+                if let Some(pid_u32) = pid_opt {
+                    let me = std::process::id();
+                    let start_matches = recorded_st.is_none() || read_proc_start_time(pid_u32) == recorded_st;
+                    if pid_u32 > 1 && pid_u32 != me && start_matches {
+                        if let Ok(pid) = i32::try_from(pid_u32) {
+                            // SAFETY: `pid > 1`, `pid != self`, and start time verified against marker.
+                            unsafe { libc::kill(pid, libc::SIGKILL) };
+                        }
                     }
                 }
                 if chroot.exists() {
-                    std::fs::remove_dir_all(&chroot)?;
+                    let chroot_clone = chroot.clone();
+                    tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&chroot_clone))
+                        .await
+                        .map_err(|e| SwarmError::Sandbox(format!("chroot cleanup task failed: {e}")))??;
                 }
             }
             MicroVmBackendConfig::E2b(_) => {
@@ -985,6 +1076,19 @@ impl SandboxProvider for MicroVmProvider {
             }
             live.insert(id.clone(), None);
         }
+        struct LiveReservationGuard<'a> {
+            live: &'a Mutex<BTreeMap<String, Option<String>>>,
+            id: String,
+            armed: bool,
+        }
+        impl Drop for LiveReservationGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.live.lock().remove(&self.id);
+                }
+            }
+        }
+        let mut live_guard = LiveReservationGuard { live: &self.live, id: id.clone(), armed: true };
         let path_env = self.cfg.host_env.get("PATH").map(String::as_str);
         let created = async {
             match &self.cfg.backend {
@@ -1034,19 +1138,14 @@ impl SandboxProvider for MicroVmProvider {
         }
         .await;
 
-        let native = match created {
-            Ok(n) => n,
-            Err(e) => {
-                self.live.lock().remove(&id);
-                return Err(redact_swarm_error(e, &collect_env_secrets(&spec.env)));
-            }
-        };
-        if let Err(e) = self.write_marker(&id, native.as_deref()) {
+        let native = created.map_err(|e| redact_swarm_error(e, &collect_env_secrets(&spec.env)))?;
+        let created_at_ms = now_ms();
+        if let Err(e) = self.write_marker(&id, native.as_deref(), created_at_ms) {
             let _ = self.teardown(&id, native.as_deref()).await;
-            self.live.lock().remove(&id);
             return Err(e);
         }
         self.live.lock().insert(id.clone(), native.clone());
+        live_guard.armed = false;
         Ok(SandboxHandle {
             id,
             tier: self.tier(),
@@ -1057,7 +1156,7 @@ impl SandboxProvider for MicroVmProvider {
             workdir: PathBuf::from(&self.cfg.workdir),
             env,
             native_id: native,
-            created_at_ms: now_ms(),
+            created_at_ms,
         })
     }
 
@@ -1115,7 +1214,9 @@ impl SandboxProvider for MicroVmProvider {
     async fn destroy(&self, handle: &SandboxHandle) -> Result<()> {
         self.check_handle(handle)?;
         let res = self.teardown(&handle.id, handle.native_id.as_deref()).await;
-        self.live.lock().remove(&handle.id);
+        if res.is_ok() {
+            self.live.lock().remove(&handle.id);
+        }
         res
     }
 
@@ -1152,7 +1253,9 @@ fn expect_2xx(status: u16, what: &str) -> Result<()> {
 }
 
 async fn uds_call(socket: &Path, call: &ApiCall, timeout_ms: u64) -> Result<()> {
-    let stream = tokio::net::UnixStream::connect(socket).await?;
+    let stream = tokio::time::timeout(Duration::from_millis(timeout_ms), tokio::net::UnixStream::connect(socket))
+        .await
+        .map_err(|_| SwarmError::Timeout(timeout_ms))??;
     let body = serde_json::to_vec(&call.body)?;
     let headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
     let (status, resp) =
@@ -1185,7 +1288,9 @@ mod tests {
 
     fn provider(backend: MicroVmBackendConfig) -> (MicroVmProvider, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        (MicroVmProvider::new(MicroVmConfig::new(backend, dir.path().join("state"))).unwrap(), dir)
+        let mut cfg = MicroVmConfig::new(backend, dir.path().join("state"));
+        cfg.allowed_images = vec!["img:1".into()];
+        (MicroVmProvider::new(cfg).unwrap(), dir)
     }
 
     fn handle(p: &MicroVmProvider, native: Option<&str>) -> SandboxHandle {
@@ -1277,7 +1382,8 @@ mod tests {
     fn e2b_plans_reference_secret_by_name() {
         let cfg = E2bConfig { endpoint: Some("https://api.example.test/".into()), ..E2bConfig::default() };
         let (p, _d) = provider(MicroVmBackendConfig::E2b(cfg));
-        let plan = p.e2b_create_plan(&SandboxSpec { tenant_id: Some("t1".into()), ..spec() }, "sbx-1").unwrap();
+        let e2b_spec = SandboxSpec { tenant_id: Some("t1".into()), ..SandboxSpec::default() };
+        let plan = p.e2b_create_plan(&e2b_spec, "sbx-1").unwrap();
         assert_eq!(plan.method, "POST");
         assert_eq!(plan.url, "https://api.example.test/sandboxes");
         assert!(plan.headers.contains(&("X-API-Key".into(), "${E2B_API_KEY}".into())));
@@ -1343,6 +1449,8 @@ mod tests {
             owner_pid: u32::MAX - 7,
             owner_host: p.host.clone(),
             created_at_ms: 0,
+            vm_pid: None,
+            vm_start_time: None,
         };
         std::fs::write(p.marker_path("sbx-dead"), serde_json::to_vec(&dead).unwrap()).unwrap();
         let other = Marker { owner_host: "elsewhere".into(), id: "sbx-other".into(), ..dead.clone() };
@@ -1367,7 +1475,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn destroy_releases_live_slot_even_when_teardown_fails() {
+    async fn destroy_retains_live_slot_when_teardown_fails() {
         let cfg = BoxliteConfig {
             binary: Some("/bin/true".into()),
             create: CommandTemplate::new(&["/bin/true", "{id}"]),
@@ -1378,6 +1486,6 @@ mod tests {
         let h = p.create(&spec()).await.unwrap();
         assert_eq!(p.live_count(), 1);
         assert!(p.destroy(&h).await.is_err());
-        assert_eq!(p.live_count(), 0, "failed teardown must still release live_count");
+        assert_eq!(p.live_count(), 1, "failed teardown must retain live_count until destroyed");
     }
 }

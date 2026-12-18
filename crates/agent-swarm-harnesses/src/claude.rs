@@ -159,12 +159,29 @@ impl ClaudeCodeDriver {
         let mut args = self.cfg.args.clone();
         args.extend(["-p", "--output-format", "stream-json", "--verbose"].map(String::from));
         if let Some(model) = ctx.model.as_deref().filter(|m| !m.is_empty()) {
+            crate::codex::validate_cli_token("model", model)?;
             args.push("--model".into());
             args.push(model.into());
         }
         if let Some(id) = resume {
+            crate::codex::validate_cli_token("session id", id)?;
             args.push("--resume".into());
             args.push(id.into());
+        }
+        if matches!(
+            ctx.permission_mode,
+            agent_swarm_core::PermissionMode::ReadOnlyAndMcp | agent_swarm_core::PermissionMode::WorkdirWriteAndMcp
+        ) {
+            let allow_write = ctx.permission_mode == agent_swarm_core::PermissionMode::WorkdirWriteAndMcp;
+            validate_claude_restricted_args(&self.cfg.args, allow_write)?;
+            validate_claude_restricted_args(&self.cfg.extra_args, allow_write)?;
+            args.extend([
+                "--permission-mode".into(),
+                if allow_write { "acceptEdits".into() } else { "plan".into() },
+                "--disallowedTools".into(),
+                if allow_write { "Bash".into() } else { "Bash,Edit,Write,MultiEdit,NotebookEdit".into() },
+                "--strict-mcp-config".into(),
+            ]);
         }
         let (config, mcp_env) = claude_mcp_config_with_env(&ctx.mcp_servers)?;
         if let Some(config) = config {
@@ -174,6 +191,35 @@ impl ClaudeCodeDriver {
         args.extend(self.cfg.extra_args.iter().cloned());
         Ok((args, mcp_env))
     }
+}
+
+fn validate_claude_restricted_args(args: &[String], allow_write: bool) -> Result<()> {
+    let mode_label = if allow_write { "WorkdirWriteAndMcp" } else { "ReadOnlyAndMcp" };
+    const FORBIDDEN_FLAGS: &[&str] = &[
+        "--dangerously-skip-permissions",
+        "--allow-dangerously-skip-permissions",
+        "--permission-mode",
+        "--allowedtools",
+        "--allowed-tools",
+        "--tools",
+        "--disallowedtools",
+        "--disallowed-tools",
+        "--add-dir",
+        "--mcp-config",
+        "--strict-mcp-config",
+        "--settings",
+        "--setting-sources",
+        "--plugin-dir",
+    ];
+    for arg in args {
+        let lower = arg.to_ascii_lowercase();
+        if lower.starts_with("--dangerously-")
+            || FORBIDDEN_FLAGS.iter().any(|f| lower == *f || lower.starts_with(&format!("{f}=")))
+        {
+            return Err(SwarmError::InvalidRequest(format!("`{arg}` is forbidden under {mode_label}")));
+        }
+    }
+    Ok(())
 }
 
 fn string_map(map: &BTreeMap<String, String>) -> Value {
@@ -210,12 +256,6 @@ fn claude_mcp_config_with_env(values: &[Value]) -> Result<(Option<String>, BTree
         servers.insert(server.name, entry);
     }
     Ok((Some(json!({ "mcpServers": servers }).to_string()), mcp_env))
-}
-
-/// Translate ACP-shaped MCP descriptors into an inline `--mcp-config` JSON document.
-#[allow(dead_code)]
-fn claude_mcp_config(values: &[Value]) -> Result<Option<String>> {
-    Ok(claude_mcp_config_with_env(values)?.0)
 }
 
 /// Convert a USD amount to whole micro-USD (rounded, clamped at zero).
@@ -267,7 +307,9 @@ impl ClaudeTurn {
     }
 
     fn apply(&mut self, event: &Value, events: &broadcast::Sender<SwarmEventKind>) {
-        if let Some(id) = event.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(id) = event.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty())
+            && crate::codex::validate_cli_token("session id", id).is_ok()
+        {
             self.session_id = Some(id.to_owned());
         }
         let blocks =
@@ -280,7 +322,9 @@ impl ClaudeTurn {
                             if let Some(text) = block.get("text").and_then(Value::as_str) {
                                 let clean = self.msg_stream.push(text);
                                 if !clean.is_empty() {
-                                    self.chunks.push_str(&clean);
+                                    if self.chunks.len().saturating_add(clean.len()) <= (16 << 20) {
+                                        self.chunks.push_str(&clean);
+                                    }
                                     let _ = events.send(SwarmEventKind::AgentMessageChunk { text: clean });
                                 }
                             }
@@ -298,7 +342,9 @@ impl ClaudeTurn {
                             let title =
                                 self.redactor.redact(block.get("name").and_then(Value::as_str).unwrap_or("tool"));
                             let target = bounded_target_summary(&title);
-                            self.tool_titles.insert(id.clone(), title.clone());
+                            if self.tool_titles.len() < 4096 {
+                                self.tool_titles.insert(id.clone(), title.clone());
+                            }
                             let _ = events.send(SwarmEventKind::ToolCall {
                                 id,
                                 title,
@@ -362,15 +408,13 @@ impl AgentHarnessDriver for ClaudeCodeDriver {
     }
 
     async fn start_session(&self, ctx: SessionContext) -> Result<Box<dyn LiveSession>> {
-        claude_mcp_config(&ctx.mcp_servers)?;
+        self.build_args_and_mcp_env(&ctx, None)?;
         Ok(Box::new(ClaudeSession::new(self.cfg.clone(), ctx, None)))
     }
 
     async fn resume_session(&self, ctx: SessionContext, native_handle: &str) -> Result<Box<dyn LiveSession>> {
-        if native_handle.trim().is_empty() {
-            return Err(SwarmError::InvalidRequest("empty Claude Code session id".into()));
-        }
-        claude_mcp_config(&ctx.mcp_servers)?;
+        crate::codex::validate_cli_token("Claude Code session id", native_handle)?;
+        self.build_args_and_mcp_env(&ctx, Some(native_handle))?;
         Ok(Box::new(ClaudeSession::new(self.cfg.clone(), ctx, Some(native_handle.to_owned()))))
     }
 }

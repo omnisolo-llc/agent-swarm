@@ -47,13 +47,42 @@ __all__ = ["AsyncSwarmClient", "DEFAULT_TIMEOUT"]
 #: streams disable the read timeout instead.
 DEFAULT_TIMEOUT = 30.0
 
-_USER_AGENT = "agent-swarm-py/0.2.0"
+_USER_AGENT = "agent-swarm-py/0.3.0"
+_MAX_BODY_BYTES = 16 * 1024 * 1024
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = host.strip().lower().strip("[]")
+    return h in ("localhost", "127.0.0.1", "::1") or h.startswith("127.")
+
+
+def _validate_base_url(base_url: str, *, has_token: bool) -> str:
+    from urllib.parse import urlsplit
+
+    if not base_url or any(ord(c) < 32 or ord(c) == 127 for c in base_url):
+        raise ValueError("base_url must be a valid URL without control characters")
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"unsupported base_url scheme {parsed.scheme!r}")
+    if not parsed.hostname:
+        raise ValueError("base_url must include a host")
+    if parsed.query or parsed.fragment or parsed.username or parsed.password:
+        raise ValueError("base_url must not contain credentials, query, or fragment")
+    if has_token and parsed.scheme == "http" and not _is_loopback_host(parsed.hostname):
+        raise ValueError("refusing to send bearer token over plaintext http:// to a non-loopback host")
+    return base_url.rstrip("/")
 
 
 def _seg(value: str) -> str:
-    """Percent-encode one path segment (ids are opaque strings)."""
-    if not value:
-        raise ValueError("identifier must not be empty")
+    """Percent-encode one path segment (rejecting traversal and control characters)."""
+    if (
+        not value
+        or value in (".", "..")
+        or "/" in value
+        or "\\" in value
+        or any(ord(c) < 32 or ord(c) == 127 for c in value)
+    ):
+        raise ValueError("identifier must be a single safe path segment")
     return quote(value, safe="")
 
 
@@ -96,26 +125,30 @@ class AsyncSwarmClient:
         headers: Optional[Mapping[str, str]] = None,
         client: Optional[httpx.AsyncClient] = None,
         wire_format: Literal["protobuf", "json"] = "protobuf",
+        allow_insecure_http_token: bool = False,
     ) -> None:
         if wire_format not in ("protobuf", "json"):
             raise ValueError(f"invalid wire_format {wire_format!r}; expected 'protobuf' or 'json'")
         self._wire_format = wire_format
         default_accept = PROTOBUF_CONTENT_TYPE if wire_format == "protobuf" else "application/json"
-        hdrs: Dict[str, str] = {"Accept": default_accept, "User-Agent": _USER_AGENT}
-        if token:
-            hdrs["Authorization"] = f"Bearer {token}"
+        hdrs: Dict[str, str] = {"accept": default_accept, "user-agent": _USER_AGENT}
         if headers:
-            hdrs.update(headers)
+            for k, v in headers.items():
+                hdrs[k.lower()] = v
+        if token:
+            hdrs["authorization"] = f"Bearer {token}"
         self._headers = hdrs
         self._timeout = timeout
         if client is not None:
             self._http = client
             self._owns_client = False
         else:
+            clean_url = _validate_base_url(base_url, has_token=bool(token) and not allow_insecure_http_token)
             self._http = httpx.AsyncClient(
-                base_url=base_url.rstrip("/"),
+                base_url=clean_url,
                 transport=transport,
                 timeout=timeout,
+                follow_redirects=False,
             )
             self._owns_client = True
 
@@ -147,14 +180,17 @@ class AsyncSwarmClient:
         accept_override: Optional[str] = None,
         params: Optional[Mapping[str, Any]] = None,
         timeout: Union[float, httpx.Timeout, None, object] = ...,
+        include_auth: bool = True,
     ) -> Any:
         headers = dict(self._headers)
+        if not include_auth:
+            headers.pop("authorization", None)
         if accept_override is not None:
-            headers["Accept"] = accept_override
+            headers["accept"] = accept_override
         kwargs: Dict[str, Any] = {"headers": headers}
         if json_body is not None:
             if self._wire_format == "protobuf":
-                headers["Content-Type"] = PROTOBUF_CONTENT_TYPE
+                headers["content-type"] = PROTOBUF_CONTENT_TYPE
                 kwargs["content"] = encode_task_request(json_body)
             else:
                 kwargs["json"] = json_body
@@ -162,14 +198,32 @@ class AsyncSwarmClient:
             kwargs["params"] = params
         if timeout is not ...:
             kwargs["timeout"] = timeout
-        resp = await self._http.request(method, path, **kwargs)
-        return self._decode(resp, pb_decoder=pb_decoder)
+        async with self._http.stream(method, path, **kwargs) as resp:
+            raw = await self._read_bounded(resp)
+            return self._decode_bytes(resp, raw, pb_decoder=pb_decoder)
+
+    @staticmethod
+    async def _read_bounded(resp: httpx.Response, *, max_bytes: int = _MAX_BODY_BYTES) -> bytes:
+        chunks = bytearray()
+        async for chunk in resp.aiter_bytes():
+            if len(chunks) + len(chunk) > max_bytes:
+                raise SwarmApiError("PROTOCOL_ERROR", "response body exceeds maximum size", resp.status_code)
+            chunks.extend(chunk)
+        return bytes(chunks)
 
     @staticmethod
     def _decode(resp: httpx.Response, *, pb_decoder: Optional[Callable[[bytes], Any]] = None) -> Any:
+        raw = resp.content
+        if len(raw) > _MAX_BODY_BYTES:
+            raise SwarmApiError("PROTOCOL_ERROR", "response body exceeds maximum size", resp.status_code)
+        return AsyncSwarmClient._decode_bytes(resp, raw, pb_decoder=pb_decoder)
+
+    @staticmethod
+    def _decode_bytes(
+        resp: httpx.Response, raw: bytes, *, pb_decoder: Optional[Callable[[bytes], Any]] = None
+    ) -> Any:
         media = _media_type(resp)
         if _is_protobuf_type(media):
-            raw = resp.content
             if resp.is_success:
                 if pb_decoder is None:
                     raise SwarmApiError("PROTOCOL_ERROR", "unexpected protobuf response body", resp.status_code)
@@ -182,10 +236,10 @@ class AsyncSwarmClient:
             except ProtoDecodeError:
                 err = {"code": f"HTTP_{resp.status_code}", "message": ""}
             code = err.get("code") or f"HTTP_{resp.status_code}"
-            raise SwarmApiError(code, err.get("message", ""), resp.status_code)
+            raise SwarmApiError(code, str(err.get("message", "")).strip()[:512], resp.status_code)
 
         body: Any = None
-        text = resp.text
+        text = raw.decode("utf-8", errors="replace")
         if text:
             try:
                 body = json.loads(text)
@@ -267,12 +321,12 @@ class AsyncSwarmClient:
         while True:
             headers = dict(self._headers)
             if self._wire_format == "protobuf":
-                headers["Accept"] = f"{PROTOBUF_CONTENT_TYPE}, text/event-stream;q=0.9"
+                headers["accept"] = f"{PROTOBUF_CONTENT_TYPE}, text/event-stream;q=0.9"
             else:
-                headers["Accept"] = "text/event-stream"
-            headers["Cache-Control"] = "no-cache"
+                headers["accept"] = "text/event-stream"
+            headers["cache-control"] = "no-cache"
             if last_seq > 0:
-                headers["Last-Event-ID"] = str(last_seq)
+                headers["last-event-id"] = str(last_seq)
             got_progress = False
             try:
                 async with self._http.stream(
@@ -283,8 +337,8 @@ class AsyncSwarmClient:
                     timeout=stream_timeout,
                 ) as resp:
                     if not resp.is_success:
-                        await resp.aread()
-                        self._decode(resp)
+                        raw = await self._read_bounded(resp)
+                        self._decode_bytes(resp, raw)
                     media = _media_type(resp)
                     if _is_protobuf_type(media):
                         buf = bytearray()
@@ -298,12 +352,17 @@ class AsyncSwarmClient:
                                     event = decode_swarm_event(frame)
                                 except ProtoDecodeError as exc:
                                     raise SwarmStreamError(f"malformed protobuf event: {exc}", last_seq) from exc
-                                seq = int(event.get("seq", 0) or 0)
+                                try:
+                                    seq = int(event.get("seq", 0) or 0)
+                                except (ValueError, TypeError) as exc:
+                                    raise SwarmStreamError("malformed event sequence number", last_seq) from exc
+                                if seq < 0:
+                                    raise SwarmStreamError("negative event sequence number", last_seq)
                                 if seq and seq <= last_seq:
                                     continue
-                                if seq:
+                                if seq > last_seq:
                                     last_seq = seq
-                                got_progress = True
+                                    got_progress = True
                                 yield event  # type: ignore[misc]
                                 if event.get("type") == TERMINAL_EVENT:
                                     return
@@ -311,38 +370,44 @@ class AsyncSwarmClient:
                             raise SwarmStreamError("truncated protobuf event frame", last_seq)
                     else:
                         pb_sse = resp.headers.get("x-swarm-format", "").strip().lower() == "protobuf"
-                        async for msg in parse_sse(resp.aiter_lines()):
-                            if not msg.data:
-                                continue
-                            if pb_sse:
+                        try:
+                            async for msg in parse_sse(resp.aiter_lines()):
+                                if not msg.data:
+                                    continue
+                                if pb_sse:
+                                    try:
+                                        event = decode_swarm_event(base64.b64decode(msg.data, validate=True))
+                                    except (ValueError, ProtoDecodeError) as exc:
+                                        raise SwarmStreamError(f"malformed protobuf SSE event: {exc}", last_seq) from exc
+                                else:
+                                    try:
+                                        event = json.loads(msg.data)
+                                    except ValueError as exc:
+                                        raise SwarmStreamError(f"malformed event JSON: {exc}", last_seq) from exc
+                                if not isinstance(event, dict):
+                                    continue
+                                if "type" not in event and msg.event != "message":
+                                    event["type"] = msg.event
                                 try:
-                                    event = decode_swarm_event(base64.b64decode(msg.data))
-                                except (ValueError, ProtoDecodeError) as exc:
-                                    raise SwarmStreamError(f"malformed protobuf SSE event: {exc}", last_seq) from exc
-                            else:
-                                try:
-                                    event = json.loads(msg.data)
-                                except ValueError as exc:
-                                    raise SwarmStreamError(f"malformed event JSON: {exc}", last_seq) from exc
-                            if not isinstance(event, dict):
-                                continue
-                            if "type" not in event and msg.event != "message":
-                                event["type"] = msg.event
-                            seq = int(event.get("seq", 0) or 0)
-                            if seq and seq <= last_seq:
-                                continue  # duplicate after resume
-                            if seq:
-                                last_seq = seq
-                            got_progress = True
-                            yield event  # type: ignore[misc]
-                            if event.get("type") == TERMINAL_EVENT:
-                                return
+                                    seq = int(event.get("seq", 0) or 0)
+                                except (ValueError, TypeError) as exc:
+                                    raise SwarmStreamError("malformed event sequence number", last_seq) from exc
+                                if seq < 0:
+                                    raise SwarmStreamError("negative event sequence number", last_seq)
+                                if seq and seq <= last_seq:
+                                    continue
+                                if seq > last_seq:
+                                    last_seq = seq
+                                    got_progress = True
+                                yield event  # type: ignore[misc]
+                                if event.get("type") == TERMINAL_EVENT:
+                                    return
+                        except ValueError as exc:
+                            raise SwarmStreamError(f"malformed SSE stream: {exc}", last_seq) from exc
             except (httpx.TransportError, httpx.StreamError) as exc:
                 failure, cause = f"event stream failed: {exc}", exc
             else:
                 failure, cause = "event stream ended before 'finished'", None
-            # Consecutive attempts without progress are bounded; a connection
-            # that delivered new events resets the budget.
             attempts = 0 if got_progress else attempts + 1
             if not reconnect or attempts > max_reconnects:
                 raise SwarmStreamError(failure, last_seq) from cause
@@ -386,11 +451,12 @@ class AsyncSwarmClient:
 
     async def health(self) -> Health:
         """Liveness probe (``/healthz``, unauthenticated)."""
-        return await self._request("GET", "/healthz", accept_override="application/json")
+        return await self._request("GET", "/healthz", accept_override="application/json", include_auth=False)
 
     async def metrics(self) -> str:
         """Raw Prometheus text exposition from ``/metrics``."""
-        resp = await self._http.get("/metrics", headers={**self._headers, "Accept": "text/plain"})
-        if not resp.is_success:
-            self._decode(resp)
-        return resp.text
+        async with self._http.stream("GET", "/metrics", headers={**self._headers, "accept": "text/plain"}) as resp:
+            raw = await self._read_bounded(resp)
+            if not resp.is_success:
+                self._decode_bytes(resp, raw)
+            return raw.decode("utf-8", errors="replace")

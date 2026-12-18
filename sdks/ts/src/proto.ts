@@ -213,18 +213,46 @@ const NUM_TO_SLOT_STATE: Record<number, SlotState> = {
 // Low-level proto3 wire primitives
 // ---------------------------------------------------------------------------
 
+export const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
 class Writer {
-  private chunks: number[] = [];
+  private buf = new Uint8Array(256);
+  private len = 0;
+
+  private grow(extra: number): void {
+    const needed = this.len + extra;
+    if (needed <= this.buf.length) return;
+    let cap = this.buf.length;
+    while (cap < needed) cap *= 2;
+    const next = new Uint8Array(cap);
+    next.set(this.buf.subarray(0, this.len), 0);
+    this.buf = next;
+  }
+
+  private pushByte(b: number): void {
+    this.grow(1);
+    this.buf[this.len++] = b;
+  }
 
   varint(value: number | bigint): void {
-    let v = typeof value === "bigint" ? BigInt.asUintN(64, value) : BigInt.asUintN(64, BigInt(Math.trunc(value)));
+    let v: bigint;
+    if (typeof value === "bigint") {
+      v = BigInt.asUintN(64, value);
+    } else {
+      if (!Number.isFinite(value)) {
+        throw new ProtoDecodeError("varint value must be finite");
+      }
+      v = BigInt.asUintN(64, BigInt(Math.trunc(value)));
+    }
+    this.grow(10);
     for (;;) {
       const byte = Number(v & 0x7fn);
       v >>= 7n;
       if (v !== 0n) {
-        this.chunks.push(byte | 0x80);
+        this.buf[this.len++] = byte | 0x80;
       } else {
-        this.chunks.push(byte);
+        this.buf[this.len++] = byte;
         break;
       }
     }
@@ -243,6 +271,9 @@ class Writer {
 
   int32Field(fieldNo: number, value: number, force = false): void {
     if (force || value !== 0) {
+      if (!Number.isFinite(value)) {
+        throw new ProtoDecodeError("int32 value must be finite");
+      }
       this.tag(fieldNo, WIRE_VARINT);
       this.varint(BigInt.asUintN(64, BigInt(Math.trunc(value))));
     }
@@ -251,17 +282,16 @@ class Writer {
   boolField(fieldNo: number, value: boolean, force = false): void {
     if (force || value) {
       this.tag(fieldNo, WIRE_VARINT);
-      this.chunks.push(value ? 1 : 0);
+      this.pushByte(value ? 1 : 0);
     }
   }
 
   doubleField(fieldNo: number, value: number, force = false): void {
     if (force || value !== 0) {
       this.tag(fieldNo, WIRE_FIXED64);
-      const buf = new ArrayBuffer(8);
-      new DataView(buf).setFloat64(0, value, true);
-      const bytes = new Uint8Array(buf);
-      for (const b of bytes) this.chunks.push(b);
+      this.grow(8);
+      new DataView(this.buf.buffer, this.buf.byteOffset + this.len, 8).setFloat64(0, value, true);
+      this.len += 8;
     }
   }
 
@@ -269,7 +299,9 @@ class Writer {
     if (force || data.length > 0) {
       this.tag(fieldNo, WIRE_BYTES);
       this.varint(data.length);
-      for (let i = 0; i < data.length; i++) this.chunks.push(data[i]!);
+      this.grow(data.length);
+      this.buf.set(data, this.len);
+      this.len += data.length;
     }
   }
 
@@ -291,7 +323,7 @@ class Writer {
   }
 
   finish(): Uint8Array {
-    return new Uint8Array(this.chunks);
+    return this.buf.slice(0, this.len);
   }
 }
 
@@ -308,6 +340,7 @@ export function decodeVarint(buf: Uint8Array, pos: number): [bigint, number] {
   while (pos < end) {
     const b = buf[pos]!;
     pos += 1;
+    if (shift === 63n && b > 0x01) throw new ProtoDecodeError("varint overflow");
     result |= BigInt(b & 0x7f) << shift;
     if ((b & 0x80) === 0) return [result, pos];
     shift += 7n;
@@ -317,7 +350,17 @@ export function decodeVarint(buf: Uint8Array, pos: number): [bigint, number] {
 }
 
 function asSafeNumber(v: bigint): number {
+  if (v < 0n || v > MAX_SAFE_BIGINT) {
+    throw new ProtoDecodeError("integer exceeds safe JS range");
+  }
   return Number(v);
+}
+
+function setMapEntry(target: Record<string, string>, k: string, v: string): void {
+  if (k === "__proto__" || k === "constructor" || k === "prototype") {
+    throw new ProtoDecodeError(`forbidden map key ${JSON.stringify(k)}`);
+  }
+  Object.defineProperty(target, k, { value: v, enumerable: true, writable: true, configurable: true });
 }
 
 function asInt32(v: bigint): number {
@@ -352,6 +395,7 @@ function iterFields(buf: Uint8Array): Field[] {
       pos += 8;
     } else if (wireType === WIRE_BYTES) {
       const [lenBig, p2] = decodeVarint(buf, pos);
+      if (lenBig > BigInt(MAX_FRAME_BYTES)) throw new ProtoDecodeError("length-delimited field exceeds maximum size");
       const len = Number(lenBig);
       pos = p2;
       if (pos + len > end) throw new ProtoDecodeError("truncated length-delimited field");
@@ -412,33 +456,70 @@ function decodeMapEntry(buf: Uint8Array): [string, string] {
 
 export class LengthDelimitedFrameDecoder {
   private buf = new Uint8Array(0);
+  private head = 0;
+  private tail = 0;
+
+  constructor(private readonly maxFrameBytes = MAX_FRAME_BYTES) {}
+
+  get hasPending(): boolean {
+    return this.tail > this.head;
+  }
+
+  private append(chunk: Uint8Array): void {
+    const unread = this.tail - this.head;
+    const needed = unread + chunk.length;
+    if (needed > this.maxFrameBytes + 16) {
+      throw new ProtoDecodeError("protobuf frame exceeds maximum size");
+    }
+    if (this.buf.length - this.tail < chunk.length) {
+      if (this.buf.length >= needed) {
+        this.buf.copyWithin(0, this.head, this.tail);
+      } else {
+        let cap = Math.max(256, this.buf.length);
+        while (cap < needed) cap *= 2;
+        const next = new Uint8Array(cap);
+        next.set(this.buf.subarray(this.head, this.tail), 0);
+        this.buf = next;
+      }
+      this.head = 0;
+      this.tail = unread;
+    }
+    this.buf.set(chunk, this.tail);
+    this.tail += chunk.length;
+  }
 
   push(chunk: Uint8Array): Uint8Array[] {
-    if (chunk.length > 0) {
-      const merged = new Uint8Array(this.buf.length + chunk.length);
-      merged.set(this.buf, 0);
-      merged.set(chunk, this.buf.length);
-      this.buf = merged;
-    }
+    if (chunk.length > 0) this.append(chunk);
     const frames: Uint8Array[] = [];
+    const view = this.buf.subarray(this.head, this.tail);
     let pos = 0;
-    while (pos < this.buf.length) {
+    while (pos < view.length) {
       let lengthBig: bigint;
       let bodyStart: number;
       try {
-        [lengthBig, bodyStart] = decodeVarint(this.buf, pos);
+        [lengthBig, bodyStart] = decodeVarint(view, pos);
       } catch (err) {
         if (err instanceof ProtoDecodeError && err.message.includes("truncated")) break;
         throw err;
       }
+      if (lengthBig > BigInt(this.maxFrameBytes)) {
+        throw new ProtoDecodeError("protobuf frame length exceeds maximum size");
+      }
       const len = Number(lengthBig);
       const bodyEnd = bodyStart + len;
-      if (bodyEnd > this.buf.length) break;
-      frames.push(this.buf.slice(bodyStart, bodyEnd));
+      if (bodyEnd > view.length) break;
+      frames.push(view.slice(bodyStart, bodyEnd));
       pos = bodyEnd;
     }
-    if (pos > 0) {
-      this.buf = this.buf.slice(pos);
+    this.head += pos;
+    if (this.head === this.tail) {
+      this.head = 0;
+      this.tail = 0;
+    } else if (this.head > 4096 && this.head * 2 >= this.buf.length) {
+      const unread = this.tail - this.head;
+      this.buf.copyWithin(0, this.head, this.tail);
+      this.head = 0;
+      this.tail = unread;
     }
     return frames;
   }
@@ -656,7 +737,7 @@ export function decodeSessionCapsule(buf: Uint8Array): SessionCapsule {
     else if (f.fieldNo === 9) out.workspace_ref = decodeStr(f);
     else if (f.fieldNo === 10) {
       const [k, v] = decodeMapEntry(expectBytes(f));
-      out.metadata[k] = v;
+      setMapEntry(out.metadata, k, v);
     }
   }
   return out;
@@ -765,7 +846,7 @@ export function decodeMcpServerSpec(buf: Uint8Array): McpServerSpec {
         else if (sf.fieldNo === 2) args.push(decodeStr(sf));
         else if (sf.fieldNo === 3) {
           const [k, v] = decodeMapEntry(expectBytes(sf));
-          env[k] = v;
+          setMapEntry(env, k, v);
         }
       }
       transport = {
@@ -781,7 +862,7 @@ export function decodeMcpServerSpec(buf: Uint8Array): McpServerSpec {
         if (sf.fieldNo === 1) url = decodeStr(sf);
         else if (sf.fieldNo === 2) {
           const [k, v] = decodeMapEntry(expectBytes(sf));
-          headers[k] = v;
+          setMapEntry(headers, k, v);
         }
       }
       transport = {
@@ -854,14 +935,14 @@ export function decodeTaskRequest(buf: Uint8Array): TaskRequest {
     else if (f.fieldNo === 12) out["workspace"] = decodeStr(f);
     else if (f.fieldNo === 13) {
       const [k, v] = decodeMapEntry(expectBytes(f));
-      env[k] = v;
+      setMapEntry(env, k, v);
     } else if (f.fieldNo === 14) out["timeout_ms"] = asSafeNumber(expectVarint(f));
     else if (f.fieldNo === 15) out["budget_micro_usd"] = asSafeNumber(expectVarint(f));
     else if (f.fieldNo === 16) out["payer"] = NUM_TO_PAYER[asSafeNumber(expectVarint(f))] ?? "managed_api";
     else if (f.fieldNo === 17) out["capsule"] = decodeSessionCapsule(expectBytes(f));
     else if (f.fieldNo === 18) {
       const [k, v] = decodeMapEntry(expectBytes(f));
-      metadata[k] = v;
+      setMapEntry(metadata, k, v);
     } else if (f.fieldNo === 19) {
       const m = asSafeNumber(expectVarint(f));
       if (m !== 0) {

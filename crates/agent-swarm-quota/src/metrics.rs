@@ -59,7 +59,11 @@ fn update(families: &RwLock<Inner>, gauge: bool, name: &str, labels: &[(&str, &s
     let mut inner = families.write();
     let map = if gauge { &mut inner.gauges } else { &mut inner.counters };
     let initial = if gauge { 0.0_f64.to_bits() } else { 0 };
-    let cell = map.entry(name).or_default().entry(labels).or_insert_with(|| AtomicU64::new(initial));
+    let fam = map.entry(name).or_default();
+    if !fam.contains_key(&labels) && fam.len() >= MAX_SERIES_PER_FAMILY {
+        return;
+    }
+    let cell = fam.entry(labels).or_insert_with(|| AtomicU64::new(initial));
     f(cell);
 }
 
@@ -112,6 +116,8 @@ impl MetricsRegistry {
     }
 }
 
+const MAX_SERIES_PER_FAMILY: usize = 4096;
+
 fn escape_label_value(v: &str) -> String {
     let mut out = String::with_capacity(v.len());
     for c in v.chars() {
@@ -119,6 +125,8 @@ fn escape_label_value(v: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push(' '),
             c => out.push(c),
         }
     }
@@ -126,7 +134,7 @@ fn escape_label_value(v: &str) -> String {
 }
 
 fn escape_help(v: &str) -> String {
-    v.replace('\\', "\\\\").replace('\n', "\\n")
+    v.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r")
 }
 
 fn format_f64(v: f64) -> String {

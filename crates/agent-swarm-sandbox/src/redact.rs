@@ -32,7 +32,7 @@ pub const DEFAULT_MAX_PENDING: usize = 1 << 20;
 
 /// Bytes retained while discarding an oversized PEM block, so a split
 /// `-----END ... PRIVATE KEY-----` marker is still recognised.
-const PEM_END_TAIL: usize = 64;
+const PEM_END_TAIL: usize = 128;
 
 /// Default credential token patterns. A named group `s` narrows the
 /// redacted span (e.g. keep the `Bearer ` prefix); otherwise the whole match
@@ -40,13 +40,14 @@ const PEM_END_TAIL: usize = 64;
 pub const DEFAULT_PATTERNS: &[&str] = &[
     r"sk-ant-[A-Za-z0-9_\-]{16,}",
     r"sk-[A-Za-z0-9_\-]{16,}",
-    r"gh[pousr]_[A-Za-z0-9]{30,}",
+    r"gh[pousr]_[A-Za-z0-9]{24,}",
     r"github_pat_[A-Za-z0-9_]{22,}",
     r"(?:AKIA|ASIA)[0-9A-Z]{16}",
     r"xox[abprs]-[A-Za-z0-9\-]{10,}",
     r"eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]*",
-    r"(?i)\bbearer\s+(?P<s>[A-Za-z0-9._~+/=\-]{8,})",
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    r"(?i)\b(?:bearer|basic|token)\s+(?P<s>[A-Za-z0-9._~+/=\-]{8,})",
+    r"(?i)https?://[^/\s:@]+:(?P<s>[^/\s@]+)@",
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
 ];
 
 static DEFAULT_REGEXES: LazyLock<Vec<Regex>> =
@@ -64,9 +65,9 @@ static DEFAULT_REDACTOR: LazyLock<LeakRedactor> = LazyLock::new(|| LeakRedactor 
     }),
 });
 static PEM_BEGIN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").expect("pem begin compiles"));
+    LazyLock::new(|| Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----").expect("pem begin compiles"));
 static PEM_END: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY-----").expect("pem end compiles"));
+    LazyLock::new(|| Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----").expect("pem end compiles"));
 
 #[derive(Debug)]
 struct Rules {
@@ -323,7 +324,17 @@ impl LeakRedactor {
     fn scan(&self, text: &str) -> (Vec<Range<usize>>, Vec<usize>) {
         let mut spans = Vec::new();
         if let Some(re) = &self.rules.exact {
-            spans.extend(re.find_iter(text).map(|m| m.range()));
+            if self.rules.secret_list.len() > 1 {
+                if re.is_match(text) {
+                    for secret in &self.rules.secret_list {
+                        for (start, matched) in text.match_indices(secret.as_str()) {
+                            spans.push(start..start + matched.len());
+                        }
+                    }
+                }
+            } else {
+                spans.extend(re.find_iter(text).map(|m| m.range()));
+            }
         } else if !self.rules.secret_list.is_empty() {
             for secret in &self.rules.secret_list {
                 for (start, matched) in text.match_indices(secret.as_str()) {
@@ -393,6 +404,17 @@ impl LeakRedactor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SuppressMode {
+    None,
+    Pem,
+    Token,
+}
+
+fn is_token_continuation(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-' | b':')
+}
+
 /// Incremental redactor for chunked text streams.
 ///
 /// `push` returns the redacted text that is safe to emit now and holds back
@@ -404,7 +426,7 @@ pub struct StreamingLeakRedactor {
     pending: String,
     holdback: usize,
     max_pending: usize,
-    suppressing: bool,
+    suppress: SuppressMode,
 }
 
 impl Default for StreamingLeakRedactor {
@@ -427,7 +449,7 @@ impl StreamingLeakRedactor {
     pub fn from_redactor(redactor: LeakRedactor) -> Self {
         let holdback = DEFAULT_HOLDBACK.max(redactor.max_secret_len());
         let max_pending = DEFAULT_MAX_PENDING.max(holdback);
-        Self { redactor, pending: String::new(), holdback, max_pending, suppressing: false }
+        Self { redactor, pending: String::new(), holdback, max_pending, suppress: SuppressMode::None }
     }
 
     /// Override the holdback (never below [`MIN_HOLDBACK`] or the longest
@@ -463,29 +485,44 @@ impl StreamingLeakRedactor {
 
     /// Feed a chunk; returns the redacted text safe to emit now.
     pub fn push(&mut self, chunk: &str) -> String {
-        if !self.suppressing && self.pending.len().saturating_add(chunk.len()) <= self.holdback {
+        if self.suppress == SuppressMode::None && self.pending.len().saturating_add(chunk.len()) <= self.holdback {
             self.pending.push_str(chunk);
             return String::new();
         }
         let mut buf = std::mem::take(&mut self.pending);
         buf.push_str(chunk);
-        if self.suppressing {
-            let found_end = if buf.contains("-----END ") { PEM_END.find(&buf) } else { None };
-            match found_end {
-                Some(m) => {
-                    self.suppressing = false;
-                    buf.drain(..m.end());
+        match self.suppress {
+            SuppressMode::Pem => {
+                let found_end = if buf.contains("-----END ") { PEM_END.find(&buf) } else { None };
+                match found_end {
+                    Some(m) => {
+                        self.suppress = SuppressMode::None;
+                        buf.drain(..m.end());
+                        if buf.len() <= self.holdback {
+                            self.pending = buf;
+                            return String::new();
+                        }
+                    }
+                    None => {
+                        let keep = floor_char_boundary(&buf, buf.len().saturating_sub(PEM_END_TAIL));
+                        self.pending = buf.split_off(keep);
+                        return String::new();
+                    }
+                }
+            }
+            SuppressMode::Token => {
+                if let Some(end_idx) = buf.as_bytes().iter().position(|&b| !is_token_continuation(b)) {
+                    self.suppress = SuppressMode::None;
+                    buf.drain(..end_idx);
                     if buf.len() <= self.holdback {
                         self.pending = buf;
                         return String::new();
                     }
-                }
-                None => {
-                    let keep = floor_char_boundary(&buf, buf.len().saturating_sub(PEM_END_TAIL));
-                    self.pending = buf.split_off(keep);
+                } else {
                     return String::new();
                 }
             }
+            SuppressMode::None => {}
         }
         let (spans, open) = self.redactor.scan(&buf);
         let natural = floor_char_boundary(&buf, buf.len().saturating_sub(self.holdback));
@@ -503,9 +540,22 @@ impl StreamingLeakRedactor {
                 let emitted: Vec<Range<usize>> = spans.iter().filter(|s| s.end <= first_open).cloned().collect();
                 let mut out = apply(&buf[..first_open], &emitted);
                 out.push_str(REDACTED);
-                self.suppressing = true;
+                self.suppress = SuppressMode::Pem;
                 let keep = floor_char_boundary(&buf, buf.len().saturating_sub(PEM_END_TAIL));
                 self.pending = buf.split_off(keep);
+                return out;
+            }
+            if let Some(spanning) = spans.iter().find(|s| s.start <= natural && natural < s.end) {
+                let emitted: Vec<Range<usize>> = spans.iter().filter(|s| s.end <= spanning.start).cloned().collect();
+                let mut out = apply(&buf[..spanning.start], &emitted);
+                out.push_str(REDACTED);
+                let tail = &buf[spanning.end..];
+                if spanning.end == buf.len() {
+                    self.suppress = SuppressMode::Token;
+                    self.pending.clear();
+                } else {
+                    self.pending = tail.to_owned();
+                }
                 return out;
             }
             cut = natural;
@@ -526,10 +576,10 @@ impl StreamingLeakRedactor {
         out
     }
 
-    /// Flush everything still held back (fail-closed on unterminated PEM).
+    /// Flush everything still held back (fail-closed on unterminated PEM or oversized token).
     pub fn finish(&mut self) -> String {
         let rest = std::mem::take(&mut self.pending);
-        if std::mem::replace(&mut self.suppressing, false) {
+        if std::mem::replace(&mut self.suppress, SuppressMode::None) != SuppressMode::None {
             return String::new();
         }
         self.redactor.redact_owned(rest)

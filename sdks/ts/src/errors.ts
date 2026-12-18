@@ -46,7 +46,7 @@ export class SwarmApiError extends SwarmError {
       if (err !== null && typeof err === "object") {
         const e = err as { code?: unknown; message?: unknown };
         const code = typeof e.code === "string" && e.code ? e.code : `HTTP_${status}`;
-        const message = typeof e.message === "string" ? e.message : fallbackText;
+        const message = (typeof e.message === "string" ? e.message : fallbackText).trim().slice(0, 512);
         return new SwarmApiError(code, message, status);
       }
     }

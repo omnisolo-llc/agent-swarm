@@ -22,10 +22,12 @@ pub use config::{
     LABEL_SANDBOX, LABEL_TENANT, LABEL_TTL_MS, LabeledContainer, SOURCE_MOUNT, parse_ps_line,
 };
 pub(crate) use config::{
-    WIPE_SCRIPT, baseline_env_with_policy, check_min_tier, host_name, merged_env_with_policy, pid_alive, validate_id,
+    WIPE_SCRIPT, baseline_env_with_policy, check_min_tier, container_create_env, host_name, merged_env_with_policy,
+    pid_alive, validate_id,
 };
+pub use engine::exec_docker_stdio;
 
-use config::{CLI_HOST_ENV, DockerEngineExec, Live, validate_positional};
+use config::{DockerEngineExec, Live, validate_positional};
 use engine::{DockerEngineClient, ValidatedCreate, build_create_spec};
 
 use crate::env_guard::{
@@ -41,7 +43,8 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// OCI container provider.
@@ -50,12 +53,20 @@ pub struct DockerProvider {
     cfg: DockerConfig,
     host: String,
     live: Mutex<BTreeMap<String, Live>>,
+    engine_client: OnceLock<std::result::Result<Option<DockerEngineClient>, String>>,
 }
 
 impl DockerProvider {
     /// Create a provider.
     pub fn new(cfg: DockerConfig) -> Self {
-        Self { cfg, host: host_name(), live: Mutex::new(BTreeMap::new()) }
+        Self { cfg, host: host_name(), live: Mutex::new(BTreeMap::new()), engine_client: OnceLock::new() }
+    }
+
+    fn engine_client(&self) -> Result<Option<DockerEngineClient>> {
+        match self.engine_client.get_or_init(|| DockerEngineClient::connect(&self.cfg).map_err(|e| e.to_string())) {
+            Ok(client) => Ok(client.clone()),
+            Err(msg) => Err(SwarmError::Sandbox(msg.clone())),
+        }
     }
 
     /// Provider configuration.
@@ -121,20 +132,54 @@ impl DockerProvider {
         let image = spec.image.clone().unwrap_or_else(|| self.cfg.default_image.clone());
         validate_positional("image", &image)?;
         validate_image_allowlist(&image, &self.cfg.default_image, &self.cfg.allowed_images)?;
-        if self.cfg.deny_host_network {
+        if let Some(rt) = &self.cfg.runtime {
+            validate_positional("runtime", rt)?;
+        }
+        if let Some(seccomp) = &self.cfg.seccomp_profile {
+            let trimmed = seccomp.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('-')
+                || trimmed.contains(['\0', '\n', '\r', ','])
+                || trimmed.chars().any(char::is_control)
+                || ((self.cfg.deny_host_network || spec.multi_tenant) && trimmed.eq_ignore_ascii_case("unconfined"))
+            {
+                return Err(SwarmError::InvalidRequest(format!("invalid or forbidden seccomp profile `{seccomp}`")));
+            }
+        }
+        if self.cfg.deny_host_network || spec.multi_tenant {
             let user = self.cfg.user.trim();
             if user.is_empty() || user.chars().any(|c| c.is_control() || c.is_ascii_whitespace()) {
                 return Err(SwarmError::InvalidRequest("container user must be an explicit non-root uid:gid".into()));
             }
-            let (uid, gid) = self.cfg.uid_gid();
-            let is_root_part = |part: &str| {
+            let parts: Vec<&str> = user.split(':').collect();
+            if parts.is_empty() || parts.len() > 2 {
+                return Err(SwarmError::InvalidRequest("container user must be `uid` or `uid:gid`".into()));
+            }
+            let parse_nonzero_id = |part: &str| -> Result<u32> {
                 let p = part.trim();
-                p.is_empty() || p == "0" || p.eq_ignore_ascii_case("root")
+                if p.is_empty() || p.eq_ignore_ascii_case("root") {
+                    return Err(SwarmError::InvalidRequest(
+                        "root container user/group is forbidden in hardened mode".into(),
+                    ));
+                }
+                if !p.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(SwarmError::InvalidRequest(format!(
+                        "container user/group `{p}` must be a numeric non-zero uid/gid in hardened mode"
+                    )));
+                }
+                let val = p
+                    .parse::<u32>()
+                    .map_err(|_| SwarmError::InvalidRequest(format!("invalid container uid/gid `{p}`")))?;
+                if val == 0 {
+                    return Err(SwarmError::InvalidRequest(
+                        "root container user/group is forbidden in hardened mode".into(),
+                    ));
+                }
+                Ok(val)
             };
-            if is_root_part(uid) || is_root_part(gid) {
-                return Err(SwarmError::InvalidRequest(
-                    "root container user/group is forbidden in hardened mode".into(),
-                ));
+            let _ = parse_nonzero_id(parts[0])?;
+            if let Some(gid_part) = parts.get(1) {
+                let _ = parse_nonzero_id(gid_part)?;
             }
         }
         if let Some(src) = &spec.source_workspace {
@@ -151,7 +196,16 @@ impl DockerProvider {
         Ok((image, network, ro_mounts))
     }
 
+    /// Validated variant of [`Self::build_run_args`] enforcing `validate_create_policy`.
+    pub fn try_build_run_args(&self, spec: &SandboxSpec, id: &str) -> Result<Vec<String>> {
+        validate_id(id)?;
+        let _ = self.validate_create_policy(spec)?;
+        Ok(self.build_run_args(spec, id))
+    }
+
     /// Pure: the full `run` argument vector (excluding the CLI binary) for `spec`.
+    /// Callers executing the vector MUST invoke [`Self::try_build_run_args`] or
+    /// `validate_create_policy` first (handled automatically by `create()`).
     pub fn build_run_args(&self, spec: &SandboxSpec, id: &str) -> Vec<String> {
         let c = &self.cfg;
         let image = spec.image.clone().unwrap_or_else(|| c.default_image.clone());
@@ -220,7 +274,9 @@ impl DockerProvider {
         a.extend(["--network".into(), network]);
         a.extend(["--user".into(), c.user.clone()]);
         a.extend(["--workdir".into(), c.workdir.clone()]);
-        a.extend(["--env".into(), format!("HOME={}", c.home), "--env".into(), format!("TMPDIR={}", c.tmp)]);
+        for kv in container_create_env(c, spec) {
+            a.extend(["--env".into(), kv]);
+        }
         a.push(image);
         a.extend(c.keepalive.iter().cloned());
         a
@@ -295,7 +351,7 @@ impl DockerProvider {
 
     async fn populate_workspace(&self, id: &str) -> Result<()> {
         let script = "cp -a \"$1/.\" \"$2/\"";
-        if let Some(client) = DockerEngineClient::connect(&self.cfg)? {
+        if let Some(client) = self.engine_client()? {
             let cmd = vec![
                 "/bin/sh".into(),
                 "-c".into(),
@@ -345,7 +401,15 @@ impl DockerProvider {
 
 fn path_ok(p: &Path) -> Result<()> {
     let s = p.to_string_lossy();
-    if !p.is_absolute() || s.contains(',') || s.contains('=') || s.chars().any(char::is_control) {
+    let has_parent = p.components().any(|c| matches!(c, Component::ParentDir));
+    if !p.is_absolute()
+        || p == Path::new("/")
+        || has_parent
+        || s.contains(',')
+        || s.contains(':')
+        || s.contains('=')
+        || s.chars().any(char::is_control)
+    {
         return Err(SwarmError::InvalidRequest(format!("unsupported source workspace path `{s}`")));
     }
     Ok(())
@@ -401,7 +465,7 @@ impl SandboxProvider for DockerProvider {
         let mut live_guard = LiveReservationGuard { live: &self.live, id: id.clone(), armed: true };
 
         let created = async {
-            if let Some(client) = DockerEngineClient::connect(&self.cfg)? {
+            if let Some(client) = self.engine_client()? {
                 let body = self.build_engine_create_spec(spec, &id)?;
                 let secrets = collect_env_secrets(&spec.env);
                 let cid = client.create_and_start(&id, body, &secrets).await?;
@@ -481,15 +545,13 @@ impl SandboxProvider for DockerProvider {
         }
 
         let mut args: Vec<String> = vec!["exec".into(), "-i".into()];
-        let mut host_fwd_env = BTreeMap::new();
         let mut stdin_env = BTreeMap::new();
         for (k, v) in &env {
             if is_safe_argv_env(k, v) {
                 args.extend(["-e".into(), format!("{k}={v}")]);
-            } else if !CLI_HOST_ENV.contains(&k.as_str()) && !v.contains('\0') {
-                args.extend(["-e".into(), k.clone()]);
-                host_fwd_env.insert(k.clone(), v.clone());
             } else {
+                // Never forward untrusted guest env vars onto the host CLI's
+                // process environment; deliver them exclusively via stdin.
                 stdin_env.insert(k.clone(), v.clone());
             }
         }
@@ -506,14 +568,13 @@ impl SandboxProvider for DockerProvider {
             let cli_host = ep.strip_prefix("http://").map_or_else(|| ep.clone(), |rest| format!("tcp://{rest}"));
             out.env.insert("DOCKER_HOST".into(), cli_host);
         }
-        out.env.extend(host_fwd_env);
         out.guest_env_stdin = stdin_env;
         Ok(out)
     }
 
     async fn exec(&self, handle: &SandboxHandle, spec: ProcessSpec, timeout: Duration) -> Result<ExecOutput> {
         self.check_handle(handle)?;
-        if let Some(client) = DockerEngineClient::connect(&self.cfg)? {
+        if let Some(client) = self.engine_client()? {
             let mut extra = spec.env;
             for (k, v) in spec.guest_env_stdin {
                 extra.entry(k).or_insert(v);
@@ -540,7 +601,7 @@ impl SandboxProvider for DockerProvider {
         let target = handle.native_id.as_deref().unwrap_or(&handle.id);
         match self.cfg.reset_mode {
             DockerResetMode::Restart => {
-                if let Some(client) = DockerEngineClient::connect(&self.cfg)? {
+                if let Some(client) = self.engine_client()? {
                     client.restart(target).await?;
                 } else {
                     self.run_cli(vec!["restart".into(), "-t".into(), "1".into(), handle.id.clone()]).await?;
@@ -618,7 +679,7 @@ impl SandboxProvider for DockerProvider {
 
     async fn pause(&self, handle: &SandboxHandle) -> Result<()> {
         self.check_handle(handle)?;
-        if let Some(client) = DockerEngineClient::connect(&self.cfg)? {
+        if let Some(client) = self.engine_client()? {
             let target = handle.native_id.as_deref().unwrap_or(&handle.id);
             return client.pause(target).await;
         }
@@ -627,7 +688,7 @@ impl SandboxProvider for DockerProvider {
 
     async fn resume(&self, handle: &SandboxHandle) -> Result<()> {
         self.check_handle(handle)?;
-        if let Some(client) = DockerEngineClient::connect(&self.cfg)? {
+        if let Some(client) = self.engine_client()? {
             let target = handle.native_id.as_deref().unwrap_or(&handle.id);
             return client.unpause(target).await;
         }
@@ -636,18 +697,20 @@ impl SandboxProvider for DockerProvider {
 
     async fn destroy(&self, handle: &SandboxHandle) -> Result<()> {
         self.check_handle(handle)?;
-        let res = if let Some(client) = DockerEngineClient::connect(&self.cfg)? {
+        let res = if let Some(client) = self.engine_client()? {
             let target = handle.native_id.as_deref().unwrap_or(&handle.id);
             client.remove(target).await
         } else {
             self.run_cli(vec!["rm".into(), "-f".into(), "-v".into(), handle.id.clone()]).await.map(|_| ())
         };
-        self.live.lock().remove(&handle.id);
+        if res.is_ok() {
+            self.live.lock().remove(&handle.id);
+        }
         res
     }
 
     async fn reap_orphans(&self) -> Result<usize> {
-        let client = DockerEngineClient::connect(&self.cfg)?;
+        let client = self.engine_client()?;
         let rows = if let Some(c) = client.as_ref() {
             c.list_labeled().await?
         } else {

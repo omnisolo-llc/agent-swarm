@@ -138,6 +138,8 @@ def decode_varint(buf: bytes, pos: int) -> Tuple[int, int]:
     while pos < end:
         b = buf[pos]
         pos += 1
+        if shift == 63 and b > 0x01:
+            raise ProtoDecodeError("varint overflow")
         result |= (b & 0x7F) << shift
         if not (b & 0x80):
             return result, pos
@@ -273,8 +275,15 @@ def _decode_map_entry(raw: bytes) -> Tuple[str, str]:
     return k, v
 
 
-def decode_length_delimited_frames(chunk: bytes, buffer: bytearray) -> List[bytes]:
+MAX_FRAME_BYTES = 16 * 1024 * 1024
+
+
+def decode_length_delimited_frames(
+    chunk: bytes, buffer: bytearray, *, max_frame_bytes: int = MAX_FRAME_BYTES
+) -> List[bytes]:
     """Append ``chunk`` to ``buffer`` and extract all complete varint-delimited frames."""
+    if len(buffer) + len(chunk) > max_frame_bytes + 16:
+        raise ProtoDecodeError("protobuf frame exceeds maximum size")
     buffer.extend(chunk)
     frames: List[bytes] = []
     pos = 0
@@ -286,6 +295,8 @@ def decode_length_delimited_frames(chunk: bytes, buffer: bytearray) -> List[byte
             if "truncated" in str(exc):
                 break
             raise
+        if length > max_frame_bytes:
+            raise ProtoDecodeError("protobuf frame length exceeds maximum size")
         body_end = body_start + length
         if body_end > end:
             break

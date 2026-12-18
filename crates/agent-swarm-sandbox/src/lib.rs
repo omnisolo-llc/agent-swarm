@@ -24,9 +24,15 @@ pub mod provider;
 pub mod proxy;
 pub mod redact;
 
-pub use cedar_guard::{AgentGuardScope, DEFAULT_DENIED_PATHS, SandboxCedarGuard, check_task_delegation_metadata};
-pub use docker::{DockerConfig, DockerProvider, DockerResetMode, DockerTransport};
-pub use env_guard::{DEFAULT_AI_SECRET_ENV_KEYS, EnvPolicy, is_forbidden_env_key, validate_image_allowlist};
+pub use cedar_guard::{
+    AgentGuardScope, DEFAULT_DENIED_PATHS, SandboxCedarGuard, check_scoped_egress, check_scoped_secret,
+    check_task_delegation_metadata,
+};
+pub use docker::{DockerConfig, DockerProvider, DockerResetMode, DockerTransport, exec_docker_stdio};
+pub use env_guard::{
+    DEFAULT_AI_SECRET_ENV_KEYS, EnvPolicy, PROTECTED_KEYS, is_forbidden_env_key, is_protected_env_key,
+    is_swarm_mcp_env_key, validate_image_allowlist,
+};
 pub use k8s::{K8sAgentSandboxProvider, K8sConfig, K8sProxyTarget, K8sSandboxMode, K8sTransport};
 pub use local::{LocalProcessConfig, LocalProcessProvider};
 pub use microvm::{
@@ -35,9 +41,9 @@ pub use microvm::{
 pub use process_utils::{
     TrackedChildGuard, copy_file_mode_0600, create_dir_mode_0700, host_matches_allowlist, is_explicit_loopback_host,
     is_pid1_or_subreaper, normalize_host, reap_orphan_zombies, reap_process_group_zombies, resolve_path_best_effort,
-    safe_resolve_under, signal_process_group, tracked_child_pids, truncate_chars,
+    resolve_path_strict, safe_resolve_under, signal_process_group, tracked_child_pids, truncate_chars,
 };
-pub use provider::{ExecOutput, SandboxProcessWrapper, SandboxProvider, TierPolicy};
+pub use provider::{ExecOutput, ProcessGroupGuard, SandboxProcessWrapper, SandboxProvider, TierPolicy};
 pub use proxy::{
     Cidr, EgressPolicy, SentinelConfig, SentinelHandle, SentinelProxy, SentinelStats, new_surrogate_token,
 };
