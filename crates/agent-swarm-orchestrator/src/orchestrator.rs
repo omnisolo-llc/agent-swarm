@@ -401,6 +401,20 @@ fn quota_frame(err: &SwarmError) -> Option<QuotaFrame> {
     }
 }
 
+/// Errors eligible to advance to the next configured fallback harness in
+/// `TaskRequest::fallback_harnesses` (e.g. `acp_v1 -> codex -> direct_api`).
+/// Terminal caller/policy/deadline errors never fail over.
+fn is_fallback_eligible_error(err: &SwarmError) -> bool {
+    matches!(
+        err,
+        SwarmError::QuotaExhausted { .. }
+            | SwarmError::NoCapacity(_)
+            | SwarmError::Harness(_)
+            | SwarmError::Protocol(_)
+            | SwarmError::Io(_)
+    )
+}
+
 enum SlotPlan {
     Picked { pick: crate::warm_pool::Pick, evicted_entry: Option<(SessionId, Box<SessionEntry>)> },
     Create,
@@ -2046,8 +2060,10 @@ impl SwarmOrchestrator {
         let mut last_err: Option<SwarmError> = None;
         let mut previous: Option<HarnessKind> = None;
 
-        for harness in req.harness_chain() {
+        let harness_chain = req.harness_chain();
+        for (chain_idx, harness) in harness_chain.iter().cloned().enumerate() {
             let Some(driver) = self.registry.get(&harness) else { continue };
+            let has_more_harnesses = harness_chain[chain_idx + 1..].iter().any(|h| self.registry.get(h).is_some());
             if !driver.capabilities().satisfies(&req.required_capabilities) {
                 last_err = Some(SwarmError::NoCapacity(format!("harness `{harness}` lacks required capabilities")));
                 continue;
@@ -2248,6 +2264,10 @@ impl SwarmOrchestrator {
                             last_err = Some(e);
                             continue;
                         }
+                        if has_more_harnesses && is_fallback_eligible_error(&e) {
+                            last_err = Some(e);
+                            break;
+                        }
                         return Err(e);
                     }
                 };
@@ -2348,6 +2368,10 @@ impl SwarmOrchestrator {
                             slot_guard.discard_active().await;
                         } else {
                             slot_guard.release_active();
+                        }
+                        if has_more_harnesses && is_fallback_eligible_error(&err) {
+                            last_err = Some(err);
+                            break;
                         }
                         return Err(err);
                     }
@@ -3343,6 +3367,8 @@ impl SwarmOrchestrator {
             }
         }
         ctx.env = req.env.clone();
+        ctx.metadata = req.metadata.clone();
+        let use_surrogates = driver.kind() != HarnessKind::DirectApi;
         if let Some(lease) = lease {
             for (k, v) in &lease.config_env {
                 ctx.env.insert(k.clone(), v.clone());
@@ -3352,7 +3378,7 @@ impl SwarmOrchestrator {
             }
             for (k, v) in &lease.env {
                 ctx.non_secret_env_keys.remove(k);
-                if let Some(surrogate) = self.surrogates.get(&(lease.slot_id.clone(), k.clone())) {
+                if use_surrogates && let Some(surrogate) = self.surrogates.get(&(lease.slot_id.clone(), k.clone())) {
                     ctx.env.insert(k.clone(), surrogate.clone());
                 } else if self.sentinel_proxy_url.is_some() {
                     return Err(SwarmError::InvalidRequest(format!(

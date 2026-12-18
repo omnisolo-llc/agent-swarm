@@ -10,6 +10,9 @@ use agent_swarm_core::{SessionCapsule, SessionId, TaskId, TaskRequest, TaskResul
 use agent_swarm_proto::{
     PROTOBUF_CONTENT_TYPE, capsule_from_pb, pb, rpc_paths, task_request_to_pb, task_result_from_pb,
 };
+
+pub mod ai;
+pub use ai::{AiCallRequest, AiCallResponse, DEFAULT_AI_CALL_TIMEOUT, default_harness_order, parse_harness_order};
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::header::{ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST};
@@ -602,7 +605,25 @@ impl AgentSwarmClient {
 
     /// Query the daemon's credential pool and budget ledger status.
     pub async fn get_quota_status(&self) -> Result<pb::QuotaStatus, SwarmClientError> {
-        self.call_rpc(rpc_paths::GET_QUOTA_STATUS, &pb::GetQuotaStatusRequest {}).await
+        let resp = self.call_rpc(rpc_paths::GET_QUOTA_STATUS, &pb::GetQuotaStatusRequest {}).await?;
+        Ok(resp)
+    }
+
+    /// Construct a client from standard environment variables (`AGENT_SWARM_ENDPOINT` and
+    /// optional `AGENT_SWARM_TOKEN`). Returns `Ok(None)` when `AGENT_SWARM_ENDPOINT` is unset.
+    pub fn from_env() -> Result<Option<Self>, SwarmClientError> {
+        let Some(endpoint) =
+            std::env::var("AGENT_SWARM_ENDPOINT").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let mut cfg = SwarmClientConfig::new(endpoint);
+        if let Ok(tok) = std::env::var("AGENT_SWARM_TOKEN")
+            && !tok.trim().is_empty()
+        {
+            cfg = cfg.with_bearer_token(tok);
+        }
+        Self::new(cfg).map(Some)
     }
 
     /// Poll [`Self::get_task`] until `task_id` reaches a terminal state or `overall_timeout` elapses.
@@ -773,6 +794,194 @@ mod tests {
         assert!(client.close_session(&result.session_id).await.unwrap());
 
         server_task.abort();
+        orch.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn call_ai_fails_over_from_unavailable_acp_to_direct_api_end_to_end() {
+        use agent_swarm_harnesses::{AcpV1Config, AcpV1Driver, DirectApiConfig, DirectApiDriver};
+        use axum::Json;
+        use axum::routing::post;
+
+        // Real loopback OpenAI-compatible server for DirectApiDriver.
+        let openai_app = axum::Router::new().route(
+            "/v1/responses",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(body["instructions"], "Return strict JSON.");
+                assert_eq!(body["reasoning"]["effort"], "medium");
+                assert_eq!(body["text"]["format"]["name"], "triage_v1");
+                Json(serde_json::json!({
+                    "status": "completed",
+                    "output_text": "{\"decisions\":[{\"event_id\":\"ev1\",\"should_push\":true}]}",
+                    "usage": {"input_tokens": 55, "output_tokens": 18}
+                }))
+            }),
+        );
+        let openai_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let openai_addr = openai_listener.local_addr().unwrap();
+        let openai_task = tokio::spawn(async move {
+            let _ = axum::serve(openai_listener, openai_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = HarnessRegistry::new();
+        // Register an ACP driver pointing at a non-existent binary so primary fails cleanly,
+        // plus DirectApiDriver pointing at our real loopback OpenAI server.
+        reg.register(Arc::new(AcpV1Driver::new(AcpV1Config::new(
+            "/nonexistent/agent-swarm-test-acp-bin",
+            Vec::<String>::new(),
+        ))));
+        reg.register(Arc::new(DirectApiDriver::new(DirectApiConfig {
+            base_url: Some(format!("http://{openai_addr}/v1")),
+            default_model: Some("test-direct-model".into()),
+            ..DirectApiConfig::default()
+        })));
+        let provider = Arc::new(LocalProcessProvider::new(LocalProcessConfig::new(dir.path().join("sb"))).unwrap());
+        let orch = SwarmOrchestrator::builder()
+            .registry(reg)
+            .provider(provider)
+            .config(OrchestratorConfig::default())
+            .build()
+            .unwrap();
+
+        let token = "canary-call-ai-token-987654";
+        let app = router(AppState { orchestrator: orch.clone(), token: Some(Arc::from(token)) });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = AgentSwarmClient::new(
+            SwarmClientConfig::new(format!("http://{addr}"))
+                .with_bearer_token(token)
+                .with_poll_interval(Duration::from_millis(20)),
+        )
+        .unwrap();
+
+        let ai_req = AiCallRequest::new("Evaluate headline: Fed cuts 50bps")
+            .with_system_prompt("Return strict JSON.")
+            .with_json_schema("triage_v1", serde_json::json!({"type": "object"}))
+            .with_reasoning_effort("medium")
+            .with_harness_order(parse_harness_order("agy_acp,codex,direct_api"))
+            .with_timeout(Duration::from_secs(15));
+
+        let resp = client.call_ai(&ai_req).await.unwrap();
+        assert_eq!(resp.harness, HarnessKind::DirectApi);
+        assert_eq!(resp.output, r#"{"decisions":[{"event_id":"ev1","should_push":true}]}"#);
+        assert_eq!(resp.usage.input_tokens, 55);
+        assert_eq!(resp.usage.output_tokens, 18);
+
+        server_task.abort();
+        openai_task.abort();
+        orch.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn call_ai_daemon_config_three_harness_acp_codex_direct_api_e2e() {
+        use agent_swarm_server::config::DaemonConfig;
+        use axum::Json;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::post;
+
+        // Real loopback OpenAI server: /v1/responses returns 404 to also prove automatic
+        // chat/completions fallback inside DirectApiDriver during 3-harness failover!
+        let openai_app = axum::Router::new()
+            .route(
+                "/v1/responses",
+                post(|| async { (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "use chat"}))) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    assert_eq!(auth, "Bearer canary-e2e-direct-key");
+                    assert_eq!(body["model"], "test-news-model");
+                    assert_eq!(body["reasoning_effort"], "medium");
+                    assert_eq!(body["messages"][0]["role"], "system");
+                    assert_eq!(body["messages"][0]["content"], "News triage system prompt.");
+                    assert_eq!(body["response_format"]["json_schema"]["name"], "news_push_triage");
+                    Json(serde_json::json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "{\"decisions\":[{\"event_id\":\"ev-42\",\"should_push\":true}]}"
+                            }
+                        }],
+                        "usage": {"prompt_tokens": 77, "completion_tokens": 23}
+                    }))
+                }),
+            );
+        let openai_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let openai_addr = openai_listener.local_addr().unwrap();
+        let openai_task = tokio::spawn(async move {
+            let _ = axum::serve(openai_listener, openai_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_json = serde_json::json!({
+            "state_dir": dir.path().join("state"),
+            "max_concurrent": 4,
+            "harnesses": [
+                {"type": "acp_v1", "program": "/nonexistent/test-agy-bin", "args": ["acp"]},
+                {"type": "codex", "program": "/nonexistent/test-codex-bin"},
+                {
+                    "type": "direct_api",
+                    "base_url": format!("http://{openai_addr}/v1"),
+                    "default_model": "test-news-model",
+                    "wire_api": "auto"
+                }
+            ],
+            "auth_slots": [
+                {"id": "agy4", "provider": "acp_v1", "account": "agy4"},
+                {"id": "news-codex", "provider": "codex", "account": "news-codex"},
+                {
+                    "id": "news-direct-api",
+                    "provider": "direct_api",
+                    "account": "news-direct-api",
+                    "env": {"OPENAI_API_KEY": "canary-e2e-direct-key"}
+                }
+            ]
+        });
+        let daemon_cfg: DaemonConfig = serde_json::from_value(cfg_json).unwrap();
+        let orch = daemon_cfg.build().await.unwrap();
+
+        let token = "canary-three-harness-token-123456";
+        let app = router(AppState { orchestrator: orch.clone(), token: Some(Arc::from(token)) });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = AgentSwarmClient::new(
+            SwarmClientConfig::new(format!("http://{addr}"))
+                .with_bearer_token(token)
+                .with_poll_interval(Duration::from_millis(20)),
+        )
+        .unwrap();
+
+        let resp = client
+            .call_ai(
+                &AiCallRequest::new("NVDA announces surprise guidance hike")
+                    .with_system_prompt("News triage system prompt.")
+                    .with_json_schema("news_push_triage", serde_json::json!({"type": "object"}))
+                    .with_reasoning_effort("medium")
+                    .with_harness_order(parse_harness_order("agy_acp,codex,direct_api"))
+                    .with_timeout(Duration::from_secs(20)),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.harness, HarnessKind::DirectApi);
+        assert_eq!(resp.auth_slot.as_deref(), Some("news-direct-api"));
+        assert_eq!(resp.output, r#"{"decisions":[{"event_id":"ev-42","should_push":true}]}"#);
+        assert_eq!(resp.usage.input_tokens, 77);
+        assert_eq!(resp.usage.output_tokens, 23);
+
+        server_task.abort();
+        openai_task.abort();
         orch.shutdown(Duration::from_secs(2)).await;
     }
 }

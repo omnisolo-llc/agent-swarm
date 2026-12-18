@@ -17,6 +17,7 @@ pub mod acp;
 pub mod claude;
 pub mod codex;
 pub mod custom;
+pub mod direct_api;
 pub mod driver;
 pub mod framing;
 pub mod opencode;
@@ -29,6 +30,7 @@ pub mod supervisor;
 pub use acp::{AcpV1Config, AcpV1Driver};
 pub use claude::{ClaudeCodeConfig, ClaudeCodeDriver};
 pub use codex::{CodexConfig, CodexDriver};
+pub use direct_api::{DirectApiConfig, DirectApiDriver, DirectApiWireApi};
 pub use driver::{
     AgentHarnessDriver, AllowOncePolicy, AllowReadOnlyAndMcpPolicy, DEFAULT_ENVELOPE_BYTES, ImportedSession,
     LiveSession, PermissionHook, PermissionOption, PermissionRequest, SessionContext, TurnOutcome,

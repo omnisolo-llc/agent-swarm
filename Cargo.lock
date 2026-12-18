@@ -47,8 +47,10 @@ dependencies = [
  "agent-swarm-quota",
  "agent-swarm-sandbox",
  "async-trait",
+ "axum",
  "libc",
  "parking_lot",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
@@ -56,6 +58,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
 ]
 
 [[package]]

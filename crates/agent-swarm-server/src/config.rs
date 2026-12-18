@@ -3,8 +3,8 @@
 use agent_swarm_core::{McpServerSpec, PayerMode, PermissionMode, Result, SwarmError};
 use agent_swarm_harnesses::custom::{CustomCliConfig, CustomCliDriver};
 use agent_swarm_harnesses::{
-    AcpV1Config, AcpV1Driver, ClaudeCodeConfig, ClaudeCodeDriver, CodexConfig, CodexDriver, HarnessRegistry,
-    OpenCodeDriver,
+    AcpV1Config, AcpV1Driver, ClaudeCodeConfig, ClaudeCodeDriver, CodexConfig, CodexDriver, DirectApiConfig,
+    DirectApiDriver, HarnessRegistry, OpenCodeDriver,
 };
 use agent_swarm_orchestrator::{
     OrchestratorConfig, OrchestratorModeConfig, OrchestratorSentinelConfig, SwarmOrchestrator, TaskRetryPolicy,
@@ -66,6 +66,8 @@ pub enum HarnessEntry {
         #[serde(default)]
         program: Option<String>,
     },
+    /// Direct OpenAI-compatible HTTP API (`/v1/responses` & `/v1/chat/completions`).
+    DirectApi(DirectApiConfig),
 }
 
 /// Pool strategy selector.
@@ -496,6 +498,9 @@ pub fn register_cli_driver(reg: &mut HarnessRegistry, entry: &HarnessEntry) -> R
                 None => OpenCodeDriver::new(),
             };
             reg.register(Arc::new(driver));
+        }
+        HarnessEntry::DirectApi(cfg) => {
+            reg.register(Arc::new(DirectApiDriver::new(cfg.clone())));
         }
         HarnessEntry::Mock { .. } | HarnessEntry::Custom(_) => {
             return Err(SwarmError::InvalidRequest("mock/custom entries are not CLI drivers".into()));

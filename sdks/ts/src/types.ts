@@ -7,9 +7,9 @@
  */
 
 /** Built-in harness wire names. */
-export const HARNESS_KINDS = ["acp_v1", "codex", "claude_code", "open_code", "goose"] as const;
+export const HARNESS_KINDS = ["acp_v1", "codex", "claude_code", "open_code", "goose", "direct_api"] as const;
 export type BuiltinHarness = (typeof HARNESS_KINDS)[number];
-/** `acp_v1 | codex | claude_code | open_code | goose | custom:<name>` */
+/** `acp_v1 | codex | claude_code | open_code | goose | direct_api | custom:<name>` */
 export type HarnessKind = BuiltinHarness | `custom:${string}`;
 
 /** Isolation tiers, ordered weakest -> strongest. */

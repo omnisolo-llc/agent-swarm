@@ -26,8 +26,8 @@ option go_package = "github.com/omnisolo-llc/omni-agent-swarm/gen/go/agent_swarm
 // ---------------------------------------------------------------------------
 
 // Well-known harness kinds. On the JSON wire a harness is a compact string:
-// `acp_v1`, `codex`, `claude_code`, `open_code`, `goose` or `custom:<name>`.
-// See `Harness`.
+// `acp_v1`, `codex`, `claude_code`, `open_code`, `goose`, `direct_api`, or
+// `custom:<name>`. See `Harness`.
 enum HarnessKind {
   HARNESS_KIND_UNSPECIFIED = 0;
   // Any agent speaking Agent Client Protocol v1 (JSON-RPC 2.0 over stdio).
@@ -39,6 +39,8 @@ enum HarnessKind {
   HARNESS_KIND_GOOSE = 5;
   // Operator-configured command template; name in `Harness.custom_name`.
   HARNESS_KIND_CUSTOM = 6;
+  // Direct OpenAI-compatible HTTP API (`/v1/responses` & `/v1/chat/completions`).
+  HARNESS_KIND_DIRECT_API = 7;
 }
 
 // Isolation strength, ordered weakest -> strongest:

@@ -39,6 +39,7 @@ pub fn harness_to_pb(h: &HarnessKind) -> pb::Harness {
         HarnessKind::ClaudeCode => pb::Harness { kind: pb::HarnessKind::ClaudeCode as i32, custom_name: String::new() },
         HarnessKind::OpenCode => pb::Harness { kind: pb::HarnessKind::OpenCode as i32, custom_name: String::new() },
         HarnessKind::Goose => pb::Harness { kind: pb::HarnessKind::Goose as i32, custom_name: String::new() },
+        HarnessKind::DirectApi => pb::Harness { kind: pb::HarnessKind::DirectApi as i32, custom_name: String::new() },
         HarnessKind::Custom(name) => pb::Harness { kind: pb::HarnessKind::Custom as i32, custom_name: name.clone() },
     }
 }
@@ -52,6 +53,7 @@ pub fn harness_from_pb(h: pb::Harness) -> Result<HarnessKind, String> {
         pb::HarnessKind::ClaudeCode => Ok(HarnessKind::ClaudeCode),
         pb::HarnessKind::OpenCode => Ok(HarnessKind::OpenCode),
         pb::HarnessKind::Goose => Ok(HarnessKind::Goose),
+        pb::HarnessKind::DirectApi => Ok(HarnessKind::DirectApi),
         pb::HarnessKind::Custom => {
             let trimmed = h.custom_name.trim();
             if trimmed.is_empty() {

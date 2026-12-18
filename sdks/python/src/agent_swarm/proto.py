@@ -26,6 +26,7 @@ _HARNESS_TO_NUM = {
     "claude_code": 3,
     "open_code": 4,
     "goose": 5,
+    "direct_api": 7,
 }
 _NUM_TO_HARNESS = {v: k for k, v in _HARNESS_TO_NUM.items()}
 

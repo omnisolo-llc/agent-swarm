@@ -68,6 +68,7 @@ const HARNESS_TO_NUM: Record<string, number> = {
   claude_code: 3,
   open_code: 4,
   goose: 5,
+  direct_api: 7,
 };
 const NUM_TO_HARNESS: Record<number, HarnessKind> = {
   1: "acp_v1",
@@ -75,6 +76,7 @@ const NUM_TO_HARNESS: Record<number, HarnessKind> = {
   3: "claude_code",
   4: "open_code",
   5: "goose",
+  7: "direct_api",
 };
 
 const TIER_TO_NUM: Record<SandboxTier, number> = {

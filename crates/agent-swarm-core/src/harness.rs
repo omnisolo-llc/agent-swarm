@@ -4,10 +4,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
 
-/// Which full CLI agent harness executes a task.
+/// Which agent or inference harness executes a task.
 ///
 /// Serialized as a compact string: `acp_v1`, `codex`, `claude_code`,
-/// `open_code`, `goose`, or `custom:<name>`.
+/// `open_code`, `goose`, `direct_api`, or `custom:<name>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HarnessKind {
     /// Any agent speaking Agent Client Protocol v1 (JSON-RPC 2.0 over stdio).
@@ -20,6 +20,8 @@ pub enum HarnessKind {
     OpenCode,
     /// Goose CLI (ACP mode).
     Goose,
+    /// Direct OpenAI-compatible HTTP API (`/v1/responses` & `/v1/chat/completions`).
+    DirectApi,
     /// Operator-configured custom command template.
     Custom(String),
 }
@@ -33,6 +35,7 @@ impl HarnessKind {
             HarnessKind::ClaudeCode => "claude_code".into(),
             HarnessKind::OpenCode => "open_code".into(),
             HarnessKind::Goose => "goose".into(),
+            HarnessKind::DirectApi => "direct_api".into(),
             HarnessKind::Custom(name) => format!("custom:{name}"),
         }
     }
@@ -55,6 +58,9 @@ impl FromStr for HarnessKind {
             "claude_code" | "claude" | "claudecode" => Ok(HarnessKind::ClaudeCode),
             "open_code" | "opencode" => Ok(HarnessKind::OpenCode),
             "goose" => Ok(HarnessKind::Goose),
+            "direct_api" | "direct-api" | "direct" | "openai_http" | "openai-http" | "openai" => {
+                Ok(HarnessKind::DirectApi)
+            }
             _ => {
                 if let Some(name) = trimmed.strip_prefix("custom:") {
                     let name = name.trim();
@@ -127,6 +133,7 @@ mod tests {
             HarnessKind::ClaudeCode,
             HarnessKind::OpenCode,
             HarnessKind::Goose,
+            HarnessKind::DirectApi,
             HarnessKind::Custom("echo".into()),
         ] {
             let json = serde_json::to_string(&k).unwrap();

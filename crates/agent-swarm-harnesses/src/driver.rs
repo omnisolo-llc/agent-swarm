@@ -634,6 +634,9 @@ pub struct SessionContext {
     pub permission_mode: PermissionMode,
     /// Outbound leak redactor seeded by the orchestrator (plus harness-local secrets).
     pub redactor: Option<LeakRedactor>,
+    /// Non-secret caller metadata forwarded from `TaskRequest::metadata`
+    /// (for example `system_prompt`, `user_prompt`, `reasoning_effort`, `json_schema`).
+    pub metadata: BTreeMap<String, String>,
 }
 
 impl fmt::Debug for SessionContext {
@@ -649,6 +652,7 @@ impl fmt::Debug for SessionContext {
             .field("mcp_servers", &RedactedMcpList(&self.mcp_servers))
             .field("additional_dirs", &self.additional_dirs)
             .field("has_redactor", &self.redactor.is_some())
+            .field("metadata_keys", &self.metadata.keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -668,7 +672,15 @@ impl SessionContext {
             mcp_servers: Vec::new(),
             additional_dirs: Vec::new(),
             redactor: None,
+            metadata: BTreeMap::new(),
         }
+    }
+
+    /// Attach non-secret caller metadata (e.g. `system_prompt`, `reasoning_effort`, `json_schema`).
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: BTreeMap<String, String>) -> Self {
+        self.metadata = metadata;
+        self
     }
 
     /// Set the governance permission mode forwarded to harness drivers.
