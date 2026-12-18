@@ -41,21 +41,41 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+
+/// Maximum K8s sandbox id length so `{id}-egress` fits the 63-char DNS-1123 limit.
+const MAX_K8S_SANDBOX_ID_LEN: usize = 56;
 
 /// Kubernetes agent-sandbox provider.
-#[derive(Debug)]
 pub struct K8sAgentSandboxProvider {
     cfg: K8sConfig,
     host: String,
     live: Mutex<BTreeMap<String, Live>>,
+    api_client: OnceLock<std::result::Result<Option<K8sApiClient>, String>>,
+}
+
+impl std::fmt::Debug for K8sAgentSandboxProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("K8sAgentSandboxProvider")
+            .field("cfg", &self.cfg)
+            .field("host", &self.host)
+            .field("live_count", &self.live.lock().len())
+            .finish()
+    }
 }
 
 impl K8sAgentSandboxProvider {
     /// Create a provider.
     pub fn new(cfg: K8sConfig) -> Self {
-        Self { cfg, host: host_name(), live: Mutex::new(BTreeMap::new()) }
+        Self { cfg, host: host_name(), live: Mutex::new(BTreeMap::new()), api_client: OnceLock::new() }
+    }
+
+    fn api_client(&self) -> Result<Option<K8sApiClient>> {
+        match self.api_client.get_or_init(|| K8sApiClient::connect(&self.cfg).map_err(|e| e.to_string())) {
+            Ok(client) => Ok(client.clone()),
+            Err(msg) => Err(SwarmError::Sandbox(msg.clone())),
+        }
     }
 
     /// Provider configuration.
@@ -92,7 +112,18 @@ impl K8sAgentSandboxProvider {
                 return Err(SwarmError::InvalidRequest(format!("invalid k8s runtime_class `{rc}`")));
             }
         }
-        if self.cfg.deny_system_namespaces && matches!(spec.network, NetworkMode::Host) {
+        if let Some(proxy) = &self.cfg.proxy {
+            if let Some(cidr) = &proxy.cidr {
+                let parsed: ipnet::IpNet = cidr
+                    .trim()
+                    .parse()
+                    .map_err(|_| SwarmError::InvalidRequest(format!("invalid k8s proxy CIDR `{cidr}`")))?;
+                if parsed.prefix_len() == 0 {
+                    return Err(SwarmError::InvalidRequest(format!("k8s proxy CIDR `{cidr}` must not be /0")));
+                }
+            }
+        }
+        if (self.cfg.deny_system_namespaces || spec.multi_tenant) && matches!(spec.network, NetworkMode::Host) {
             return Err(SwarmError::InvalidRequest("host networking is disabled in hardened k8s sandbox mode".into()));
         }
         let image = spec.image.clone().unwrap_or_else(|| self.cfg.default_image.clone());
@@ -196,27 +227,9 @@ impl K8sAgentSandboxProvider {
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true);
-        let mut child =
+        let child =
             cmd.spawn().map_err(|e| SwarmError::Sandbox(format!("failed to spawn `{}`: {e}", self.cfg.kubectl)))?;
-        let mut child_guard = crate::process_utils::TrackedChildGuard::new(child.id());
-        let mut pg_guard = crate::provider::ProcessGroupGuard::new(child.id());
-        let io_and_wait = async {
-            if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-                pipe.write_all(&input).await?;
-                drop(pipe);
-            }
-            child.wait_with_output().await
-        };
-        let out = tokio::time::timeout(timeout, io_and_wait)
-            .await
-            .map_err(|_| SwarmError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)))??;
-        child_guard.disarm();
-        pg_guard.disarm();
-        Ok(ExecOutput {
-            exit_code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        crate::provider::run_command_captured(child, stdin, timeout).await
     }
 
     async fn kubectl_ok(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<String> {
@@ -238,7 +251,7 @@ impl K8sAgentSandboxProvider {
     async fn wait_ready(&self, object: &str) -> Result<()> {
         let secs = self.cfg.ready_timeout_s.max(1);
         let args = vec!["wait".into(), "--for=condition=Ready".into(), object.into(), format!("--timeout={secs}s")];
-        let out = self.kubectl(args, None, Duration::from_secs(secs + 10)).await?;
+        let out = self.kubectl(args, None, Duration::from_secs(secs.saturating_add(10))).await?;
         if out.exit_code != 0 {
             return Err(SwarmError::Sandbox(format!("{object} not ready: {}", out.stderr.trim())));
         }
@@ -246,7 +259,8 @@ impl K8sAgentSandboxProvider {
     }
 
     async fn bound_pod(&self, claim: &str) -> Result<String> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(self.cfg.ready_timeout_s.max(1));
+        let secs = self.cfg.ready_timeout_s.max(1);
+        let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(secs));
         loop {
             let raw = self
                 .kubectl_ok(vec!["get".into(), format!("sandboxclaim/{claim}"), "-o".into(), "json".into()], None)
@@ -254,8 +268,8 @@ impl K8sAgentSandboxProvider {
             if let Some(name) = claim_sandbox_name(&serde_json::from_str(&raw)?) {
                 return Ok(name);
             }
-            if tokio::time::Instant::now() > deadline {
-                return Err(SwarmError::Timeout(self.cfg.ready_timeout_s * 1000));
+            if deadline.is_some_and(|d| tokio::time::Instant::now() > d) {
+                return Err(SwarmError::Timeout(secs.saturating_mul(1000)));
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -389,8 +403,10 @@ impl SandboxProvider for K8sAgentSandboxProvider {
     async fn create(&self, spec: &SandboxSpec) -> Result<SandboxHandle> {
         check_min_tier(spec, self.tier())?;
         let id = spec.sandbox_id.clone().unwrap_or_else(|| format!("sbx-{}", uuid::Uuid::new_v4().simple()));
-        if !is_dns_label(&id) {
-            return Err(SwarmError::InvalidRequest(format!("sandbox id `{id}` must be a DNS-1123 label")));
+        if !is_dns_label(&id) || id.len() > MAX_K8S_SANDBOX_ID_LEN {
+            return Err(SwarmError::InvalidRequest(format!(
+                "sandbox id `{id}` must be a DNS-1123 label of at most {MAX_K8S_SANDBOX_ID_LEN} chars"
+            )));
         }
         let _ = self.validate_policy(spec)?;
         let env =
@@ -415,8 +431,22 @@ impl SandboxProvider for K8sAgentSandboxProvider {
             live.insert(id.clone(), Live { kind, created_at_ms });
         }
 
+        struct LiveReservationGuard<'a> {
+            live: &'a Mutex<BTreeMap<String, Live>>,
+            id: String,
+            armed: bool,
+        }
+        impl Drop for LiveReservationGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.live.lock().remove(&self.id);
+                }
+            }
+        }
+        let mut live_guard = LiveReservationGuard { live: &self.live, id: id.clone(), armed: true };
+
         let created = async {
-            if let Some(api) = K8sApiClient::connect(&self.cfg)? {
+            if let Some(api) = self.api_client()? {
                 self.create_via_http(&api, spec, &id, kind).await
             } else {
                 match &self.cfg.mode {
@@ -456,13 +486,8 @@ impl SandboxProvider for K8sAgentSandboxProvider {
         }
         .await;
 
-        let pod = match created {
-            Ok(pod) => pod,
-            Err(e) => {
-                self.live.lock().remove(&id);
-                return Err(e);
-            }
-        };
+        let pod = created?;
+        live_guard.armed = false;
 
         Ok(SandboxHandle {
             id,
@@ -486,6 +511,9 @@ impl SandboxProvider for K8sAgentSandboxProvider {
         }
         let env = merged_env_with_policy(handle, extra, &self.cfg.env_policy)?;
         let pod = handle.native_id.clone().unwrap_or_else(|| handle.id.clone());
+        if !is_dns_label(&pod) {
+            return Err(SwarmError::InvalidRequest(format!("invalid k8s pod name `{pod}`")));
+        }
         let cwd = spec.cwd.unwrap_or_else(|| handle.workdir.clone()).to_string_lossy().into_owned();
 
         if let K8sTransport::HttpApi { api_server, exec_wrapper: Some(wrapper), .. } = &self.cfg.transport {
@@ -536,7 +564,7 @@ impl SandboxProvider for K8sAgentSandboxProvider {
 
     async fn exec(&self, handle: &SandboxHandle, spec: ProcessSpec, timeout: Duration) -> Result<ExecOutput> {
         self.check_handle(handle)?;
-        if let Some(api) = K8sApiClient::connect(&self.cfg)? {
+        if let Some(api) = self.api_client()? {
             if !api.has_exec_wrapper {
                 let mut extra = spec.env;
                 for (k, v) in spec.guest_env_stdin {
@@ -587,18 +615,20 @@ impl SandboxProvider for K8sAgentSandboxProvider {
             K8sSandboxMode::Pod => LiveKind::Pod,
         };
         let kind = self.live.lock().get(&handle.id).map_or(default_kind, |l| l.kind);
-        let res = if let Some(api) = K8sApiClient::connect(&self.cfg)? {
+        let res = if let Some(api) = self.api_client()? {
             api.delete_resources(&self.cfg, &handle.id, kind).await
         } else {
             self.kubectl_ok(self.delete_args_for(&handle.id, kind), None).await.map(|_| ())
         };
-        self.live.lock().remove(&handle.id);
+        if res.is_ok() {
+            self.live.lock().remove(&handle.id);
+        }
         res
     }
 
     async fn reap_orphans(&self) -> Result<usize> {
         let selector = format!("{K8S_LABEL_MANAGED}=true,{K8S_LABEL_OWNER_HOST}={}", self.host);
-        let api = K8sApiClient::connect(&self.cfg)?;
+        let api = self.api_client()?;
         let items = if let Some(api) = api.as_ref() {
             api.list_owned(&self.cfg, &selector).await?
         } else {

@@ -361,6 +361,17 @@ impl QuotaResetScheduler {
             existing.last_reason = Some(reason);
             return;
         }
+        const MAX_DEFERRED_TASKS: usize = 4096;
+        if self.retry_plan.tasks.len() >= MAX_DEFERRED_TASKS {
+            self.retry_plan.tasks.retain(|t| t.status == AutoRetryTaskStatus::WaitingReset);
+            if self.retry_plan.tasks.len() >= MAX_DEFERRED_TASKS {
+                if let Some((oldest_idx, _)) =
+                    self.retry_plan.tasks.iter().enumerate().min_by_key(|(_, t)| t.resume_at_epoch_ms)
+                {
+                    self.retry_plan.tasks.remove(oldest_idx);
+                }
+            }
+        }
         self.retry_plan.tasks.push(AutoRetryTaskEntry {
             task_id,
             provider_id,
@@ -384,7 +395,8 @@ impl QuotaResetScheduler {
         let digest = Sha256::digest(bucket_key.as_bytes());
         let mut bytes = [0u8; 8];
         bytes.copy_from_slice(&digest[..8]);
-        u64::from_be_bytes(bytes) % (self.config.max_jitter_ms + 1)
+        let modulus = u128::from(self.config.max_jitter_ms) + 1;
+        (u128::from(u64::from_be_bytes(bytes)) % modulus) as u64
     }
 
     /// Evaluate all due recovery probes and reset-time prewarm pings at `now_ms`.
@@ -404,6 +416,9 @@ impl QuotaResetScheduler {
                     continue;
                 }
                 let k = reset_key(&entry.provider_id, entry.slot_id.as_deref());
+                if !self.buckets.contains_key(&k) {
+                    continue;
+                }
                 entry.last_probe_at_epoch_ms = Some(now_ms);
                 probed_keys.entry(k).or_default().push(entry.task_id.clone());
             }

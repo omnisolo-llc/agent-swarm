@@ -75,8 +75,11 @@ fn policy_domains_allowlist_and_exemptions() {
     let err = p.check("169.254.169.254", 80, &[]).unwrap_err();
     assert_eq!(err.code(), "EGRESS_BLOCKED");
     let allow = EgressPolicy { allowed_hosts: Some(vec!["example.com".into()]), ..EgressPolicy::with_defaults() };
-    assert!(allow.check("api.example.com", 443, &[ip("1.2.3.4")]).is_ok());
+    assert!(allow.check("example.com", 443, &[ip("1.2.3.4")]).is_ok());
+    assert!(allow.check("api.example.com", 443, &[ip("1.2.3.4")]).is_err());
     assert!(allow.check("other.org", 443, &[ip("1.2.3.4")]).is_err());
+    let allow_wc = EgressPolicy { allowed_hosts: Some(vec!["*.example.com".into()]), ..EgressPolicy::with_defaults() };
+    assert!(allow_wc.check("api.example.com", 443, &[ip("1.2.3.4")]).is_ok());
     let exempt = EgressPolicy { allow_private: vec!["127.0.0.0/8".parse().unwrap()], ..EgressPolicy::default() };
     assert!(exempt.check("127.0.0.1", 8080, &[]).is_ok());
     assert!(exempt.check("10.0.0.1", 8080, &[]).is_err());

@@ -5,7 +5,7 @@
     { "type": "open_code" }
   ],
   "max_concurrent": 16,
-  "max_sessions_per_shared_sandbox": 8,
+  "max_sessions_per_shared_sandbox": 1,
   "enable_local_provider": false,
   "sentinel": {
     "enabled": true,
@@ -16,11 +16,7 @@
       "api.anthropic.com",
       "openrouter.ai"
     ],
-    "read_only_hosts": [],
-    "surrogate_hosts": {
-      "OPENAI_API_KEY": ["api.openai.com"],
-      "ANTHROPIC_API_KEY": ["api.anthropic.com"]
-    }
+    "read_only_hosts": []
   },
   "docker": {
     "transport": {
@@ -28,7 +24,7 @@
       "endpoint": "http://docker-socket-proxy:2375",
       "api_version": "v1.45"
     },
-    "default_image": "ghcr.io/omnisolo-llc/agent-runtime:latest",
+    "default_image": "ghcr.io/omnisolo-llc/agent-runtime:0.3.0",
     "allowed_images": [
       "ghcr.io/omnisolo-llc/agent-*"
     ],

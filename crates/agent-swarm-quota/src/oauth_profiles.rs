@@ -135,15 +135,28 @@ pub fn inspect_oauth_token_json(raw_json: &str) -> Result<OAuthTokenMetadata, se
 pub fn inspect_oauth_token_file(path: &Path) -> io::Result<OAuthTokenMetadata> {
     use std::io::Read;
     const MAX_OAUTH_FILE_BYTES: u64 = 1024 * 1024;
-    let fp = token_file_fingerprint(path)?;
-    if fp.len > MAX_OAUTH_FILE_BYTES {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("token path `{}` is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > MAX_OAUTH_FILE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("token file `{}` exceeds maximum bounded size", path.display()),
         ));
     }
-    let mut file = fs::File::open(path)?;
-    let mut bytes = Vec::with_capacity(usize::try_from(fp.len).unwrap_or(0));
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     file.by_ref().take(MAX_OAUTH_FILE_BYTES + 1).read_to_end(&mut bytes)?;
     if (bytes.len() as u64) > MAX_OAUTH_FILE_BYTES {
         return Err(io::Error::new(

@@ -30,6 +30,65 @@ pub const DEFAULT_AI_SECRET_ENV_KEYS: &[&str] = &[
     "AI_API_KEY",
 ];
 
+/// Environment keys owned by the sandbox; agent/caller env can never override them.
+pub const PROTECTED_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "AGENT_SWARM_SANDBOX_ID",
+    "AGENT_SWARM_SESSION_ID",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SWARM_EGRESS_REQUIRE_PROXY",
+    "SWARM_EGRESS_PROXY",
+    "SWARM_EGRESS_BLOCKED_DOMAINS",
+    "SWARM_EGRESS_ALLOW_PRIVATE_DNS",
+    "LD_PRELOAD",
+];
+
+/// Return `true` if `key` is a sandbox-owned protected environment variable.
+#[must_use]
+pub fn is_protected_env_key(key: &str) -> bool {
+    PROTECTED_KEYS.contains(&key)
+}
+
+/// Return `true` if `key` is a harness-allocated MCP secret indirection variable
+/// (`SWARM_MCP_<idx>_(ENV|HDR)_<NAME>`).
+///
+/// Orchestrator callers MUST strip keys matching this prefix from untrusted
+/// `TaskRequest.env` before merging harness-allocated MCP variables.
+#[must_use]
+pub fn is_swarm_mcp_env_key(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("SWARM_MCP_") else {
+        return false;
+    };
+    let Some((idx, rest)) = rest.split_once('_') else {
+        return false;
+    };
+    if idx.is_empty() || !idx.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some((kind, name)) = rest.split_once('_') else {
+        return false;
+    };
+    matches!(kind, "ENV" | "HDR")
+        && !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// Environment key substrings unconditionally stripped from sandbox processes.
 const FORBIDDEN_SUBSTRINGS: &[&str] = &["INTERNAL_BACKEND", "API_GATEWAY", "WORKER_GATEWAY"];
 
@@ -42,14 +101,87 @@ const FORBIDDEN_PREFIXES: &[&str] = &[
     "AWS_SECRET",
     "AWS_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
-    "DOCKER_HOST",
-    "DOCKER_CERT",
-    "DOCKER_TLS",
-    "DOCKER_CONTEXT",
-    "DOCKER_CONFIG",
+    "AWS_PROFILE",
+    "AWS_SHARED_CREDENTIALS",
+    "AWS_WEB_IDENTITY_TOKEN",
+    "DOCKER_",
+    "PODMAN_",
+    "CONTAINERS_",
+    "CONTAINER_HOST",
+    "CONTAINER_SSHKEY",
     "KUBECONFIG",
-    "KUBERNETES_SERVICE_",
-    "KUBERNETES_PORT",
+    "KUBERNETES_",
+    "LD_",
+    "DYLD_",
+    "BASH_FUNC_",
+    "PYTHON",
+    "SWARM_EGRESS_",
+    "GIT_CONFIG_",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "AZURE_CLIENT_SECRET",
+    "AZURE_FEDERATED_TOKEN_FILE",
+];
+
+/// Exact uppercase environment variable names unconditionally stripped to
+/// prevent dynamic-linker, shell, runtime, TLS, or VCS execution hijacking.
+const FORBIDDEN_EXACT: &[&str] = &[
+    "GCONV_PATH",
+    "GETCONF_DIR",
+    "HOSTALIASES",
+    "LOCALDOMAIN",
+    "LOCPATH",
+    "NLSPATH",
+    "NIS_PATH",
+    "RES_OPTIONS",
+    "RESOLV_HOST_CONF",
+    "BASH_ENV",
+    "ENV",
+    "CDPATH",
+    "IFS",
+    "GLOBIGNORE",
+    "PROMPT_COMMAND",
+    "PS4",
+    "ZDOTDIR",
+    "FPATH",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "PERL5DB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_PROXY_COMMAND",
+    "GIT_ASKPASS",
+    "GIT_EDITOR",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_CONFIG",
+    "GIT_EXTERNAL_DIFF",
+    "SSH_ASKPASS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_HOME",
+    "OPENSSL_CONF",
+    "OPENSSL_ENGINES",
+    "OPENSSL_MODULES",
+    "GODEBUG",
+    "GOENV",
+    "GOFLAGS",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
 ];
 
 /// Environment sanitization policy applied before variables enter a sandbox.
@@ -57,9 +189,9 @@ const FORBIDDEN_PREFIXES: &[&str] = &[
 #[serde(default)]
 pub struct EnvPolicy {
     /// When `true`, only baseline sandbox keys, [`DEFAULT_AI_SECRET_ENV_KEYS`],
-    /// and `allowed_extra_keys` may enter the sandbox; everything else
-    /// (including arbitrary secrets, database URLs, and internal backend keys)
-    /// is stripped unconditionally.
+    /// harness-allocated `SWARM_MCP_*` indirection keys, and `allowed_extra_keys`
+    /// may enter the sandbox; everything else (including arbitrary secrets,
+    /// database URLs, and internal backend keys) is stripped unconditionally.
     pub ai_keys_only: bool,
     /// Additional non-forbidden environment variable names allowed when
     /// `ai_keys_only` is `true`.
@@ -97,14 +229,15 @@ impl EnvPolicy {
     /// Whether `key` is permitted into a sandbox by this policy.
     pub fn permits(&self, key: &str) -> bool {
         let forbidden = self.is_forbidden(key);
-        if !crate::cedar_guard::check_default_secret(key, forbidden) {
+        if forbidden || !crate::cedar_guard::check_default_secret(key, false) {
             return false;
         }
         if !self.ai_keys_only {
             return true;
         }
-        is_baseline_env_key(key)
+        (is_baseline_env_key(key) && !is_protected_env_key(key))
             || DEFAULT_AI_SECRET_ENV_KEYS.contains(&key)
+            || is_swarm_mcp_env_key(key)
             || self.allowed_extra_keys.iter().any(|k| k == key)
     }
 
@@ -127,9 +260,12 @@ impl EnvPolicy {
 }
 
 /// Return `true` if `key` matches an unconditionally blocked internal backend,
-/// API gateway, cloud IAM, Docker daemon, or Kubernetes credential pattern.
+/// API gateway, cloud IAM, Docker daemon, Kubernetes, or execution-hijack key.
 pub fn is_forbidden_env_key(key: &str, extra_blocked_prefixes: &[String]) -> bool {
     let upper = key.to_ascii_uppercase();
+    if FORBIDDEN_EXACT.contains(&upper.as_str()) {
+        return true;
+    }
     if FORBIDDEN_SUBSTRINGS.iter().any(|s| upper.contains(s)) {
         return true;
     }
@@ -169,28 +305,46 @@ pub fn validate_image_allowlist(image: &str, default_image: &str, allowed_images
 }
 
 /// Whether `image` matches an allowlist pattern (exact or trailing `*`).
+///
+/// When a wildcard pattern's prefix does not end on an explicit separator
+/// (`/`, `-`, `_`, `:`, `@`), the matched suffix must be empty or begin with
+/// `/`, `:`, or `@` so `ghcr.io/org*` cannot match `ghcr.io/org-evil/img`.
 pub fn image_matches_pattern(image: &str, pattern: &str) -> bool {
     let pat = pattern.trim();
     if pat.is_empty() {
         return false;
     }
     if let Some(prefix) = pat.strip_suffix('*') {
-        !prefix.is_empty() && image.starts_with(prefix)
+        let Some(rest) = (!prefix.is_empty()).then(|| image.strip_prefix(prefix)).flatten() else {
+            return false;
+        };
+        if prefix.ends_with(['/', '-', '_', ':', '@']) {
+            true
+        } else {
+            rest.is_empty() || rest.starts_with(['/', ':', '@'])
+        }
     } else {
         image == pat
     }
 }
 
-/// Reject Docker network names that point at host networking or sensitive
-/// internal/gateway networks when pinned network enforcement is enabled.
+/// Reject Docker network names that point at host networking, raw 64-hex IDs,
+/// namespace-sharing modes, or sensitive internal/gateway networks.
 pub fn validate_pinned_network(name: &str) -> Result<()> {
     if name.is_empty() || name.starts_with('-') || name.chars().any(|c| c.is_control() || c.is_ascii_whitespace()) {
         return Err(SwarmError::InvalidRequest(format!("invalid container network `{name}`")));
     }
     let lower = name.to_ascii_lowercase();
+    let is_raw_hex_id = lower.len() == 64 && lower.bytes().all(|b| b.is_ascii_hexdigit());
     if lower == "host"
         || lower == "bridge"
+        || lower == "default"
+        || lower == "slirp4netns"
+        || lower == "pasta"
         || lower.starts_with("container:")
+        || lower.starts_with("ns:")
+        || lower.starts_with("netns:")
+        || is_raw_hex_id
         || lower.contains("internal-backend")
         || lower.contains("internal_backend")
         || lower.contains("api-gateway")
@@ -221,9 +375,10 @@ pub fn validate_read_only_mount(mount: &ReadOnlyMount) -> Result<()> {
         return Err(SwarmError::InvalidRequest(format!("invalid read-only mount host path `{host_str}`")));
     }
     let guest = mount.guest_path.as_str();
+    let guest_has_parent = Path::new(guest).components().any(|c| matches!(c, std::path::Component::ParentDir));
     if !guest.starts_with('/')
         || guest == "/"
-        || guest.contains("..")
+        || guest_has_parent
         || guest.contains(',')
         || guest.contains(':')
         || guest.contains('=')
@@ -236,15 +391,18 @@ pub fn validate_read_only_mount(mount: &ReadOnlyMount) -> Result<()> {
     Ok(())
 }
 
+/// Canonicalize `path` and return it if it lies inside one of `allowed_roots`.
+pub fn canonicalize_under_allowed_roots(path: &Path, allowed_roots: &[PathBuf]) -> Option<PathBuf> {
+    if allowed_roots.is_empty() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(path).ok()?;
+    allowed_roots.iter().any(|root| std::fs::canonicalize(root).is_ok_and(|cr| canon.starts_with(cr))).then_some(canon)
+}
+
 /// Check whether `path` is inside one of `allowed_roots`.
 pub fn is_under_allowed_roots(path: &Path, allowed_roots: &[PathBuf]) -> bool {
-    if allowed_roots.is_empty() {
-        return false;
-    }
-    let Ok(canon) = std::fs::canonicalize(path) else {
-        return false;
-    };
-    allowed_roots.iter().any(|root| std::fs::canonicalize(root).is_ok_and(|cr| canon.starts_with(cr)))
+    canonicalize_under_allowed_roots(path, allowed_roots).is_some()
 }
 
 /// Validate a session identifier used to construct per-session isolated paths.
@@ -327,7 +485,7 @@ pub fn session_cleanup_roots_opts(
 
 /// Redact exact secrets and credential token patterns from a [`SwarmError`].
 pub fn redact_swarm_error(err: SwarmError, secrets: &[String]) -> SwarmError {
-    let redactor = LeakRedactor::new(secrets);
+    let redactor = if secrets.is_empty() { LeakRedactor::default() } else { LeakRedactor::new(secrets) };
     match err {
         SwarmError::Sandbox(m) => SwarmError::Sandbox(redactor.redact(&m)),
         SwarmError::InvalidRequest(m) => SwarmError::InvalidRequest(redactor.redact(&m)),

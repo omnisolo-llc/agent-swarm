@@ -82,10 +82,22 @@ fn build(dir: &Path) -> (PathBuf, PathBuf) {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../csrc/egress_guard/egress_guard.c");
     let so = dir.join("egress_guard.so");
     let out = Command::new("gcc")
-        .args(["-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-o"])
+        .args([
+            "-shared",
+            "-fPIC",
+            "-O2",
+            "-fstack-protector-strong",
+            "-U_FORTIFY_SOURCE",
+            "-D_FORTIFY_SOURCE=2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wl,-z,relro,-z,now",
+            "-o",
+        ])
         .arg(&so)
         .arg(&src)
-        .arg("-ldl")
+        .args(["-ldl", "-pthread"])
         .output()
         .unwrap();
     assert!(out.status.success(), "egress_guard build failed: {}", String::from_utf8_lossy(&out.stderr));

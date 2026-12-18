@@ -153,8 +153,20 @@ pub(super) fn build_network_policy(
         NetworkMode::ProxyOnly { .. } => match &cfg.proxy {
             Some(p) if p.port != 0 && (p.cidr.is_some() || !p.pod_selector.is_empty()) => {
                 let peer = if let Some(cidr) = &p.cidr {
+                    let trimmed = cidr.trim();
+                    let valid_cidr = trimmed.split_once('/').is_some_and(|(addr_s, pfx_s)| {
+                        if let (Ok(ip), Ok(pfx)) = (addr_s.parse::<std::net::IpAddr>(), pfx_s.parse::<u8>()) {
+                            let max = if ip.is_ipv4() { 32 } else { 128 };
+                            pfx > 0 && pfx <= max
+                        } else {
+                            false
+                        }
+                    });
+                    if !valid_cidr {
+                        return build_network_policy(cfg, name, selector, &NetworkMode::None);
+                    }
                     NetworkPolicyPeer {
-                        ip_block: Some(IPBlock { cidr: cidr.clone(), except: None }),
+                        ip_block: Some(IPBlock { cidr: trimmed.to_owned(), except: None }),
                         ..Default::default()
                     }
                 } else {

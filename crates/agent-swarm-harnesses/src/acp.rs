@@ -230,8 +230,8 @@ impl AcpV1Driver {
         let redactor = ctx.effective_redactor(Some(&self.cfg.env));
         let mut env = self.cfg.env.clone();
         env.extend(ctx.env.clone());
-        let args = expand_arg_placeholders(&self.cfg.args, &env)?;
-        let expanded_read_subpaths = expand_arg_placeholders(&self.cfg.allowed_read_subpaths, &env)?;
+        let args = expand_arg_placeholders_checked(&self.cfg.args, &env, Some(&self.cfg.env))?;
+        let expanded_read_subpaths = expand_read_subpaths(&self.cfg.allowed_read_subpaths, &env, &self.cfg.env)?;
         let allowed_read_roots: Vec<std::path::PathBuf> =
             collect_additional_dirs(&self.cfg.additional_dirs, &ctx.additional_dirs)
                 .into_iter()
@@ -272,7 +272,7 @@ impl AcpV1Driver {
         match result {
             Ok(()) => Ok(Box::new(session)),
             Err(err) => {
-                let stderr = session.child.stderr_tail();
+                let stderr = session.child.stderr_drained(Duration::from_millis(500)).await;
                 session.shutdown().await;
                 let wrapped = match err {
                     SwarmError::Harness(msg) if !stderr.is_empty() => {
@@ -314,7 +314,7 @@ impl AgentHarnessDriver for AcpV1Driver {
                 out.push(dir);
             }
         }
-        if let Ok(expanded) = expand_arg_placeholders(&self.cfg.allowed_read_subpaths, &env) {
+        if let Ok(expanded) = expand_read_subpaths(&self.cfg.allowed_read_subpaths, &env, &self.cfg.env) {
             for dir in expanded.into_iter().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
                 if seen.insert(dir.clone()) {
                     out.push(dir);
@@ -408,6 +408,7 @@ struct RpcPeer {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<RpcReply>>>,
     pending_permissions: AtomicU64,
+    perm_semaphore: Arc<tokio::sync::Semaphore>,
     next_id: AtomicU64,
     closed: AtomicBool,
     turn: Mutex<TurnBuffer>,
@@ -417,6 +418,11 @@ struct RpcPeer {
     acp_session_id: Mutex<Option<String>>,
     redactor: LeakRedactor,
 }
+
+const MAX_PENDING_RPCS: usize = 1024;
+const MAX_CONCURRENT_PERMISSIONS: usize = 64;
+const MAX_TURN_TEXT_BYTES: usize = 16 << 20;
+const MAX_TURN_ENTRIES: usize = 4096;
 
 impl RpcPeer {
     fn new(
@@ -430,6 +436,7 @@ impl RpcPeer {
             stdin: tokio::sync::Mutex::new(Some(stdin)),
             pending: Mutex::new(HashMap::new()),
             pending_permissions: AtomicU64::new(0),
+            perm_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PERMISSIONS)),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
             turn: Mutex::new(TurnBuffer::new(&redactor)),
@@ -455,8 +462,12 @@ impl RpcPeer {
         line.push(b'\n');
         let mut guard = self.stdin.lock().await;
         let stdin = guard.as_mut().ok_or_else(|| SwarmError::Harness("agent stdin is closed".into()))?;
-        stdin.write_all(&line).await?;
-        stdin.flush().await?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            stdin.write_all(&line).await?;
+            stdin.flush().await
+        })
+        .await
+        .map_err(|_| SwarmError::Timeout(10_000))??;
         Ok(())
     }
 
@@ -471,7 +482,13 @@ impl RpcPeer {
     async fn request(&self, method: &str, params: Value) -> Result<oneshot::Receiver<RpcReply>> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().insert(id, tx);
+        {
+            let mut pending = self.pending.lock();
+            if pending.len() >= MAX_PENDING_RPCS {
+                return Err(SwarmError::NoCapacity("too many in-flight ACP RPC requests".into()));
+            }
+            pending.insert(id, tx);
+        }
         if self.closed.load(Ordering::SeqCst) {
             self.pending.lock().remove(&id);
             return Err(SwarmError::Harness("agent connection is closed".into()));
@@ -597,19 +614,26 @@ impl RpcPeer {
         }
     }
 
-    async fn dispatch(self: &Arc<Self>, message: Value) {
+    async fn dispatch(self: &Arc<Self>, message: Value, raw_line: &str) {
         let method = message.get("method").and_then(Value::as_str).map(str::to_owned);
         let id = message.get("id").filter(|v| !v.is_null()).cloned();
         match (method, id) {
             (Some(method), Some(id)) => {
                 if method == "session/request_permission" {
-                    // Dispatch permission hook off the reader task so a slow or
-                    // blocking governance hook never stalls incoming JSON-RPC
-                    // responses or notifications.
+                    let Ok(permit) = Arc::clone(&self.perm_semaphore).try_acquire_owned() else {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "outcome": { "outcome": "cancelled" } },
+                        });
+                        let _ = self.write(&reply).await;
+                        return;
+                    };
                     let peer = Arc::clone(self);
                     let params = message.get("params").cloned().unwrap_or(Value::Null);
                     peer.pending_permissions.fetch_add(1, Ordering::SeqCst);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         struct PermGuard(Arc<RpcPeer>);
                         impl Drop for PermGuard {
                             fn drop(&mut self) {
@@ -618,9 +642,14 @@ impl RpcPeer {
                         }
                         let _guard = PermGuard(Arc::clone(&peer));
                         let peer_for_hook = Arc::clone(&peer);
-                        let result = tokio::task::spawn_blocking(move || peer_for_hook.decide_permission(&params))
-                            .await
-                            .unwrap_or_else(|_| json!({ "outcome": { "outcome": "cancelled" } }));
+                        let result = tokio::time::timeout(
+                            Duration::from_secs(30),
+                            tokio::task::spawn_blocking(move || peer_for_hook.decide_permission(&params)),
+                        )
+                        .await
+                        .ok()
+                        .and_then(std::result::Result::ok)
+                        .unwrap_or_else(|| json!({ "outcome": { "outcome": "cancelled" } }));
                         let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
                         if let Err(err) = peer.write(&reply).await {
                             tracing::debug!(%err, "failed to answer permission request");
@@ -639,9 +668,8 @@ impl RpcPeer {
             }
             (Some(method), None) => {
                 if method == "session/update" {
-                    let raw_line = serde_json::to_string(&message).unwrap_or_default();
-                    if acp_frame_indicates_quota_exhausted(&raw_line) {
-                        self.record_quota_line(&raw_line);
+                    if acp_frame_indicates_quota_exhausted(raw_line) {
+                        self.record_quota_line(raw_line);
                     }
                     self.apply_update(message.get("params").unwrap_or(&Value::Null));
                 }
@@ -773,7 +801,9 @@ impl RpcPeer {
                 if clean.is_empty() {
                     None
                 } else {
-                    turn.text.push_str(&clean);
+                    if turn.text.len().saturating_add(clean.len()) <= MAX_TURN_TEXT_BYTES {
+                        turn.text.push_str(&clean);
+                    }
                     Some(SwarmEventKind::AgentMessageChunk { text: clean })
                 }
             }),
@@ -787,14 +817,21 @@ impl RpcPeer {
                 let explicit_title = update.get("title").and_then(Value::as_str);
                 let title = match explicit_title {
                     Some(title) => {
-                        turn.tool_titles.insert(id.clone(), title.to_owned());
+                        if turn.tool_titles.len() < MAX_TURN_ENTRIES || turn.tool_titles.contains_key(&id) {
+                            turn.tool_titles.insert(id.clone(), title.to_owned());
+                        }
                         title.to_owned()
                     }
                     None => turn.tool_titles.get(&id).cloned().unwrap_or_default(),
                 };
                 let acp_kind = update.get("kind").and_then(Value::as_str);
-                let is_new_call =
-                    if id.is_empty() { kind == "tool_call" } else { turn.seen_tool_ids.insert(id.clone()) };
+                let is_new_call = if id.is_empty() {
+                    kind == "tool_call"
+                } else if turn.seen_tool_ids.len() < MAX_TURN_ENTRIES {
+                    turn.seen_tool_ids.insert(id.clone())
+                } else {
+                    !turn.seen_tool_ids.contains(&id)
+                };
                 if is_new_call {
                     turn.tool_calls_count = turn.tool_calls_count.saturating_add(1);
                 }
@@ -806,21 +843,30 @@ impl RpcPeer {
                     }
                 }
                 if is_web_search_tool(acp_kind, &title, update) {
-                    let counted =
-                        if id.is_empty() { kind == "tool_call" } else { turn.counted_search_ids.insert(id.clone()) };
+                    let counted = if id.is_empty() {
+                        kind == "tool_call"
+                    } else if turn.counted_search_ids.len() < MAX_TURN_ENTRIES {
+                        turn.counted_search_ids.insert(id.clone())
+                    } else {
+                        !turn.counted_search_ids.contains(&id)
+                    };
                     if counted {
                         turn.web_searches_count = turn.web_searches_count.saturating_add(1);
                     }
                 }
                 let semantic_kind = derive_acp_tool_kind(acp_kind, &title, update)
                     .or_else(|| turn.tool_kinds.get(&id).cloned().flatten());
-                if let Some(ref k) = semantic_kind {
+                if let Some(ref k) = semantic_kind
+                    && (turn.tool_kinds.len() < MAX_TURN_ENTRIES || turn.tool_kinds.contains_key(&id))
+                {
                     turn.tool_kinds.insert(id.clone(), Some(k.clone()));
                 }
                 let target = extract_acp_tool_target(&self.redactor, update, explicit_title)
                     .or_else(|| turn.tool_targets.get(&id).cloned().flatten())
                     .or_else(|| bounded_target_summary(&self.redactor.redact(&title)));
-                if let Some(ref t) = target {
+                if let Some(ref t) = target
+                    && (turn.tool_targets.len() < MAX_TURN_ENTRIES || turn.tool_targets.contains_key(&id))
+                {
                     turn.tool_targets.insert(id.clone(), Some(t.clone()));
                 }
                 let default_status = if kind == "tool_call" { "pending" } else { "in_progress" };
@@ -943,10 +989,11 @@ async fn reader_loop(rpc: Arc<RpcPeer>, mut stdout: BufReader<ChildStdout>) {
             continue;
         }
         match serde_json::from_str::<Value>(trimmed) {
-            Ok(message) if message.is_object() => rpc.dispatch(message).await,
+            Ok(message) if message.is_object() => rpc.dispatch(message, trimmed).await,
             _ => {
                 rpc.record_quota_line(trimmed);
-                rpc.emit(SwarmEventKind::Log { level: "debug".into(), message: truncate(trimmed, LOG_LINE_LIMIT) });
+                let safe = rpc.redactor.redact(trimmed);
+                rpc.emit(SwarmEventKind::Log { level: "debug".into(), message: truncate(&safe, LOG_LINE_LIMIT) });
             }
         }
     }
@@ -987,9 +1034,29 @@ fn format_rpc_error_message(err: &Value) -> String {
     }
 }
 
+fn is_disallowed_placeholder_key(key: &str) -> bool {
+    if agent_swarm_sandbox::is_forbidden_env_key(key, &[])
+        || agent_swarm_sandbox::DEFAULT_AI_SECRET_ENV_KEYS.contains(&key)
+    {
+        return true;
+    }
+    ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY", "PRIVATE_KEY"]
+        .iter()
+        .any(|pat| key.contains(pat))
+}
+
 /// Expand exact `${VAR_NAME}` placeholders (`[A-Z_][A-Z0-9_]*`) in configured
 /// ACP process arguments against `env` without invoking a shell.
+#[cfg(test)]
 fn expand_arg_placeholders(args: &[String], env: &BTreeMap<String, String>) -> Result<Vec<String>> {
+    expand_arg_placeholders_checked(args, env, None)
+}
+
+fn expand_arg_placeholders_checked(
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    trusted_cfg_env: Option<&BTreeMap<String, String>>,
+) -> Result<Vec<String>> {
     let mut expanded = Vec::with_capacity(args.len());
     for raw in args {
         let mut out = String::with_capacity(raw.len());
@@ -1005,12 +1072,23 @@ fn expand_arg_placeholders(args: &[String], env: &BTreeMap<String, String>) -> R
                             .enumerate()
                             .all(|(idx, b)| b == b'_' || b.is_ascii_uppercase() || (idx > 0 && b.is_ascii_digit()));
                     if valid_key {
+                        if is_disallowed_placeholder_key(key) {
+                            return Err(SwarmError::InvalidRequest(format!(
+                                "ACP arg placeholder `${{{key}}}` references a restricted secret/env key"
+                            )));
+                        }
                         let val = env.get(key).ok_or_else(|| {
                             SwarmError::InvalidRequest(format!("unresolved ACP arg placeholder `${{{key}}}`"))
                         })?;
-                        if val.contains('\0') {
+                        if val.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
                             return Err(SwarmError::InvalidRequest(format!(
-                                "ACP arg placeholder `${{{key}}}` contains NUL byte"
+                                "ACP arg placeholder `${{{key}}}` contains control/NUL byte"
+                            )));
+                        }
+                        let from_trusted_cfg = trusted_cfg_env.is_none_or(|cfg| cfg.get(key) == Some(val));
+                        if !from_trusted_cfg && out.is_empty() && val.starts_with('-') {
+                            return Err(SwarmError::InvalidRequest(format!(
+                                "ACP arg placeholder `${{{key}}}` from caller env may not inject a CLI flag"
                             )));
                         }
                         out.push_str(val);
@@ -1024,6 +1102,25 @@ fn expand_arg_placeholders(args: &[String], env: &BTreeMap<String, String>) -> R
             i += ch.len_utf8();
         }
         expanded.push(out);
+    }
+    Ok(expanded)
+}
+
+fn expand_read_subpaths(
+    subpaths: &[String],
+    env: &BTreeMap<String, String>,
+    trusted_cfg_env: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
+    let expanded = expand_arg_placeholders_checked(subpaths, env, Some(trusted_cfg_env))?;
+    for p in &expanded {
+        let trimmed = p.trim();
+        let path = std::path::Path::new(trimmed);
+        if trimmed == "/"
+            || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(SwarmError::InvalidRequest(format!("invalid expanded allowed_read_subpath `{trimmed}`")));
+        }
     }
     Ok(expanded)
 }
@@ -1215,7 +1312,9 @@ impl LiveSession for AcpSession {
             "sessionId": self.acp_session_id,
             "prompt": [{ "type": "text", "text": text }],
         });
-        let turn_deadline = tokio::time::Instant::now() + Duration::from_millis(self.cfg.turn_timeout_ms);
+        let turn_deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_millis(self.cfg.turn_timeout_ms))
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86_400 * 365));
         let req_outcome = tokio::select! {
             res = self.rpc.request("session/prompt", params) => Ok(res),
             () = cancel.cancelled() => Err(true),
@@ -1553,15 +1652,18 @@ mod tests {
         let peer = Arc::new(RpcPeer::new(io.stdin, events, hook, SessionId::new("s-perm"), LeakRedactor::default()));
 
         // Dispatch a permission request that blocks inside the hook.
-        peer.dispatch(json!({
-            "jsonrpc": "2.0",
-            "id": 99,
-            "method": "session/request_permission",
-            "params": {
-                "toolCall": { "title": "shell" },
-                "options": [{ "optionId": "allow-1", "kind": "allow_once", "name": "Allow" }]
-            }
-        }))
+        peer.dispatch(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": { "title": "shell" },
+                    "options": [{ "optionId": "allow-1", "kind": "allow_once", "name": "Allow" }]
+                }
+            }),
+            "",
+        )
         .await;
 
         // Wait until the blocking hook is actively inside decide() on the blocking pool.
@@ -1572,7 +1674,7 @@ mod tests {
         // Meanwhile, an incoming response for a pending RPC MUST still dispatch immediately!
         let (tx, rx) = oneshot::channel();
         peer.pending.lock().insert(7, tx);
-        peer.dispatch(json!({ "jsonrpc": "2.0", "id": 7, "result": { "ok": true } })).await;
+        peer.dispatch(json!({ "jsonrpc": "2.0", "id": 7, "result": { "ok": true } }), "").await;
         let reply = tokio::time::timeout(Duration::from_secs(2), rx).await.unwrap().unwrap().unwrap();
         assert_eq!(reply["ok"], json!(true));
 

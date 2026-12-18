@@ -241,10 +241,13 @@ impl ModelCatalog {
 }
 
 fn compare_models_by_cost(a: &ModelSpec, b: &ModelSpec, basis: ModelCostBasis) -> Ordering {
-    a.sort_cost(basis)
-        .partial_cmp(&b.sort_cost(basis))
-        .unwrap_or(Ordering::Equal)
-        .then_with(|| b.intelligence_score.partial_cmp(&a.intelligence_score).unwrap_or(Ordering::Equal))
+    let cost_a = a.sort_cost(basis);
+    let cost_b = b.sort_cost(basis);
+    let norm_asc = |v: f64| if v.is_nan() { f64::INFINITY } else { v };
+    let norm_desc = |v: f64| if v.is_nan() { f64::NEG_INFINITY } else { v };
+    norm_asc(cost_a)
+        .total_cmp(&norm_asc(cost_b))
+        .then_with(|| norm_desc(b.intelligence_score).total_cmp(&norm_desc(a.intelligence_score)))
         .then_with(|| a.model_id.cmp(&b.model_id))
 }
 
@@ -321,7 +324,7 @@ impl PlanQuotaBucket {
     /// Remaining milliseconds until `reset_at_epoch_ms`, or `None` if unknown or already past.
     #[must_use]
     pub fn ms_until_reset(&self, now_ms: u64) -> Option<u64> {
-        self.reset_at_epoch_ms.map(|r| r.saturating_sub(now_ms))
+        self.reset_at_epoch_ms.and_then(|r| r.checked_sub(now_ms)).filter(|&d| d > 0)
     }
 
     /// Return `true` when this bucket has remaining quota expiring within `burst_window_ms`.
@@ -601,10 +604,10 @@ pub fn select_tiered_model(
         }
 
         // Deduplicate by (model_id, plan_id, bucket_id) before sorting.
+        let norm_asc = |v: f64| if v.is_nan() { f64::INFINITY } else { v };
+        let norm_desc = |v: f64| if v.is_nan() { f64::NEG_INFINITY } else { v };
         tier_candidates.sort_by(|a, b| {
-            // 1. Cross-family diversity preference (if caller asked to avoid a family, prefer non-avoided first).
             a.2.cmp(&b.2)
-                // 2. Prefer included subscription/local quota over PAYG when enabled.
                 .then_with(|| {
                     if policy.prefer_subscription_over_payg {
                         is_included_payer(b.3.payer).cmp(&is_included_payer(a.3.payer))
@@ -612,27 +615,22 @@ pub fn select_tiered_model(
                         Ordering::Equal
                     }
                 })
-                // 3. Apply within-tier routing strategy.
                 .then_with(|| match policy.strategy {
-                    TierRoutingStrategy::LowestCostFirst => {
-                        a.3.effective_cost
-                            .partial_cmp(&b.3.effective_cost)
-                            .unwrap_or(Ordering::Equal)
-                            .then_with(|| b.3.remaining_pct.partial_cmp(&a.3.remaining_pct).unwrap_or(Ordering::Equal))
+                    TierRoutingStrategy::LowestCostFirst => norm_asc(a.3.effective_cost)
+                        .total_cmp(&norm_asc(b.3.effective_cost))
+                        .then_with(|| norm_desc(b.3.remaining_pct).total_cmp(&norm_desc(a.3.remaining_pct))),
+                    TierRoutingStrategy::LowestCostWithPreResetBurst => {
+                        b.0.cmp(&a.0)
+                            .then_with(|| norm_asc(a.3.effective_cost).total_cmp(&norm_asc(b.3.effective_cost)))
+                            .then_with(|| norm_desc(b.1).total_cmp(&norm_desc(a.1)))
                     }
-                    TierRoutingStrategy::LowestCostWithPreResetBurst => b
-                        .0
-                        .cmp(&a.0)
-                        .then_with(|| a.3.effective_cost.partial_cmp(&b.3.effective_cost).unwrap_or(Ordering::Equal))
-                        .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal)),
                     TierRoutingStrategy::MaximizePlanUtilization => {
-                        b.0.cmp(&a.0).then_with(|| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal)).then_with(|| {
-                            a.3.effective_cost.partial_cmp(&b.3.effective_cost).unwrap_or(Ordering::Equal)
-                        })
+                        b.0.cmp(&a.0)
+                            .then_with(|| norm_desc(b.1).total_cmp(&norm_desc(a.1)))
+                            .then_with(|| norm_asc(a.3.effective_cost).total_cmp(&norm_asc(b.3.effective_cost)))
                     }
                 })
-                // 4. Tie-break by higher intelligence score, then stable IDs.
-                .then_with(|| b.3.intelligence_score.partial_cmp(&a.3.intelligence_score).unwrap_or(Ordering::Equal))
+                .then_with(|| norm_desc(b.3.intelligence_score).total_cmp(&norm_desc(a.3.intelligence_score)))
                 .then_with(|| a.3.model_id.cmp(&b.3.model_id))
                 .then_with(|| a.3.plan_id.cmp(&b.3.plan_id))
                 .then_with(|| a.3.bucket_id.cmp(&b.3.bucket_id))
@@ -760,11 +758,9 @@ pub fn compute_plan_utilization(
     }
 
     reports.sort_by(|a, b| {
-        b.burn_urgency_pct_per_hour
-            .partial_cmp(&a.burn_urgency_pct_per_hour)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| a.plan_id.cmp(&b.plan_id))
-            .then_with(|| a.bucket_id.cmp(&b.bucket_id))
+        let ua = if a.burn_urgency_pct_per_hour.is_nan() { f64::NEG_INFINITY } else { a.burn_urgency_pct_per_hour };
+        let ub = if b.burn_urgency_pct_per_hour.is_nan() { f64::NEG_INFINITY } else { b.burn_urgency_pct_per_hour };
+        ub.total_cmp(&ua).then_with(|| a.plan_id.cmp(&b.plan_id)).then_with(|| a.bucket_id.cmp(&b.bucket_id))
     });
 
     let count = reports.len();

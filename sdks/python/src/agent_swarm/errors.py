@@ -70,7 +70,7 @@ class SwarmApiError(SwarmError):
             err = body.get("error")
             if isinstance(err, Mapping):
                 code = str(err.get("code") or f"HTTP_{status}")
-                message = str(err.get("message") or fallback_text or "")
+                message = str(err.get("message") or fallback_text or "").strip()[:512]
                 return cls(code, message, status)
         return cls(f"HTTP_{status}", fallback_text.strip()[:512], status)
 

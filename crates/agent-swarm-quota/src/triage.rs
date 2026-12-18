@@ -113,36 +113,57 @@ impl Default for LatencyTrackerConfig {
     }
 }
 
+const MAX_RING_BUCKETS: usize = 512;
+
 /// Ring of time-bucketed histograms covering `horizon_ms`.
 #[derive(Clone, Debug)]
 struct BucketRing {
     width_ms: u64,
     horizon_ms: u64,
+    max_seen_ms: u64,
     buckets: VecDeque<(u64, Histogram<u64>)>,
 }
 
 impl BucketRing {
     fn new(width_ms: u64, horizon_ms: u64) -> Self {
-        Self { width_ms, horizon_ms, buckets: VecDeque::new() }
+        Self { width_ms: width_ms.max(1), horizon_ms, max_seen_ms: 0, buckets: VecDeque::new() }
     }
 
     fn prune(&mut self, now_ms: u64) {
-        let cutoff = now_ms.saturating_sub(self.horizon_ms);
+        let high = now_ms.max(self.max_seen_ms);
+        let cutoff = high.saturating_sub(self.horizon_ms);
         while self.buckets.front().is_some_and(|(start, _)| start.saturating_add(self.width_ms) <= cutoff) {
             self.buckets.pop_front();
         }
     }
 
     fn record(&mut self, now_ms: u64, value: u64, template: &Histogram<u64>) {
-        self.prune(now_ms);
+        if now_ms > self.max_seen_ms {
+            self.max_seen_ms = now_ms;
+        }
+        let cutoff = self.max_seen_ms.saturating_sub(self.horizon_ms);
         let start = now_ms - now_ms % self.width_ms;
-        // Buckets stay sorted by start, so late (out-of-order) samples land in place.
+        if start.saturating_add(self.width_ms) <= cutoff {
+            return;
+        }
+        self.prune(self.max_seen_ms);
         match self.buckets.binary_search_by_key(&start, |(s, _)| *s) {
             Ok(i) => self.buckets[i].1.saturating_record(value),
             Err(i) => {
-                let mut h = template.clone();
-                h.saturating_record(value);
-                self.buckets.insert(i, (start, h));
+                if self.buckets.len() >= MAX_RING_BUCKETS {
+                    if i == 0 {
+                        return;
+                    }
+                    self.buckets.pop_front();
+                    let adj = i - 1;
+                    let mut h = template.clone();
+                    h.saturating_record(value);
+                    self.buckets.insert(adj, (start, h));
+                } else {
+                    let mut h = template.clone();
+                    h.saturating_record(value);
+                    self.buckets.insert(i, (start, h));
+                }
             }
         }
     }
@@ -151,7 +172,6 @@ impl BucketRing {
         let cutoff = now_ms.saturating_sub(window_ms);
         for (start, h) in &self.buckets {
             if start.saturating_add(self.width_ms) > cutoff && *start <= now_ms {
-                // Both histograms share identical bounds, so addition cannot fail.
                 let _ = out.add(h);
             }
         }
@@ -189,7 +209,7 @@ impl LatencyWindowTracker {
     pub fn new(config: LatencyTrackerConfig) -> Self {
         let config = LatencyTrackerConfig {
             max_trackable_ms: config.max_trackable_ms.max(2),
-            significant_figures: config.significant_figures.clamp(1, 5),
+            significant_figures: config.significant_figures.clamp(1, 3),
             max_keys: config.max_keys.max(1),
         };
         let template = Histogram::<u64>::new_with_bounds(1, config.max_trackable_ms, config.significant_figures)

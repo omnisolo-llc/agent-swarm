@@ -208,15 +208,16 @@ async fn fresh_session_reuses_warm_slot_with_zero_context_bleed() {
 #[tokio::test]
 async fn fresh_sandbox_is_ephemeral_and_destroyed_on_completion() {
     let env = setup(1, |_, _| {}, None, None);
-    let before: Vec<_> = std::fs::read_dir(&env.base).unwrap().collect();
-    assert!(before.is_empty());
+    let sandbox_count =
+        || std::fs::read_dir(&env.base).unwrap().filter_map(Result::ok).filter(|e| e.file_name() != ".meta").count();
+    assert_eq!(sandbox_count(), 0);
 
     let r = env.orch.run(task("printenv HOME", SessionPolicy::fresh_sandbox(SandboxTier::LocalProcess))).await.unwrap();
     let home = PathBuf::from(r.output.trim_start_matches("HOME="));
     assert!(home.starts_with(&env.base));
     assert!(!home.exists(), "sandbox HOME removed from disk");
     assert!(!home.parent().unwrap().exists(), "sandbox root removed from disk");
-    assert_eq!(std::fs::read_dir(&env.base).unwrap().count(), 0);
+    assert_eq!(sandbox_count(), 0);
     assert_eq!(env.provider.live_count(), 0);
     assert!(env.orch.pool_status().slots.is_empty());
     let gone = env.orch.run(task("recall", SessionPolicy::reuse(r.session_id.clone()))).await.unwrap_err();
@@ -227,7 +228,7 @@ async fn fresh_sandbox_is_ephemeral_and_destroyed_on_completion() {
     assert_eq!(err.code, "TIER_POLICY_VIOLATION");
     let err = env.orch.run(task("x", SessionPolicy::fresh_session()).multi_tenant(true)).await.unwrap_err();
     assert_eq!(err.code, "TIER_POLICY_VIOLATION");
-    assert_eq!(std::fs::read_dir(&env.base).unwrap().count(), 0);
+    assert_eq!(sandbox_count(), 0);
     env.orch.shutdown(Duration::from_secs(2)).await;
 }
 

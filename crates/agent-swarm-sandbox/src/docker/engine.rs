@@ -8,7 +8,7 @@ use crate::env_guard::redact_swarm_error;
 use crate::http_client::{HttpEndpoint, MAX_RESPONSE_BYTES};
 use crate::provider::ExecOutput;
 use agent_swarm_core::{
-    NetworkMode, ReadOnlyMount, Result, SandboxSpec, SwarmError, WorkspaceIsolation, collect_env_secrets, now_ms,
+    ReadOnlyMount, Result, SandboxSpec, SwarmError, WorkspaceIsolation, collect_env_secrets, now_ms,
 };
 use bollard::container::LogOutput;
 use bollard::errors::Error as BollardError;
@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 /// Connected `bollard` Docker Engine client paired with its default RPC timeout.
+#[derive(Clone, Debug)]
 pub(super) struct DockerEngineClient {
     docker: Docker,
     timeout_ms: u64,
@@ -40,9 +41,14 @@ impl DockerEngineClient {
             .or_else(|| cfg.cli_env.get("DOCKER_HOST").cloned())
             .or_else(|| std::env::var("DOCKER_HOST").ok().filter(|v| !v.is_empty()))
             .unwrap_or_else(|| "unix:///var/run/docker.sock".to_owned());
-        let ep = HttpEndpoint::parse(&raw)?;
+        Ok(Some(Self::connect_raw(&raw, api_version, cfg.cli_timeout_ms)?))
+    }
+
+    /// Connect directly to an explicit `http://`, `tcp://`, or `unix://` Docker Engine endpoint.
+    pub(super) fn connect_raw(raw: &str, api_version: &str, timeout_ms: u64) -> Result<Self> {
+        let ep = HttpEndpoint::parse(raw)?;
         let version = parse_api_version(api_version)?;
-        let timeout_secs = cfg.cli_timeout_ms.div_ceil(1000).max(1);
+        let timeout_secs = timeout_ms.div_ceil(1000).max(1);
         let docker = match ep {
             HttpEndpoint::Unix { socket_path } => {
                 let path_str = socket_path.to_string_lossy();
@@ -61,7 +67,7 @@ impl DockerEngineClient {
                     .map_err(|e| SwarmError::Sandbox(format!("failed to connect to `{authority}`: {e}")))?
             }
         };
-        Ok(Some(Self { docker, timeout_ms: cfg.cli_timeout_ms }))
+        Ok(Self { docker, timeout_ms })
     }
 
     async fn run_timed<T>(
@@ -178,6 +184,7 @@ impl DockerEngineClient {
 
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
+        let mut truncated = false;
         if let StartExecResults::Attached { mut output, .. } = started {
             let drain = async {
                 let mut total = 0usize;
@@ -193,17 +200,24 @@ impl DockerEngineClient {
                     };
                     let remaining = MAX_RESPONSE_BYTES.saturating_sub(total);
                     if remaining == 0 {
-                        break;
+                        truncated = true;
+                        continue;
                     }
                     let take = bytes.len().min(remaining);
                     target.extend_from_slice(&bytes[..take]);
                     total += take;
+                    if take < bytes.len() {
+                        truncated = true;
+                    }
                 }
                 Ok::<_, SwarmError>(())
             };
             tokio::time::timeout(Duration::from_millis(timeout_ms), drain)
                 .await
                 .map_err(|_| SwarmError::Timeout(timeout_ms))??;
+        }
+        if truncated {
+            stderr.extend_from_slice(b"\n...[output truncated]");
         }
 
         let inspect = self
@@ -344,22 +358,7 @@ pub(super) fn build_create_spec(
 
     // Only safe non-secret baseline vars go in container create Env;
     // ephemeral AI keys are injected per-exec and never persisted on the container spec.
-    let mut env = vec![format!("HOME={}", cfg.home), format!("TMPDIR={}", cfg.tmp)];
-    match &spec.network {
-        NetworkMode::ProxyOnly { proxy_url } => {
-            for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
-                env.push(format!("{k}={proxy_url}"));
-            }
-            env.push("NO_PROXY=".into());
-            env.push("no_proxy=".into());
-            env.push("SWARM_EGRESS_REQUIRE_PROXY=1".into());
-            env.push(format!("SWARM_EGRESS_PROXY={proxy_url}"));
-        }
-        NetworkMode::None => {
-            env.push("SWARM_EGRESS_REQUIRE_PROXY=1".into());
-        }
-        NetworkMode::Host => {}
-    }
+    let env = super::config::container_create_env(cfg, spec);
 
     ContainerCreateBody {
         hostname: Some("sandbox".into()),
@@ -372,6 +371,89 @@ pub(super) fn build_create_spec(
         host_config: Some(host_config),
         ..Default::default()
     }
+}
+
+/// Interactive attached `exec` against a Docker Engine API endpoint (HTTP or
+/// Unix socket), bridging the current process's stdin/stdout/stderr so images
+/// without the `docker` CLI can run `DockerTransport::EngineApi` natively.
+pub async fn exec_docker_stdio(
+    endpoint: &str,
+    api_version: &str,
+    container: &str,
+    cwd: &str,
+    env: Vec<String>,
+    cmd: Vec<String>,
+) -> Result<i32> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if container.is_empty() || container.starts_with('-') || container.chars().any(char::is_control) {
+        return Err(SwarmError::InvalidRequest(format!("invalid container id `{container}`")));
+    }
+    if cmd.is_empty() {
+        return Err(SwarmError::InvalidRequest("docker-exec requires a command".into()));
+    }
+    let client = DockerEngineClient::connect_raw(endpoint, api_version, 60_000)?;
+    let create_opts = CreateExecOptions {
+        attach_stdin: Some(true),
+        attach_stdout: Some(true),
+        attach_stderr: Some(true),
+        tty: Some(false),
+        working_dir: (!cwd.is_empty()).then(|| cwd.to_owned()),
+        env: (!env.is_empty()).then_some(env),
+        cmd: Some(cmd),
+        ..Default::default()
+    };
+    let created = client
+        .docker
+        .create_exec(container, create_opts)
+        .await
+        .map_err(|e| SwarmError::Sandbox(format!("docker API exec create failed: {e}")))?;
+    if created.id.is_empty() {
+        return Err(SwarmError::Sandbox("docker API exec create missing Id".into()));
+    }
+    let exec_id = created.id;
+    let started = client
+        .docker
+        .start_exec(&exec_id, Some(StartExecOptions { detach: false, tty: false, ..Default::default() }))
+        .await
+        .map_err(|e| SwarmError::Sandbox(format!("docker API exec start failed: {e}")))?;
+    if let StartExecResults::Attached { mut output, mut input } = started {
+        let stdin_task = tokio::spawn(async move {
+            let mut stdin = tokio::io::stdin();
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = stdin.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if input.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+                let _ = input.flush().await;
+            }
+            let _ = input.shutdown().await;
+        });
+        let mut stdout = tokio::io::stdout();
+        let mut stderr = tokio::io::stderr();
+        while let Some(chunk) = output.next().await {
+            let msg = chunk.map_err(|e| SwarmError::Sandbox(format!("docker API exec stream failed: {e}")))?;
+            match msg {
+                LogOutput::StdErr { message } => {
+                    let _ = stderr.write_all(&message).await;
+                    let _ = stderr.flush().await;
+                }
+                LogOutput::StdOut { message } | LogOutput::StdIn { message } | LogOutput::Console { message } => {
+                    let _ = stdout.write_all(&message).await;
+                    let _ = stdout.flush().await;
+                }
+            }
+        }
+        stdin_task.abort();
+    }
+    let inspect = client
+        .docker
+        .inspect_exec(&exec_id)
+        .await
+        .map_err(|e| SwarmError::Sandbox(format!("docker API exec inspect failed: {e}")))?;
+    Ok(inspect.exit_code.and_then(|c| i32::try_from(c).ok()).unwrap_or(1))
 }
 
 pub(super) fn parse_api_version(raw: &str) -> Result<ClientVersion> {

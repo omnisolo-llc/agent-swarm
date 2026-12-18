@@ -11,7 +11,7 @@ pub mod summary_models;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -177,11 +177,25 @@ pub(crate) fn is_safe_regular_file(path: &Path) -> bool {
 }
 
 pub(crate) fn read_safe_regular_file_string(path: &Path, max_bytes: u64) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !is_safe_regular_file(path) || meta.len() > max_bytes {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
         return None;
     }
-    let mut file = File::open(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o002 != 0 {
+            return None;
+        }
+    }
     let mut bytes = Vec::new();
     Read::by_ref(&mut file).take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
     if (bytes.len() as u64) > max_bytes {
@@ -199,23 +213,37 @@ pub(crate) fn file_mtime_secs(meta: &fs::Metadata) -> u64 {
     meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+const MAX_VISITED_DIR_ENTRIES: usize = 20_000;
+
 pub(crate) fn collect_recent_files_recursive(
     root: &Path,
     extension: &str,
     max_depth: usize,
     max_files: usize,
 ) -> Vec<(u64, PathBuf)> {
-    let mut out = Vec::new();
-    visit_dir_bounded(root, extension, 0, max_depth, &mut out);
-    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    if out.len() > max_files {
-        out.truncate(max_files);
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    if max_files == 0 {
+        return Vec::new();
     }
+    let mut heap: BinaryHeap<Reverse<(u64, PathBuf)>> = BinaryHeap::with_capacity(max_files.saturating_add(1));
+    let mut visited = 0usize;
+    visit_dir_bounded(root, extension, 0, max_depth, max_files, &mut visited, &mut heap);
+    let mut out: Vec<(u64, PathBuf)> = heap.into_iter().map(|Reverse(item)| item).collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     out
 }
 
-fn visit_dir_bounded(dir: &Path, extension: &str, depth: usize, max_depth: usize, out: &mut Vec<(u64, PathBuf)>) {
-    if depth > max_depth {
+fn visit_dir_bounded(
+    dir: &Path,
+    extension: &str,
+    depth: usize,
+    max_depth: usize,
+    max_files: usize,
+    visited: &mut usize,
+    heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<(u64, PathBuf)>>,
+) {
+    if depth > max_depth || *visited >= MAX_VISITED_DIR_ENTRIES {
         return;
     }
     let Ok(dir_meta) = fs::symlink_metadata(dir) else {
@@ -228,6 +256,10 @@ fn visit_dir_bounded(dir: &Path, extension: &str, depth: usize, max_depth: usize
         return;
     };
     for entry in entries.flatten() {
+        *visited += 1;
+        if *visited > MAX_VISITED_DIR_ENTRIES {
+            return;
+        }
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
@@ -236,14 +268,11 @@ fn visit_dir_bounded(dir: &Path, extension: &str, depth: usize, max_depth: usize
         }
         let path = entry.path();
         if file_type.is_dir() {
-            visit_dir_bounded(&path, extension, depth + 1, max_depth, out);
+            visit_dir_bounded(&path, extension, depth + 1, max_depth, max_files, visited, heap);
         } else if file_type.is_file() {
             let ext_matches =
                 path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(extension));
-            if !ext_matches {
-                continue;
-            }
-            if !is_safe_regular_file(&path) {
+            if !ext_matches || !is_safe_regular_file(&path) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -252,7 +281,13 @@ fn visit_dir_bounded(dir: &Path, extension: &str, depth: usize, max_depth: usize
             if meta.len() > MAX_LOCAL_QUOTA_FILE_BYTES {
                 continue;
             }
-            out.push((file_mtime_secs(&meta), path));
+            let item = (file_mtime_secs(&meta), path);
+            if heap.len() < max_files {
+                heap.push(std::cmp::Reverse(item));
+            } else if heap.peek().is_some_and(|top| item > top.0) {
+                heap.pop();
+                heap.push(std::cmp::Reverse(item));
+            }
         }
     }
 }

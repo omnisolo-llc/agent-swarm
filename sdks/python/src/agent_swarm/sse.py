@@ -18,7 +18,10 @@ class SseMessage:
     retry: Optional[int] = None
 
 
-async def parse_sse(lines: AsyncIterable[str]) -> AsyncIterator[SseMessage]:
+MAX_SSE_EVENT_BYTES = 16 * 1024 * 1024
+
+
+async def parse_sse(lines: AsyncIterable[str], *, max_event_bytes: int = MAX_SSE_EVENT_BYTES) -> AsyncIterator[SseMessage]:
     """Parse an async iterable of decoded lines into :class:`SseMessage` s.
 
     Comment lines (``:keep-alive``) are ignored; ``data`` lines are joined with
@@ -27,15 +30,18 @@ async def parse_sse(lines: AsyncIterable[str]) -> AsyncIterator[SseMessage]:
     """
     event = ""
     data: list[str] = []
+    data_len = 0
     last_id: Optional[str] = None
     retry: Optional[int] = None
     has_data = False
     async for raw in lines:
+        if len(raw) > max_event_bytes:
+            raise ValueError("SSE line exceeds maximum size")
         line = raw.rstrip("\r\n")
         if line == "":
             if has_data:
                 yield SseMessage(event=event or "message", data="\n".join(data), id=last_id, retry=retry)
-            event, data, has_data, retry = "", [], False, None
+            event, data, data_len, has_data, retry = "", [], 0, False, None
             continue
         if line.startswith(":"):
             continue
@@ -45,6 +51,9 @@ async def parse_sse(lines: AsyncIterable[str]) -> AsyncIterator[SseMessage]:
         if field == "event":
             event = value
         elif field == "data":
+            data_len += len(value) + 1
+            if data_len > max_event_bytes:
+                raise ValueError("SSE event payload exceeds maximum size")
             data.append(value)
             has_data = True
         elif field == "id":

@@ -37,7 +37,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["create", "get", "list", "watch", "patch", "delete"]
+    verbs: ["create", "get", "list", "watch", "delete"]
   - apiGroups: [""]
     resources: ["pods/status"]
     verbs: ["get"]
@@ -74,14 +74,10 @@ metadata:
   name: agent-swarm-sandboxes-egress-fence
   namespace: agent-swarm-sandboxes
 spec:
-  endpointSelector:
-    matchLabels:
-      agent-swarm.io/managed: "true"
+  # Default-deny every pod in the sandbox namespace so label changes cannot bypass egress fencing.
+  endpointSelector: {}
   ingress: []
   egress:
-    # Allow egress ONLY to the Sentinel egress proxy service (which enforces
-    # LLM + read-only upstream host allowlists and JIT surrogate swapping) and
-    # L7-scoped DNS resolution exclusively for the proxy's cluster hostname.
     - toEndpoints:
         - matchLabels:
             app.kubernetes.io/name: sentinel-proxy
@@ -102,17 +98,30 @@ spec:
               protocol: TCP
           rules:
             dns:
-              - matchPattern: "sentinel-proxy.*"
+              - matchName: "sentinel-proxy.agent-swarm.svc.cluster.local"
   egressDeny:
-    # Unconditionally block LAN / RFC1918, CGNAT, cloud IMDS, and IPv6 ULA.
     - toCIDR:
+        - 0.0.0.0/8
         - 10.0.0.0/8
-        - 172.16.0.0/12
-        - 192.168.0.0/16
         - 100.64.0.0/10
+        - 127.0.0.0/8
         - 169.254.0.0/16
+        - 172.16.0.0/12
+        - 192.0.0.0/24
+        - 192.168.0.0/16
+        - 198.18.0.0/15
+        - 224.0.0.0/4
+        - ::/128
+        - ::1/128
+        - 64:ff9b::/96
+        - 64:ff9b:1::/48
+        - 100::/64
+        - 2001::/32
+        - 2001:db8::/32
         - fc00::/7
         - fe80::/10
+        - fec0::/10
+        - ff00::/8
     # Explicitly deny internal-backend, API/worker gateway, and database workloads.
     - toEndpoints:
         - matchExpressions:

@@ -56,9 +56,13 @@ while IFS= read -r line; do
       if [ -f "$HOME/note.txt" ]; then printf 'note=%s\n' "$(cat "$HOME/note.txt")"; else echo "note=<none>"; fi ;;
     "printenv "*)
       var="${line#printenv }"
-      val="$(printenv "$var" 2>/dev/null)"
+      val="$(printenv -- "$var" 2>/dev/null)"
       printf '%s=%s\n' "$var" "${val:-<unset>}" ;;
-    "sleep "*) sleep "${line#sleep }"; echo "slept" ;;
+    "sleep "*)
+      case "${line#sleep }" in
+        ''|*[!0-9.]*) echo "invalid-sleep" ;;
+        *) sleep -- "${line#sleep }"; echo "slept" ;;
+      esac ;;
     *) printf 'echo: %s\n' "$line" ;;
   esac
   echo "@@AGENT_SWARM_DONE@@"
@@ -180,10 +184,47 @@ impl CustomCliDriver {
     }
 }
 
+const MAX_EMITTED_BYTES: usize = 16 << 20;
+
 fn substitute(arg: &str, prompt: &str, ctx: &SessionContext) -> String {
-    arg.replace("{session_id}", ctx.session_id.as_str())
-        .replace("{workdir}", &ctx.workdir.to_string_lossy())
-        .replace("{prompt}", prompt)
+    let workdir = ctx.workdir.to_string_lossy();
+    let mut out = String::with_capacity(arg.len());
+    let mut rest = arg;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open..];
+        if let Some(tail) = after.strip_prefix("{session_id}") {
+            out.push_str(ctx.session_id.as_str());
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{workdir}") {
+            out.push_str(&workdir);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{prompt}") {
+            out.push_str(prompt);
+            rest = tail;
+        } else {
+            out.push('{');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn push_capped(buf: &mut String, chunk: &str) {
+    if buf.len() >= MAX_EMITTED_BYTES {
+        return;
+    }
+    let rem = MAX_EMITTED_BYTES - buf.len();
+    if chunk.len() <= rem {
+        buf.push_str(chunk);
+    } else {
+        let mut end = rem;
+        while !chunk.is_char_boundary(end) {
+            end -= 1;
+        }
+        buf.push_str(&chunk[..end]);
+    }
 }
 
 #[async_trait]
@@ -260,7 +301,7 @@ impl CustomSession {
                 SwarmError::Harness(format!("agent process exited; stderr: {}", stderr.join(" | "))),
             ));
         }
-        let escaped = text.replace('\\', "\\\\").replace('\n', "\\n");
+        let escaped = text.replace('\\', "\\\\").replace('\r', "\\r").replace('\n', "\\n");
         let mut stream_redactor = StreamingLeakRedactor::from_redactor(redactor.clone());
         let io_turn = async {
             io.stdin.write_all(escaped.as_bytes()).await?;
@@ -286,7 +327,7 @@ impl CustomSession {
                     let tail = stream_redactor.finish();
                     if !tail.is_empty() {
                         let _ = events.send(SwarmEventKind::AgentMessageChunk { text: tail.clone() });
-                        emitted.push_str(&tail);
+                        push_capped(&mut emitted, &tail);
                     }
                     let text_out = if has_lines { emitted.trim_end_matches('\n').to_owned() } else { String::new() };
                     return Ok(redactor.redact(&text_out));
@@ -295,7 +336,7 @@ impl CustomSession {
                 let chunk = stream_redactor.push(&format!("{line}\n"));
                 if !chunk.is_empty() {
                     let _ = events.send(SwarmEventKind::AgentMessageChunk { text: chunk.clone() });
-                    emitted.push_str(&chunk);
+                    push_capped(&mut emitted, &chunk);
                 }
             }
         };
@@ -307,7 +348,6 @@ impl CustomSession {
         match outcome {
             Ok(text) => Ok(TurnOutcome { text, stop_reason: "end_turn".into(), ..Default::default() }),
             Err(e) => {
-                // Stream is desynchronised after an aborted turn: tear the process down.
                 let grace = self.grace();
                 if let Some((mut child, _io)) = self.process.take() {
                     child.terminate(grace).await;
@@ -319,6 +359,9 @@ impl CustomSession {
     }
 
     async fn one_shot_turn(&mut self, text: &str) -> Result<TurnOutcome> {
+        if text.contains('\0') {
+            return Err(SwarmError::InvalidRequest("prompt must not contain NUL bytes".into()));
+        }
         let cancel = self.cancel.clone();
         if cancel.is_cancelled() {
             self.cancel = CancellationToken::new();
@@ -348,13 +391,13 @@ impl CustomSession {
                 let chunk = stream_redactor.push(&line);
                 if !chunk.is_empty() {
                     let _ = events.send(SwarmEventKind::AgentMessageChunk { text: chunk.clone() });
-                    emitted.push_str(&chunk);
+                    push_capped(&mut emitted, &chunk);
                 }
             }
             let tail = stream_redactor.finish();
             if !tail.is_empty() {
                 let _ = events.send(SwarmEventKind::AgentMessageChunk { text: tail.clone() });
-                emitted.push_str(&tail);
+                push_capped(&mut emitted, &tail);
             }
             Ok::<_, SwarmError>(redactor.redact(emitted.trim_end_matches(['\r', '\n'])))
         };
@@ -368,14 +411,17 @@ impl CustomSession {
             Ok(text) => {
                 let code = child.wait_timeout(Duration::from_secs(10)).await;
                 child.terminate(Duration::from_millis(100)).await;
-                if let Some(code) = code.filter(|c| *c != 0) {
-                    let stderr = child.stderr_drained(Duration::from_secs(2)).await;
-                    return Err(scrub_error(
-                        &self.redactor,
-                        SwarmError::Harness(format!("one-shot agent exited with {code}: {}", stderr.join(" | "))),
-                    ));
+                match code {
+                    Some(0) => Ok(TurnOutcome { text, stop_reason: "end_turn".into(), ..Default::default() }),
+                    other => {
+                        let stderr = child.stderr_drained(Duration::from_secs(2)).await;
+                        let label = other.map_or_else(|| "signal/timeout".to_owned(), |c| c.to_string());
+                        Err(scrub_error(
+                            &self.redactor,
+                            SwarmError::Harness(format!("one-shot agent exited with {label}: {}", stderr.join(" | "))),
+                        ))
+                    }
                 }
-                Ok(TurnOutcome { text, stop_reason: "end_turn".into(), ..Default::default() })
             }
             Err(e) => {
                 child.terminate(self.grace()).await;

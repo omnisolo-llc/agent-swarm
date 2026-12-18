@@ -51,4 +51,30 @@ describe("@omnisolo/agent-swarm-trajectory", () => {
     expect(page.remaining).toBe(1);
     expect(page.nextVisibleCount).toBe(3);
   });
+
+  it("sanitizes all rendered metadata fields, handles circular lifecycle objects, and caps JSONL lines", () => {
+    const circ: Record<string, unknown> = { type: "custom_ev", seq: 1 };
+    circ.self = circ;
+    const doc = normalizeTrajectory(
+      [
+        {
+          seq: 1,
+          kind: "tool_call",
+          call_id: "cid-SECRET",
+          name: "tool-SECRET",
+          tool_kind: "tk-SECRET",
+          status: "completed-SECRET",
+          permission: { tool: "pt-SECRET", decision: "allow-SECRET", seq: 1 },
+        },
+        { seq: 2, kind: "log", level: "warn-SECRET", message: "m" },
+        { seq: 3, kind: "error", code: "ERR-SECRET", message: "m" },
+        circ,
+      ],
+      { task_id: "t-SECRET", session_id: "s-SECRET", status: "ok-SECRET" },
+    );
+    const clean = sanitizeTrajectory(doc, (s) => s.replaceAll("SECRET", "REDACTED"));
+    expect(JSON.stringify(clean)).not.toContain("SECRET");
+    const bigJsonl = Array.from({ length: 10_050 }, (_, i) => JSON.stringify({ kind: "log", seq: i, message: "x" })).join("\n");
+    expect(normalizeTrajectory(bigJsonl).entries.length).toBeLessThanOrEqual(10_000);
+  });
 });

@@ -1,4 +1,6 @@
-use super::{HOP_BY_HOP, Inner, MAX_HEAD_BYTES, MAX_HEADERS, SwapRule, domain_matches, normalize_host};
+use super::{
+    HOP_BY_HOP, Inner, MAX_HEAD_BYTES, MAX_HEADERS, domain_matches, host_matches_exact_or_wildcard, normalize_host,
+};
 use agent_swarm_core::{Result, SwarmError};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -6,11 +8,16 @@ use std::sync::atomic::Ordering;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+const MAX_SWAP_OUTPUT_BYTES: usize = MAX_HEAD_BYTES * 2;
+const SWAPPABLE_AUTH_HEADERS: &[&str] =
+    &["authorization", "x-api-key", "api-key", "x-goog-api-key", "anthropic-api-key", "x-auth-token", "x-api-token"];
+
 fn status_text(code: u16) -> &'static str {
     match code {
         400 => "Bad Request",
-        408 => "Request Timeout",
         403 => "Forbidden",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
@@ -20,8 +27,9 @@ fn status_text(code: u16) -> &'static str {
 
 pub(super) async fn write_error<W: AsyncWrite + Unpin>(w: &mut W, code: u16, msg: &str) -> std::io::Result<()> {
     let body = format!("{msg}\n");
+    let extra = if code == 407 { "Proxy-Authenticate: Bearer realm=\"sentinel\"\r\n" } else { "" };
     let head = format!(
-        "HTTP/1.1 {code} {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nX-Swarm-Egress: {}\r\n\r\n",
+        "HTTP/1.1 {code} {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n{extra}X-Swarm-Egress: {}\r\n\r\n",
         status_text(code),
         body.len(),
         if code == 403 { "blocked" } else { "error" },
@@ -33,18 +41,21 @@ pub(super) async fn write_error<W: AsyncWrite + Unpin>(w: &mut W, code: u16, msg
     Ok(())
 }
 
-fn find_head_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+fn find_head_end_from(buf: &[u8], start: usize) -> Option<usize> {
+    let offset = start.min(buf.len());
+    buf[offset..].windows(4).position(|w| w == b"\r\n\r\n").map(|p| offset + p + 4)
 }
 
-/// Read until the end of an HTTP head; returns `(head, leftover)`.
+/// Read until the end of an HTTP head in `O(N)`; returns `(head, leftover)`.
 async fn read_head<R: AsyncRead + Unpin>(r: &mut R, mut buf: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut chunk = [0u8; 8192];
+    let mut scan_from = 0usize;
     loop {
-        if let Some(end) = find_head_end(&buf) {
+        if let Some(end) = find_head_end_from(&buf, scan_from) {
             let rest = buf.split_off(end);
             return Ok((buf, rest));
         }
+        scan_from = buf.len().saturating_sub(3);
         if buf.len() > MAX_HEAD_BYTES {
             return Err(SwarmError::InvalidRequest("HTTP head too large".into()));
         }
@@ -127,25 +138,56 @@ pub(super) fn split_http_url(url: &str) -> Result<(String, u16, String)> {
     Ok((host, port, path))
 }
 
-pub(super) fn replace_all(hay: &[u8], needle: &[u8], repl: &[u8]) -> (Vec<u8>, u64) {
-    let mut out = Vec::with_capacity(hay.len());
-    let mut i = 0;
-    let mut n = 0;
+/// Single-pass bounded replacement across all active `(needle, repl)` pairs so
+/// neither chained substitution nor unbounded expansion is possible.
+fn replace_single_pass_bounded(hay: &[u8], pairs: &[(&[u8], &[u8])], max_out: usize) -> Result<(Vec<u8>, u64)> {
+    if pairs.is_empty() || hay.is_empty() {
+        return Ok((hay.to_vec(), 0));
+    }
+    let mut out = Vec::with_capacity(hay.len().min(max_out));
+    let mut i = 0usize;
+    let mut n = 0u64;
     while i < hay.len() {
-        if hay.len() - i >= needle.len() && &hay[i..i + needle.len()] == needle {
+        let mut matched: Option<(&[u8], &[u8])> = None;
+        for &(needle, repl) in pairs {
+            if !needle.is_empty()
+                && hay.len() - i >= needle.len()
+                && &hay[i..i + needle.len()] == needle
+                && matched.is_none_or(|(prev, _)| needle.len() > prev.len())
+            {
+                matched = Some((needle, repl));
+            }
+        }
+        if let Some((needle, repl)) = matched {
+            if out.len().saturating_add(repl.len()) > max_out {
+                return Err(SwarmError::InvalidRequest("header expansion exceeds safety limit".into()));
+            }
             out.extend_from_slice(repl);
             i += needle.len();
             n += 1;
         } else {
+            if out.len() >= max_out {
+                return Err(SwarmError::InvalidRequest("header expansion exceeds safety limit".into()));
+            }
             out.push(hay[i]);
             i += 1;
         }
     }
-    (out, n)
+    Ok((out, n))
 }
 
-/// Same-length streaming masker for real credentials in response bodies
-/// (preserves `Content-Length` and chunk framing).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Same-length streaming masker for real credentials in response bodies.
 pub(super) struct ByteMasker {
     pub(super) needles: Arc<Vec<Vec<u8>>>,
     pub(super) pending: Vec<u8>,
@@ -153,14 +195,27 @@ pub(super) struct ByteMasker {
 
 impl ByteMasker {
     fn mask(&self, buf: &mut [u8]) {
+        if self.needles.is_empty() {
+            return;
+        }
+        let mut mask_bits = vec![false; buf.len()];
+        let mut any = false;
         for needle in self.needles.iter().filter(|n| !n.is_empty()) {
             let mut i = 0;
             while i + needle.len() <= buf.len() {
                 if &buf[i..i + needle.len()] == needle.as_slice() {
-                    buf[i..i + needle.len()].fill(b'*');
-                    i += needle.len();
+                    mask_bits[i..i + needle.len()].fill(true);
+                    any = true;
+                    i += 1;
                 } else {
                     i += 1;
+                }
+            }
+        }
+        if any {
+            for (b, m) in buf.iter_mut().zip(mask_bits) {
+                if m {
+                    *b = b'*';
                 }
             }
         }
@@ -183,9 +238,37 @@ impl ByteMasker {
 }
 
 impl Inner {
+    pub(super) fn redact_error(&self, msg: &str) -> String {
+        self.error_redactor.read().redact(msg)
+    }
+
     fn block(&self, e: SwarmError) -> SwarmError {
         self.counters.blocked.fetch_add(1, Ordering::Relaxed);
         e
+    }
+
+    fn check_proxy_auth(&self, headers: &[(String, Vec<u8>)]) -> bool {
+        let tokens = self.auth_tokens.read();
+        if !self.auth_enforced && tokens.is_empty() {
+            return true;
+        }
+        if tokens.is_empty() {
+            return false;
+        }
+        for (name, val) in headers {
+            if !name.eq_ignore_ascii_case("proxy-authorization") {
+                continue;
+            }
+            let Ok(s) = std::str::from_utf8(val) else { continue };
+            let trimmed = s.trim();
+            let candidate = trimmed.strip_prefix("Bearer ").or_else(|| trimmed.strip_prefix("bearer ")).map(str::trim);
+            if let Some(tok) = candidate {
+                if tokens.iter().any(|t| ct_eq(t.as_bytes(), tok.as_bytes())) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     async fn resolve_checked(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
@@ -220,37 +303,35 @@ impl Inner {
         Err(SwarmError::Sandbox(format!("upstream connect failed: {}", last.unwrap_or_else(|| "no address".into()))))
     }
 
-    fn swap(&self, value: &[u8], host: &str) -> Vec<u8> {
-        let mut out = value.to_vec();
-        for SwapRule { surrogate, real, scope } in &self.surrogates {
-            let allowed = match scope {
-                Some(hosts) => hosts.iter().any(|p| domain_matches(host, p)),
+    fn swap(&self, value: &[u8], host: &str) -> Result<Vec<u8>> {
+        let rules = self.surrogates.read();
+        let active: Vec<(&[u8], &[u8])> = rules
+            .iter()
+            .filter(|r| match &r.scope {
+                Some(hosts) => hosts.iter().any(|p| host_matches_exact_or_wildcard(host, p)),
                 None => self.allowlisted,
-            };
-            if !allowed {
-                continue;
-            }
-            let (next, n) = replace_all(&out, surrogate, real);
-            if n > 0 {
-                self.counters.swapped.fetch_add(n, Ordering::Relaxed);
-                out = next;
-            }
+            })
+            .map(|r| (r.surrogate.as_slice(), r.real.as_slice()))
+            .collect();
+        let (out, n) = replace_single_pass_bounded(value, &active, MAX_SWAP_OUTPUT_BYTES)?;
+        if n > 0 {
+            self.counters.swapped.fetch_add(n, Ordering::Relaxed);
         }
-        out
+        Ok(out)
     }
 
     fn redact_header(&self, value: &[u8]) -> Vec<u8> {
         match std::str::from_utf8(value) {
-            Ok(s) => match self.header_redactor.redact_cow(s) {
+            Ok(s) => match self.header_redactor.read().redact_cow(s) {
                 std::borrow::Cow::Borrowed(_) => value.to_vec(),
                 std::borrow::Cow::Owned(red) => red.into_bytes(),
             },
             Err(_) => {
-                let mut out = value.to_vec();
-                for real in self.reals.iter() {
-                    out = replace_all(&out, real, crate::redact::REDACTED.as_bytes()).0;
-                }
-                out
+                let reals = Arc::clone(&self.reals.read());
+                let pairs: Vec<(&[u8], &[u8])> =
+                    reals.iter().map(|r| (r.as_slice(), crate::redact::REDACTED.as_bytes())).collect();
+                replace_single_pass_bounded(value, &pairs, MAX_SWAP_OUTPUT_BYTES)
+                    .map_or_else(|_| crate::redact::REDACTED.as_bytes().to_vec(), |(v, _)| v)
             }
         }
     }
@@ -281,29 +362,106 @@ fn is_hop(name: &str, extra: &[String]) -> bool {
     HOP_BY_HOP.contains(&lower.as_str()) || extra.contains(&lower)
 }
 
+fn is_swappable_header(name: &str) -> bool {
+    SWAPPABLE_AUTH_HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h))
+}
+
+fn is_method_override_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("x-http-method-override")
+        || name.eq_ignore_ascii_case("x-method-override")
+        || name.eq_ignore_ascii_case("x-http-method")
+}
+
+fn validate_framing_headers(headers: &[(String, Vec<u8>)]) -> Result<()> {
+    let mut cl_count = 0usize;
+    let mut has_te = false;
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-length") {
+            cl_count += 1;
+            let s = std::str::from_utf8(value)
+                .map_err(|_| SwarmError::InvalidRequest("invalid Content-Length header".into()))?
+                .trim();
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(SwarmError::InvalidRequest("malformed Content-Length header".into()));
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            has_te = true;
+        }
+    }
+    if cl_count > 1 {
+        return Err(SwarmError::InvalidRequest("duplicate Content-Length headers are forbidden".into()));
+    }
+    if cl_count > 0 && has_te {
+        return Err(SwarmError::InvalidRequest("conflicting Content-Length and Transfer-Encoding headers".into()));
+    }
+    Ok(())
+}
+
+fn has_chunked_te(headers: &[(String, Vec<u8>)]) -> bool {
+    headers.iter().any(|(n, v)| {
+        n.eq_ignore_ascii_case("transfer-encoding")
+            && String::from_utf8_lossy(v).split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+    })
+}
+
+async fn pump_idle<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    r: &mut R,
+    w: &mut W,
+    idle: std::time::Duration,
+) -> std::io::Result<()> {
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = match tokio::time::timeout(idle, r.read(&mut buf)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "idle timeout")),
+        };
+        if n == 0 {
+            let _ = w.shutdown().await;
+            return Ok(());
+        }
+        match tokio::time::timeout(idle, w.write_all(&buf[..n])).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout")),
+        }
+    }
+}
+
 pub(super) async fn handle_conn(inner: &Inner, mut client: TcpStream) -> Result<()> {
     let _ = client.set_nodelay(true);
     let head = tokio::time::timeout(inner.header_timeout, read_head(&mut client, Vec::new())).await;
     let (head, rest) = match head {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
-            let safe = inner.error_redactor.redact(&e.to_string());
-            let _ = write_error(&mut client, 400, &safe).await;
+            let safe = inner.redact_error(&e.to_string());
+            let _ = tokio::time::timeout(inner.header_timeout, write_error(&mut client, 400, &safe)).await;
             return Err(e);
         }
         Err(_) => {
-            let _ = write_error(&mut client, 408, "request head timeout").await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                write_error(&mut client, 408, "request head timeout"),
+            )
+            .await;
             return Ok(());
         }
     };
     let req = match parse_request(&head) {
         Ok(r) => r,
         Err(e) => {
-            let safe = inner.error_redactor.redact(&e.to_string());
-            let _ = write_error(&mut client, 400, &safe).await;
+            let safe = inner.redact_error(&e.to_string());
+            let _ = tokio::time::timeout(inner.header_timeout, write_error(&mut client, 400, &safe)).await;
             return Err(e);
         }
     };
+    if !inner.check_proxy_auth(&req.headers) {
+        inner.counters.blocked.fetch_add(1, Ordering::Relaxed);
+        let _ =
+            tokio::time::timeout(inner.header_timeout, write_error(&mut client, 407, "proxy authentication required"))
+                .await;
+        return Err(SwarmError::Unauthorized);
+    }
     let outcome = if req.method.eq_ignore_ascii_case("CONNECT") {
         tunnel(inner, &mut client, &req, rest).await
     } else {
@@ -313,8 +471,8 @@ pub(super) async fn handle_conn(inner: &Inner, mut client: TcpStream) -> Result<
         Ok(()) => Ok(()),
         Err((client, e)) => {
             if let Some(mut c) = client {
-                let safe = inner.error_redactor.redact(&e.to_string());
-                let _ = write_error(&mut c, error_status(&e), &safe).await;
+                let safe = inner.redact_error(&e.to_string());
+                let _ = tokio::time::timeout(inner.header_timeout, write_error(&mut c, error_status(&e), &safe)).await;
             }
             Err(e)
         }
@@ -328,6 +486,9 @@ async fn tunnel(inner: &Inner, client: &mut TcpStream, req: &Request, rest: Vec<
     let fail = |e: SwarmError| (None, e);
     let run = async {
         let (host, port) = split_authority(&req.target, None)?;
+        if !inner.allowed_connect_ports.contains(&port) {
+            return Err(inner.block(SwarmError::EgressBlocked(format!("CONNECT port {port} is not allowed"))));
+        }
         inner.policy.check_method(&host, &req.method).map_err(|e| inner.block(e))?;
         let addrs = inner.resolve_checked(&host, port).await?;
         inner.connect(&addrs).await
@@ -335,26 +496,38 @@ async fn tunnel(inner: &Inner, client: &mut TcpStream, req: &Request, rest: Vec<
     let mut upstream = match run.await {
         Ok(u) => u,
         Err(e) => {
-            let safe = inner.error_redactor.redact(&e.to_string());
-            let _ = write_error(client, error_status(&e), &safe).await;
+            let safe = inner.redact_error(&e.to_string());
+            let _ = tokio::time::timeout(inner.header_timeout, write_error(client, error_status(&e), &safe)).await;
             return Err(fail(e));
         }
     };
     let established = async {
-        client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+        tokio::time::timeout(inner.header_timeout, client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n"))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "client write timeout"))??;
         if !rest.is_empty() {
-            upstream.write_all(&rest).await?;
+            tokio::time::timeout(inner.header_timeout, upstream.write_all(&rest))
+                .await
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream write timeout"))??;
         }
-        tokio::io::copy_bidirectional(client, &mut upstream).await.map(|_| ())
+        let (mut cr, mut cw) = client.split();
+        let (mut ur, mut uw) = upstream.split();
+        let idle = inner.idle_timeout;
+        let _ = tokio::join!(pump_idle(&mut cr, &mut uw, idle), pump_idle(&mut ur, &mut cw, idle));
+        Ok::<_, std::io::Error>(())
     };
-    match established.await {
-        Ok(()) => Ok(()),
-        Err(e) => Err(fail(SwarmError::Io(e))),
+    match tokio::time::timeout(inner.max_tunnel_duration, established).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(fail(SwarmError::Io(e))),
+        Err(_) => {
+            Err(fail(SwarmError::Timeout(u64::try_from(inner.max_tunnel_duration.as_millis()).unwrap_or(u64::MAX))))
+        }
     }
 }
 
 async fn forward(inner: &Inner, client: TcpStream, req: Request, rest: Vec<u8>) -> Outcome {
     let prepared = async {
+        validate_framing_headers(&req.headers)?;
         let absolute_form = !req.target.starts_with('/');
         let (host, port, path) = if !absolute_form {
             let mut host_hdrs = req
@@ -376,10 +549,16 @@ async fn forward(inner: &Inner, client: TcpStream, req: Request, rest: Vec<u8>) 
         inner.policy.check_method(&host, &req.method).map_err(|e| inner.block(e))?;
         let addrs = inner.resolve_checked(&host, port).await?;
         let norm = normalize_host(&host);
+        let is_read_only = inner.policy.read_only_hosts.iter().any(|p| domain_matches(&norm, p));
+        let masking_active = !inner.reals.read().is_empty();
         let mut out = Vec::with_capacity(1024);
         out.extend_from_slice(req.method.as_bytes());
         out.push(b' ');
-        out.extend_from_slice(&inner.swap(path.as_bytes(), &norm));
+        if inner.swap_in_url {
+            out.extend_from_slice(&inner.swap(path.as_bytes(), &norm)?);
+        } else {
+            out.extend_from_slice(path.as_bytes());
+        }
         out.extend_from_slice(b" HTTP/1.1\r\n");
         let extra = connection_tokens(&req.headers);
         let mut has_host = false;
@@ -387,22 +566,34 @@ async fn forward(inner: &Inner, client: TcpStream, req: Request, rest: Vec<u8>) 
             if is_hop(name, &extra) {
                 continue;
             }
+            if is_read_only && is_method_override_header(name) {
+                continue;
+            }
+            if masking_active && name.eq_ignore_ascii_case("accept-encoding") {
+                continue;
+            }
             if name.eq_ignore_ascii_case("host") {
                 if absolute_form {
-                    // Always emit the canonical Host derived from the policy-checked URL.
                     continue;
                 }
                 has_host = true;
             }
             out.extend_from_slice(name.as_bytes());
             out.extend_from_slice(b": ");
-            out.extend_from_slice(&inner.swap(value, &norm));
+            if is_swappable_header(name) {
+                out.extend_from_slice(&inner.swap(value, &norm)?);
+            } else {
+                out.extend_from_slice(value);
+            }
             out.extend_from_slice(b"\r\n");
         }
         if !has_host {
             let host_line = if host.contains(':') { format!("[{host}]") } else { host.clone() };
             let host_line = if port == 80 { host_line } else { format!("{host_line}:{port}") };
             out.extend_from_slice(format!("Host: {host_line}\r\n").as_bytes());
+        }
+        if masking_active {
+            out.extend_from_slice(b"Accept-Encoding: identity\r\n");
         }
         out.extend_from_slice(b"Connection: close\r\n\r\n");
         let upstream = inner.connect(&addrs).await?;
@@ -414,33 +605,49 @@ async fn forward(inner: &Inner, client: TcpStream, req: Request, rest: Vec<u8>) 
     };
     let (mut cr, mut cw) = client.into_split();
     let (mut ur, mut uw) = upstream.into_split();
-    if let Err(e) = async {
+    match tokio::time::timeout(inner.header_timeout, async {
         uw.write_all(&out).await?;
         uw.write_all(&rest).await?;
         uw.flush().await
-    }
+    })
     .await
     {
-        let mut c = cr.reunite(cw).map_err(|_| (None, SwarmError::Sandbox("socket reunite failed".into())))?;
-        let e = SwarmError::Sandbox(format!("upstream write failed: {e}"));
-        let safe = inner.error_redactor.redact(&e.to_string());
-        let _ = write_error(&mut c, 502, &safe).await;
-        return Err((None, e));
+        Ok(Ok(())) => {}
+        Ok(Err(io_err)) => {
+            let mut c = cr.reunite(cw).map_err(|_| (None, SwarmError::Sandbox("socket reunite failed".into())))?;
+            let err = SwarmError::Sandbox(format!("upstream write failed: {io_err}"));
+            let safe = inner.redact_error(&err.to_string());
+            let _ = tokio::time::timeout(inner.header_timeout, write_error(&mut c, 502, &safe)).await;
+            return Err((None, err));
+        }
+        Err(_) => {
+            let mut c = cr.reunite(cw).map_err(|_| (None, SwarmError::Sandbox("socket reunite failed".into())))?;
+            let err = SwarmError::Timeout(u64::try_from(inner.header_timeout.as_millis()).unwrap_or(u64::MAX));
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                write_error(&mut c, 504, "upstream write timed out"),
+            )
+            .await;
+            return Err((None, err));
+        }
     }
+    let idle = inner.idle_timeout;
     let body_pump = tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut cr, &mut uw).await;
-        let _ = uw.shutdown().await;
+        let _ = pump_idle(&mut cr, &mut uw, idle).await;
     });
-    let relayed = relay_response(inner, &mut ur, &mut cw).await;
+    let relayed = tokio::time::timeout(inner.max_tunnel_duration, relay_response(inner, &mut ur, &mut cw)).await;
     body_pump.abort();
     let result = match relayed {
-        Ok(()) => Ok(()),
-        Err(RelayError::BeforeHead(e)) => {
-            let safe = inner.error_redactor.redact(&e.to_string());
-            let _ = write_error(&mut cw, error_status(&e), &safe).await;
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(RelayError::BeforeHead(e))) => {
+            let safe = inner.redact_error(&e.to_string());
+            let _ = tokio::time::timeout(inner.header_timeout, write_error(&mut cw, error_status(&e), &safe)).await;
             Err((None, e))
         }
-        Err(RelayError::Midstream(e)) => Err((None, e)),
+        Ok(Err(RelayError::Midstream(e))) => Err((None, e)),
+        Err(_) => {
+            Err((None, SwarmError::Timeout(u64::try_from(inner.max_tunnel_duration.as_millis()).unwrap_or(u64::MAX))))
+        }
     };
     let _ = cw.shutdown().await;
     result
@@ -451,14 +658,100 @@ enum RelayError {
     Midstream(SwarmError),
 }
 
+async fn read_crlf_line<R: AsyncRead + Unpin>(
+    up: &mut R,
+    buf: &mut Vec<u8>,
+    idle: std::time::Duration,
+) -> std::result::Result<Vec<u8>, RelayError> {
+    let mut tmp = [0u8; 4096];
+    loop {
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+            let line = buf.drain(..pos).collect();
+            buf.drain(..2);
+            return Ok(line);
+        }
+        if buf.len() > 8192 {
+            return Err(RelayError::Midstream(SwarmError::Protocol("chunk header line too long".into())));
+        }
+        let n = tokio::time::timeout(idle, up.read(&mut tmp))
+            .await
+            .map_err(|_| RelayError::Midstream(SwarmError::Timeout(idle.as_millis() as u64)))?
+            .map_err(|e| RelayError::Midstream(e.into()))?;
+        if n == 0 {
+            return Err(RelayError::Midstream(SwarmError::Protocol("truncated chunked response".into())));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+async fn relay_dechunked_masked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    up: &mut R,
+    client: &mut W,
+    mut buf: Vec<u8>,
+    masker: &mut ByteMasker,
+    idle: std::time::Duration,
+) -> std::result::Result<(), RelayError> {
+    let mid = |e: std::io::Error| RelayError::Midstream(e.into());
+    let mut tmp = [0u8; 16 * 1024];
+    loop {
+        let line = read_crlf_line(up, &mut buf, idle).await?;
+        let line_s = std::str::from_utf8(&line)
+            .map_err(|_| RelayError::Midstream(SwarmError::Protocol("invalid chunk size encoding".into())))?;
+        let hex = line_s.split(';').next().unwrap_or("").trim();
+        let mut remaining = usize::from_str_radix(hex, 16)
+            .map_err(|_| RelayError::Midstream(SwarmError::Protocol("invalid chunk size".into())))?;
+        if remaining == 0 {
+            break;
+        }
+        while remaining > 0 {
+            if buf.is_empty() {
+                let n = tokio::time::timeout(idle, up.read(&mut tmp))
+                    .await
+                    .map_err(|_| RelayError::Midstream(SwarmError::Timeout(idle.as_millis() as u64)))?
+                    .map_err(mid)?;
+                if n == 0 {
+                    return Err(RelayError::Midstream(SwarmError::Protocol("truncated chunk payload".into())));
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let take = remaining.min(buf.len());
+            let out = masker.push(&buf[..take]);
+            buf.drain(..take);
+            remaining -= take;
+            if !out.is_empty() {
+                tokio::time::timeout(idle, client.write_all(&out))
+                    .await
+                    .map_err(|_| RelayError::Midstream(SwarmError::Timeout(idle.as_millis() as u64)))?
+                    .map_err(mid)?;
+            }
+        }
+        // Consume trailing CRLF after chunk payload.
+        let _ = read_crlf_line(up, &mut buf, idle).await?;
+    }
+    let tail = masker.finish();
+    if !tail.is_empty() {
+        client.write_all(&tail).await.map_err(mid)?;
+    }
+    client.flush().await.map_err(mid)
+}
+
 async fn relay_response<R, W>(inner: &Inner, up: &mut R, client: &mut W) -> std::result::Result<(), RelayError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut leftover = Vec::new();
-    let body_start = loop {
-        let (head, rest) = read_head(up, leftover).await.map_err(RelayError::BeforeHead)?;
+    let reals = Arc::clone(&inner.reals.read());
+    let masking_active = !reals.is_empty();
+    let (body_start, dechunk) = loop {
+        let (head, rest) = tokio::time::timeout(inner.header_timeout, read_head(up, leftover))
+            .await
+            .map_err(|_| {
+                RelayError::BeforeHead(SwarmError::Timeout(
+                    u64::try_from(inner.header_timeout.as_millis()).unwrap_or(u64::MAX),
+                ))
+            })?
+            .map_err(RelayError::BeforeHead)?;
         let mut hdrs = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut resp = httparse::Response::new(&mut hdrs);
         match resp.parse(&head) {
@@ -469,9 +762,16 @@ where
         let headers: Vec<(String, Vec<u8>)> =
             resp.headers.iter().map(|h| (h.name.to_owned(), h.value.to_vec())).collect();
         let extra = connection_tokens(&headers);
+        let chunked = has_chunked_te(&headers);
+        let dechunk = masking_active && chunked;
         let mut out = format!("HTTP/1.1 {code} {}\r\n", resp.reason.unwrap_or("")).into_bytes();
         for (name, value) in &headers {
             if is_hop(name, &extra) {
+                continue;
+            }
+            if dechunk
+                && (name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("content-length"))
+            {
                 continue;
             }
             out.extend_from_slice(name.as_bytes());
@@ -484,25 +784,40 @@ where
             out.extend_from_slice(b"Connection: close\r\n");
         }
         out.extend_from_slice(b"\r\n");
-        client.write_all(&out).await.map_err(|e| RelayError::Midstream(e.into()))?;
+        tokio::time::timeout(inner.header_timeout, client.write_all(&out))
+            .await
+            .map_err(|_| RelayError::Midstream(SwarmError::Timeout(inner.header_timeout.as_millis() as u64)))?
+            .map_err(|e| RelayError::Midstream(e.into()))?;
         if informational {
             leftover = rest;
             continue;
         }
-        break rest;
+        break (rest, dechunk);
     };
-    let mut masker = ByteMasker { needles: Arc::clone(&inner.reals), pending: Vec::new() };
+    let mut masker = ByteMasker { needles: reals, pending: Vec::new() };
+    if dechunk {
+        return relay_dechunked_masked(up, client, body_start, &mut masker, inner.idle_timeout).await;
+    }
     let mid = |e: std::io::Error| RelayError::Midstream(e.into());
-    client.write_all(&masker.push(&body_start)).await.map_err(mid)?;
+    let first = masker.push(&body_start);
+    if !first.is_empty() {
+        client.write_all(&first).await.map_err(mid)?;
+    }
     let mut chunk = vec![0u8; 16 * 1024];
     loop {
-        let n = up.read(&mut chunk).await.map_err(mid)?;
+        let n = tokio::time::timeout(inner.idle_timeout, up.read(&mut chunk))
+            .await
+            .map_err(|_| RelayError::Midstream(SwarmError::Timeout(inner.idle_timeout.as_millis() as u64)))?
+            .map_err(mid)?;
         if n == 0 {
             break;
         }
         let out = masker.push(&chunk[..n]);
         if !out.is_empty() {
-            client.write_all(&out).await.map_err(mid)?;
+            tokio::time::timeout(inner.idle_timeout, client.write_all(&out))
+                .await
+                .map_err(|_| RelayError::Midstream(SwarmError::Timeout(inner.idle_timeout.as_millis() as u64)))?
+                .map_err(mid)?;
             client.flush().await.map_err(mid)?;
         }
     }

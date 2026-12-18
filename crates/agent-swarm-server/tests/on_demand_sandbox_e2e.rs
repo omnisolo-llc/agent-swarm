@@ -714,7 +714,8 @@ async fn e2e_2_k3s_pod_spawn_hardening_rbac_and_cleanup() {
     assert!(rbac_body.contains("kind: CiliumNetworkPolicy\n"));
     assert!(rbac_body.contains("169.254.0.0/16"));
     assert!(rbac_body.contains("192.168.0.0/16"));
-    assert!(rbac_body.contains("sentinel-proxy.*"));
+    assert!(rbac_body.contains("matchName: \"sentinel-proxy.agent-swarm.svc.cluster.local\""));
+    assert!(!rbac_body.contains("sentinel-proxy.*"));
     assert!(!rbac_body.contains("kind: ClusterRole"));
     assert!(!rbac_body.contains("cluster-admin"));
 

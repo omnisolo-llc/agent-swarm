@@ -12,7 +12,7 @@ const PEM: &str =
 fn transcript() -> String {
     format!(
         "user: here is {EXACT}\nassistant: exporting AWS={AWS} and token {GH}\n\
-         curl -H 'Authorization: Bearer sk-live-0123456789abcdefghij' -H 'x: {JWT}'\n{PEM}\nslack xoxb-123456789012-abcdefABCDEF done ünïcødé ✓"
+         curl -H 'Authorization: Bearer sk-live-0123456789abcdefghij' -H 'x: {JWT}'\n{PEM}\nslack xoxb-012345678912-abcdefABCDEF done ünïcødé ✓"
     )
 }
 
@@ -20,7 +20,7 @@ fn transcript() -> String {
 fn whole_string_redaction_covers_exact_and_patterns() {
     let r = LeakRedactor::new([EXACT]);
     let out = r.redact(&transcript());
-    for secret in [EXACT, AWS, GH, JWT, "sk-live-0123456789abcdefghij", "b3BlbnNzaC1rZXktdjEAAAAA", "xoxb-123456789012"]
+    for secret in [EXACT, AWS, GH, JWT, "sk-live-0123456789abcdefghij", "b3BlbnNzaC1rZXktdjEAAAAA", "xoxb-012345678912"]
     {
         assert!(!out.contains(secret), "{secret} leaked: {out}");
     }

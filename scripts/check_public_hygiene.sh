@@ -115,11 +115,17 @@ if traj_pkg_path.is_file():
     if traj_pkg.get("dependencies"):
         fail(f"packages/trajectory-template must have zero runtime dependencies, found: {traj_pkg['dependencies']}")
 
-deps_match = re.search(r"^dependencies\s*=\s*\[(.*?)\]", py_toml, re.M | re.S)
-if not deps_match or "httpx" not in deps_match.group(1):
-    fail("sdks/python/pyproject.toml runtime dependencies must contain only httpx")
+import tomllib
 
-skip_dirs = {".git", "node_modules", "dist", ".venv", "target", "__pycache__", ".pytest_cache"}
+py_meta = tomllib.loads(py_toml)
+py_deps = py_meta.get("project", {}).get("dependencies") or []
+def _dep_name(spec: str) -> str:
+    return re.split(r"[\s\[<>=!~;,]", spec.strip(), maxsplit=1)[0].lower()
+
+if len(py_deps) != 1 or _dep_name(py_deps[0]) != "httpx":
+    fail(f"sdks/python/pyproject.toml runtime dependencies must contain only httpx, found: {py_deps!r}")
+
+skip_dirs = {".git", ".jj", "node_modules", "dist", ".venv", "target", "__pycache__", ".pytest_cache"}
 
 def walk_files(base: pathlib.Path):
     out = []
@@ -227,13 +233,20 @@ for path in repo_files:
 secret_patterns = [
     re.compile(r"sk-proj-[A-Za-z0-9_-]{16,}"),
     re.compile(r"sk-ant-[A-Za-z0-9_-]{16,}"),
-    re.compile(r"sk-live-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"sk[-_]live[-_][A-Za-z0-9_-]{16,}"),
     re.compile(r"gh[pousr]_[A-Za-z0-9]{24,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{22,}"),
     re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+    re.compile(r"AIza[0-9A-Za-z_-]{35}"),
+    re.compile(r"xox[baprs]-[0-9A-Za-z-]{16,}"),
+    re.compile(r"\bhf_[A-Za-z0-9]{20,}"),
+    re.compile(r"glpat-[0-9A-Za-z_-]{20,}"),
+    re.compile(r"\bnpm_[A-Za-z0-9]{30,}"),
+    re.compile(r"pypi-AgE[A-Za-z0-9_-]{20,}"),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
 ]
-dummy_markers = ("canary", "example", "not-a-secret", "0123456789", "abcdefghij", "MIIE", "b3BlbnNzaC", "AAAA", "QUJDREVGRw")
+dummy_markers = ("canary", "example", "not-a-secret", "0123456789", "abcdefghij", "replace_with", "placeholder")
+ssh_or_priv_re = re.compile(r"git@github\.com:|git\+ssh://")
 for path in repo_files:
     rel = path.relative_to(ROOT).as_posix()
     if rel == "scripts/check_public_hygiene.sh":
@@ -243,17 +256,18 @@ for path in repo_files:
     except OSError:
         continue
     for lineno, line in enumerate(text.splitlines(), 1):
+        if ssh_or_priv_re.search(line):
+            fail(f"SSH git URL forbidden in public repo {rel}:{lineno}")
         for pat in secret_patterns:
             m = pat.search(line)
             if not m:
                 continue
             token = m.group(0)
-            lower_line = line.lower()
-            if any(marker.lower() in lower_line or marker.lower() in token.lower() for marker in dummy_markers):
+            if any(marker in token.lower() for marker in dummy_markers):
                 continue
-            if "test" in rel and ("redact" in rel or "proxy" in rel):
-                continue
-            if rel == "crates/agent-swarm-sandbox/src/redact.rs" and "-----BEGIN PRIVATE KEY-----" in line:
+            if token.startswith("-----BEGIN") and any(
+                k in rel for k in ("redact", "secret_guard", "test")
+            ):
                 continue
             fail(f"potential secret detected in {rel}:{lineno}: {token[:12]}...")
 

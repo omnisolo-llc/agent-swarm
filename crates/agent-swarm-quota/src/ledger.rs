@@ -204,7 +204,10 @@ impl UsageLedger {
             }
         }
         state.reserved = state.reserved.saturating_add(amount);
-        inner.next_id += 1;
+        inner.next_id = inner
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| SwarmError::NoCapacity("reservation id counter overflow".into()))?;
         let id = inner.next_id;
         inner.outstanding.insert(id, (scope.clone(), amount));
         Ok(Reservation { id, scope: scope.clone(), amount_micro_usd: amount })
@@ -248,7 +251,7 @@ impl UsageLedger {
             .iter()
             .map(|(scope, s)| ScopeSnapshot {
                 scope: scope.clone(),
-                budget_micro_usd: s.budget,
+                budget_micro_usd: if scope.is_billed() { s.budget } else { None },
                 remaining_micro_usd: if scope.is_billed() { s.remaining() } else { None },
                 reserved_micro_usd: s.reserved,
                 spent_micro_usd: s.spent,

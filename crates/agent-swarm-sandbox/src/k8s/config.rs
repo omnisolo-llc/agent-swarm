@@ -249,8 +249,19 @@ impl K8sConfig {
 
     pub(super) fn is_sandboxed_runtime(&self) -> bool {
         self.runtime_class.as_deref().is_some_and(|rc| {
-            let trimmed = rc.trim();
-            !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("runc") && !trimmed.eq_ignore_ascii_case("crun")
+            let trimmed = rc.trim().to_ascii_lowercase();
+            matches!(
+                trimmed.as_str(),
+                "gvisor"
+                    | "runsc"
+                    | "kata"
+                    | "kata-containers"
+                    | "kata-qemu"
+                    | "kata-fc"
+                    | "kata-clh"
+                    | "firecracker"
+                    | "nabla"
+            )
         })
     }
 }
@@ -300,26 +311,7 @@ fn list_item_default_kind(doc: &Value) -> Option<String> {
 
 /// Parse `kubectl get ... -o json` output into owned-object rows.
 pub fn parse_owned_objects(raw: &str) -> Result<Vec<K8sOwnedObject>> {
-    let v: Value = serde_json::from_str(raw)?;
-    let default_kind = list_item_default_kind(&v);
-    let items = v.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
-    Ok(items
-        .iter()
-        .filter_map(|it| {
-            let kind =
-                it.get("kind").and_then(Value::as_str).map(str::to_ascii_lowercase).or_else(|| default_kind.clone())?;
-            let meta = it.get("metadata")?;
-            let name = meta.get("name")?.as_str()?.to_owned();
-            let labels = meta.get("labels");
-            let label = |k: &str| labels.and_then(|l| l.get(k)).and_then(Value::as_str).unwrap_or("").to_owned();
-            Some(K8sOwnedObject {
-                kind,
-                name,
-                owner_pid: label(K8S_LABEL_OWNER_PID).parse().ok(),
-                owner_host: label(K8S_LABEL_OWNER_HOST),
-            })
-        })
-        .collect())
+    Ok(parse_owned_meta(raw)?.into_iter().map(|m| m.obj).collect())
 }
 
 /// Extract the bound sandbox name from a `SandboxClaim` JSON object.

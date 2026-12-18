@@ -395,11 +395,15 @@ mod acp {
                     sid,
                     json!({ "sessionUpdate": "tool_call", "toolCallId": call_id, "title": title, "kind": kind, "status": "pending" }),
                 );
+                let mut tool_call = json!({ "toolCallId": call_id, "title": title, "kind": kind });
+                if title.starts_with("mcp__") {
+                    tool_call["name"] = json!(title);
+                }
                 let response = self.client_request(
                     "session/request_permission",
                     json!({
                         "sessionId": sid,
-                        "toolCall": { "toolCallId": call_id, "title": title, "kind": kind },
+                        "toolCall": tool_call,
                         "options": [
                             { "optionId": "opt-always", "name": "Always allow", "kind": "allow_always" },
                             { "optionId": "opt-once", "name": "Allow once", "kind": "allow_once" },

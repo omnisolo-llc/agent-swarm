@@ -340,17 +340,21 @@ describe("SwarmClient HTTP/Protobuf", () => {
       }
     };
     const c = client();
-    expect(await c.cancelSession("ses/1")).toBe(true);
+    await expect(c.cancelSession("..")).rejects.toThrow(TypeError);
+    await expect(c.cancelSession(".")).rejects.toThrow(TypeError);
+    await expect(c.cancelSession("ses/1")).rejects.toThrow(TypeError);
+    await expect(c.cancelSession("ses\\1")).rejects.toThrow(TypeError);
+    expect(await c.cancelSession("ses 1")).toBe(true);
     expect(await c.cancelTask("tsk_1")).toBe(false);
     expect((await c.getTask("tsk_1")).state).toBe("running");
-    expect((await c.exportCapsule("ses/1")).turns).toHaveLength(1);
-    expect(await c.closeSession("ses/1")).toBe(true);
+    expect((await c.exportCapsule("ses 1")).turns).toHaveLength(1);
+    expect(await c.closeSession("ses 1")).toBe(true);
     expect(recorded.map((r) => `${r.method} ${r.url}`)).toEqual([
-      "POST /v1/sessions/ses%2F1/cancel",
+      "POST /v1/sessions/ses%201/cancel",
       "POST /v1/tasks/tsk_1/cancel",
       "GET /v1/tasks/tsk_1",
-      "GET /v1/sessions/ses%2F1/capsule",
-      "DELETE /v1/sessions/ses%2F1",
+      "GET /v1/sessions/ses%201/capsule",
+      "DELETE /v1/sessions/ses%201",
     ]);
   });
 

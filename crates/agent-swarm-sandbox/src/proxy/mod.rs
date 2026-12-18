@@ -158,6 +158,21 @@ fn v6_forbidden(ip: Ipv6Addr) -> Option<&'static str> {
     if (seg[0] & 0xFF00) == 0xFF00 {
         return Some("multicast range ff00::/8");
     }
+    // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215).
+    if seg[0] == 0x64 && seg[1] == 0xFF9B && seg[2] == 1 {
+        return Some("local-use NAT64 range 64:ff9b:1::/48");
+    }
+    // Teredo 2001::/32 and documentation 2001:db8::/32.
+    if seg[0] == 0x2001 && seg[1] == 0 {
+        return Some("Teredo range 2001::/32");
+    }
+    if seg[0] == 0x2001 && seg[1] == 0x0DB8 {
+        return Some("documentation range 2001:db8::/32");
+    }
+    // Discard-only 100::/64 (RFC 6666).
+    if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
+        return Some("discard-only range 100::/64");
+    }
     let embedded = |hi: u16, lo: u16| Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
     // NAT64 well-known prefix 64:ff9b::/96 and IPv4-compatible ::/96.
     if (seg[0] == 0x64 && seg[1] == 0xFF9B && seg[2..6].iter().all(|s| *s == 0)) || seg[..6].iter().all(|s| *s == 0) {
@@ -193,7 +208,27 @@ fn trim_host_slice(host: &str) -> &str {
 
 /// Lower-case, strip brackets / trailing dot.
 pub fn normalize_host(host: &str) -> String {
-    trim_host_slice(host).to_ascii_lowercase()
+    crate::process_utils::normalize_host(host)
+}
+
+/// Strict allowlist host matcher: exact host unless an explicit `*.` wildcard is given.
+pub(crate) fn host_matches_exact_or_wildcard(host: &str, pattern: &str) -> bool {
+    let h = trim_host_slice(host);
+    let p = trim_host_slice(pattern);
+    if h.is_empty() || p.is_empty() {
+        return false;
+    }
+    if let Some(sub) = p.strip_prefix("*.") {
+        if sub.is_empty() {
+            return false;
+        }
+        let hb = h.as_bytes();
+        let pb = sub.as_bytes();
+        return hb.len() > pb.len()
+            && hb[hb.len() - pb.len() - 1] == b'.'
+            && hb[hb.len() - pb.len()..].eq_ignore_ascii_case(pb);
+    }
+    h.eq_ignore_ascii_case(p)
 }
 
 /// Whether `host` equals `pattern`, is a subdomain of it (`*.` prefix
@@ -267,7 +302,7 @@ impl EgressPolicy {
             return Err(SwarmError::EgressBlocked(format!("host `{h}` matches blocked domain `{d}`")));
         }
         if let Some(allow) = &self.allowed_hosts {
-            let matched = allow.iter().any(|a| domain_matches(&h, a));
+            let matched = allow.iter().any(|a| host_matches_exact_or_wildcard(&h, a));
             crate::cedar_guard::check_default_egress(&h, matched)?;
         }
         Ok(())
@@ -330,23 +365,41 @@ pub struct SentinelConfig {
     /// during serialization.
     #[serde(default, skip_serializing)]
     pub surrogates: BTreeMap<String, String>,
-    /// Surrogate token -> hosts (domain suffixes) where it may be swapped.
+    /// Surrogate token -> hosts (exact or `*.domain`) where it may be swapped.
     pub surrogate_scopes: BTreeMap<String, Vec<String>>,
+    /// Optional revocable bearer tokens required via `Proxy-Authorization`.
+    #[serde(default, skip_serializing)]
+    pub proxy_auth_tokens: Vec<String>,
     /// Blocked domains (subdomains included).
     pub blocked_domains: Vec<String>,
-    /// Optional egress allowlist.
+    /// Optional egress allowlist (exact or `*.domain`).
     pub allowed_hosts: Option<Vec<String>>,
     /// Hosts restricted to read-only HTTP methods (`GET`, `HEAD`, `OPTIONS`).
     #[serde(default)]
     pub read_only_hosts: Vec<String>,
-    /// Networks exempt from the private-address block (tests only).
+    /// Destination ports permitted for `CONNECT` tunnels (default `[443]`).
+    #[serde(default = "default_connect_ports")]
+    pub allowed_connect_ports: Vec<u16>,
+    /// Whether to allow surrogate replacement inside URL paths/queries (default `false`).
+    #[serde(default)]
+    pub swap_in_url: bool,
+    /// Networks exempt from the private-address block (tests only; ignored in JSON).
+    #[serde(default, skip_deserializing)]
     pub allow_private_for_tests: Vec<Cidr>,
     /// Upstream connect timeout.
     pub connect_timeout_ms: u64,
-    /// Timeout for reading a request head.
+    /// Timeout for reading a request/response head.
     pub header_timeout_ms: u64,
+    /// Idle read timeout on active tunnels and streamed bodies.
+    pub idle_timeout_ms: u64,
+    /// Hard upper bound on total tunnel/stream duration.
+    pub max_tunnel_duration_ms: u64,
     /// Maximum concurrent client connections.
     pub max_connections: usize,
+}
+
+fn default_connect_ports() -> Vec<u16> {
+    vec![443]
 }
 
 impl Default for SentinelConfig {
@@ -355,12 +408,17 @@ impl Default for SentinelConfig {
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             surrogates: BTreeMap::new(),
             surrogate_scopes: BTreeMap::new(),
+            proxy_auth_tokens: Vec::new(),
             blocked_domains: DEFAULT_BLOCKED_DOMAINS.iter().map(|s| (*s).to_owned()).collect(),
             allowed_hosts: None,
             read_only_hosts: Vec::new(),
+            allowed_connect_ports: default_connect_ports(),
+            swap_in_url: false,
             allow_private_for_tests: Vec::new(),
             connect_timeout_ms: 10_000,
             header_timeout_ms: 30_000,
+            idle_timeout_ms: 60_000,
+            max_tunnel_duration_ms: 3_600_000,
             max_connections: 1024,
         }
     }
@@ -372,12 +430,17 @@ impl fmt::Debug for SentinelConfig {
             .field("listen", &self.listen)
             .field("surrogates", &format_args!("<{} redacted>", self.surrogates.len()))
             .field("surrogate_scopes", &self.surrogate_scopes.keys().count())
+            .field("proxy_auth_tokens", &format_args!("<{} redacted>", self.proxy_auth_tokens.len()))
             .field("blocked_domains", &self.blocked_domains)
             .field("allowed_hosts", &self.allowed_hosts)
             .field("read_only_hosts", &self.read_only_hosts)
+            .field("allowed_connect_ports", &self.allowed_connect_ports)
+            .field("swap_in_url", &self.swap_in_url)
             .field("allow_private_for_tests", &self.allow_private_for_tests)
             .field("connect_timeout_ms", &self.connect_timeout_ms)
             .field("header_timeout_ms", &self.header_timeout_ms)
+            .field("idle_timeout_ms", &self.idle_timeout_ms)
+            .field("max_tunnel_duration_ms", &self.max_tunnel_duration_ms)
             .field("max_connections", &self.max_connections)
             .finish()
     }
@@ -459,7 +522,7 @@ struct Counters {
     swapped: AtomicU64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SwapRule {
     surrogate: Vec<u8>,
     real: Vec<u8>,
@@ -469,13 +532,19 @@ struct SwapRule {
 #[derive(Debug)]
 struct Inner {
     policy: EgressPolicy,
-    surrogates: Vec<SwapRule>,
+    surrogates: parking_lot::RwLock<Vec<SwapRule>>,
+    auth_tokens: parking_lot::RwLock<Vec<String>>,
+    auth_enforced: bool,
+    allowed_connect_ports: Vec<u16>,
+    swap_in_url: bool,
     allowlisted: bool,
-    header_redactor: LeakRedactor,
-    error_redactor: LeakRedactor,
-    reals: Arc<Vec<Vec<u8>>>,
+    header_redactor: parking_lot::RwLock<LeakRedactor>,
+    error_redactor: parking_lot::RwLock<LeakRedactor>,
+    reals: parking_lot::RwLock<Arc<Vec<Vec<u8>>>>,
     connect_timeout: Duration,
     header_timeout: Duration,
+    idle_timeout: Duration,
+    max_tunnel_duration: Duration,
     counters: Counters,
 }
 
@@ -507,6 +576,27 @@ impl SentinelHandle {
             blocked: c.blocked.load(Ordering::Relaxed),
             swapped: c.swapped.load(Ordering::Relaxed),
         }
+    }
+
+    /// Register a `Proxy-Authorization` bearer token at runtime.
+    pub fn add_auth_token(&self, token: impl Into<String>) {
+        let tok = token.into();
+        if !tok.is_empty() {
+            let mut g = self.inner.auth_tokens.write();
+            if !g.contains(&tok) {
+                g.push(tok);
+            }
+        }
+    }
+
+    /// Revoke a previously registered `Proxy-Authorization` token.
+    pub fn revoke_auth_token(&self, token: &str) {
+        self.inner.auth_tokens.write().retain(|t| t != token);
+    }
+
+    /// Revoke a surrogate token immediately (stops swapping for new requests).
+    pub fn revoke_surrogate(&self, surrogate: &str) {
+        self.inner.surrogates.write().retain(|r| r.surrogate != surrogate.as_bytes());
     }
 
     /// Stop accepting, abort live connections and wait for the accept loop.
@@ -545,27 +635,38 @@ impl SentinelProxy {
     fn serve_listener(cfg: SentinelConfig, listener: TcpListener) -> Result<SentinelHandle> {
         let local_addr = listener.local_addr()?;
         let reals: Vec<Vec<u8>> = cfg.surrogates.values().map(|r| r.as_bytes().to_vec()).collect();
+        let auth_enforced = !cfg.proxy_auth_tokens.is_empty();
         let inner = Arc::new(Inner {
             policy: cfg.policy(),
-            surrogates: cfg
-                .surrogates
-                .iter()
-                .map(|(s, r)| SwapRule {
-                    surrogate: s.as_bytes().to_vec(),
-                    real: r.as_bytes().to_vec(),
-                    scope: cfg.surrogate_scopes.get(s).cloned(),
-                })
-                .collect(),
+            surrogates: parking_lot::RwLock::new(
+                cfg.surrogates
+                    .iter()
+                    .map(|(s, r)| SwapRule {
+                        surrogate: s.as_bytes().to_vec(),
+                        real: r.as_bytes().to_vec(),
+                        scope: cfg.surrogate_scopes.get(s).cloned(),
+                    })
+                    .collect(),
+            ),
+            auth_tokens: parking_lot::RwLock::new(cfg.proxy_auth_tokens.clone()),
+            auth_enforced,
+            allowed_connect_ports: cfg.allowed_connect_ports.clone(),
+            swap_in_url: cfg.swap_in_url,
             allowlisted: cfg.allowed_hosts.is_some(),
-            header_redactor: LeakRedactor::exact_only(cfg.surrogates.values()),
-            error_redactor: LeakRedactor::new(cfg.surrogates.values().chain(cfg.surrogates.keys())),
-            reals: Arc::new(reals),
+            header_redactor: parking_lot::RwLock::new(LeakRedactor::exact_only(cfg.surrogates.values())),
+            error_redactor: parking_lot::RwLock::new(LeakRedactor::new(
+                cfg.surrogates.values().chain(cfg.surrogates.keys()).chain(cfg.proxy_auth_tokens.iter()),
+            )),
+            reals: parking_lot::RwLock::new(Arc::new(reals)),
             connect_timeout: Duration::from_millis(cfg.connect_timeout_ms.max(1)),
             header_timeout: Duration::from_millis(cfg.header_timeout_ms.max(1)),
+            idle_timeout: Duration::from_millis(cfg.idle_timeout_ms.max(1)),
+            max_tunnel_duration: Duration::from_millis(cfg.max_tunnel_duration_ms.max(1)),
             counters: Counters::default(),
         });
         let (stop, mut stop_rx) = watch::channel(false);
         let limit = Arc::new(Semaphore::new(cfg.max_connections));
+        let reject_limit = Arc::new(Semaphore::new(64));
         let served = Arc::clone(&inner);
         let task = tokio::spawn(async move {
             let mut conns = JoinSet::new();
@@ -575,14 +676,23 @@ impl SentinelProxy {
                     accepted = listener.accept() => {
                         let Ok((mut stream, _)) = accepted else { continue };
                         let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
-                            let _ = write_error(&mut stream, 503, "proxy at connection capacity").await;
+                            if let Ok(rpermit) = Arc::clone(&reject_limit).try_acquire_owned() {
+                                tokio::spawn(async move {
+                                    let _rpermit = rpermit;
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        write_error(&mut stream, 503, "proxy at connection capacity"),
+                                    )
+                                    .await;
+                                });
+                            }
                             continue;
                         };
                         let inner = Arc::clone(&served);
                         conns.spawn(async move {
                             let _permit = permit;
                             if let Err(e) = handle_conn(&inner, stream).await {
-                                let safe = inner.error_redactor.redact(&e.to_string());
+                                let safe = inner.redact_error(&e.to_string());
                                 tracing::debug!(error = %safe, "sentinel connection ended with error");
                             }
                         });

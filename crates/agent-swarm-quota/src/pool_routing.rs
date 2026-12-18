@@ -236,32 +236,32 @@ pub fn select_pool_with_quick_mode_at<'a>(
         return None;
     }
 
+    let asc = |v: f64| if v.is_nan() { f64::INFINITY } else { v };
+    let desc = |v: f64| if v.is_nan() { f64::NEG_INFINITY } else { v };
     match quick_mode {
         QuickPriorityMode::SpeedFirst => candidates.into_iter().min_by(|a, b| {
             a.congested
                 .cmp(&b.congested)
                 .then_with(|| a.latency_ms.cmp(&b.latency_ms))
-                .then_with(|| b.tokens_per_sec.partial_cmp(&a.tokens_per_sec).unwrap_or(Ordering::Equal))
+                .then_with(|| desc(b.tokens_per_sec).total_cmp(&desc(a.tokens_per_sec)))
                 .then_with(|| a.pool_id.cmp(&b.pool_id))
         }),
         QuickPriorityMode::CostFirst => candidates.into_iter().min_by(|a, b| {
             a.congested
                 .cmp(&b.congested)
-                .then_with(|| a.cost_per_m.partial_cmp(&b.cost_per_m).unwrap_or(Ordering::Equal))
-                .then_with(|| b.remaining_pct.partial_cmp(&a.remaining_pct).unwrap_or(Ordering::Equal))
+                .then_with(|| asc(a.cost_per_m).total_cmp(&asc(b.cost_per_m)))
+                .then_with(|| desc(b.remaining_pct).total_cmp(&desc(a.remaining_pct)))
                 .then_with(|| a.pool_id.cmp(&b.pool_id))
         }),
         QuickPriorityMode::Balanced => match policy.strategy {
             PoolLoadBalanceStrategy::PreResetBurst => candidates.into_iter().max_by(|a, b| {
-                pre_reset_burst_score(a)
-                    .partial_cmp(&pre_reset_burst_score(b))
-                    .unwrap_or(Ordering::Equal)
+                desc(pre_reset_burst_score(a))
+                    .total_cmp(&desc(pre_reset_burst_score(b)))
                     .then_with(|| b.pool_id.cmp(&a.pool_id))
             }),
             PoolLoadBalanceStrategy::HighestRemaining => candidates.into_iter().max_by(|a, b| {
-                a.remaining_pct
-                    .partial_cmp(&b.remaining_pct)
-                    .unwrap_or(Ordering::Equal)
+                desc(a.remaining_pct)
+                    .total_cmp(&desc(b.remaining_pct))
                     .then_with(|| b.congested.cmp(&a.congested))
                     .then_with(|| b.pool_id.cmp(&a.pool_id))
             }),
@@ -274,21 +274,21 @@ pub fn select_pool_with_quick_mode_at<'a>(
             PoolLoadBalanceStrategy::LowestCost => candidates.into_iter().min_by(|a, b| {
                 a.congested
                     .cmp(&b.congested)
-                    .then_with(|| a.cost_per_m.partial_cmp(&b.cost_per_m).unwrap_or(Ordering::Equal))
+                    .then_with(|| asc(a.cost_per_m).total_cmp(&asc(b.cost_per_m)))
                     .then_with(|| a.pool_id.cmp(&b.pool_id))
             }),
             PoolLoadBalanceStrategy::LeastActiveSessions => candidates.into_iter().min_by(|a, b| {
                 a.congested
                     .cmp(&b.congested)
                     .then_with(|| a.active_sessions.cmp(&b.active_sessions))
-                    .then_with(|| b.remaining_pct.partial_cmp(&a.remaining_pct).unwrap_or(Ordering::Equal))
+                    .then_with(|| desc(b.remaining_pct).total_cmp(&desc(a.remaining_pct)))
                     .then_with(|| a.pool_id.cmp(&b.pool_id))
             }),
             PoolLoadBalanceStrategy::PrimaryFirst => candidates.into_iter().max_by(|a, b| {
                 a.is_primary
                     .cmp(&b.is_primary)
                     .then_with(|| b.congested.cmp(&a.congested))
-                    .then_with(|| a.remaining_pct.partial_cmp(&b.remaining_pct).unwrap_or(Ordering::Equal))
+                    .then_with(|| desc(a.remaining_pct).total_cmp(&desc(b.remaining_pct)))
                     .then_with(|| b.pool_id.cmp(&a.pool_id))
             }),
         },
@@ -454,8 +454,11 @@ impl LoopbackStickyRouter {
 
         let picked = select_pool_at(pools, policy, now_epoch_ms)?;
         if self.bindings.len() >= self.config.max_bindings.max(1) {
-            if let Some(oldest) = self.bindings.iter().min_by_key(|(_, b)| b.last_used_ms).map(|(k, _)| k.clone()) {
-                self.bindings.remove(&oldest);
+            self.bindings.retain(|_, b| now_epoch_ms < b.expires_at_ms);
+            if self.bindings.len() >= self.config.max_bindings.max(1) {
+                if let Some(oldest) = self.bindings.iter().min_by_key(|(_, b)| b.last_used_ms).map(|(k, _)| k.clone()) {
+                    self.bindings.remove(&oldest);
+                }
             }
         }
         self.bindings.insert(

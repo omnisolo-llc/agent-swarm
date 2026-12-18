@@ -403,7 +403,10 @@ for raw in sys.stdin:
             ]:
                 emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": cid, "title": title, "kind": kind, "status": "pending"}}})
                 out_id += 1
-                dec = req_perm(out_id, {"toolCallId": cid, "title": title, "kind": kind})
+                tc = {"toolCallId": cid, "title": title, "kind": kind}
+                if title.startswith("mcp__"):
+                    tc["name"] = title
+                dec = req_perm(out_id, tc)
                 decisions.append(dec)
                 emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": cid, "status": "completed" if dec == "once" else "failed"}}})
             summary = json.dumps({"docs_url": docs["url"], "up_body": json.loads(up_body), "up_sess": up_sess, "dirs": seen_dirs, "decisions": decisions, "prompt": prompt, "leaked": "__TEST_SECRET__"})

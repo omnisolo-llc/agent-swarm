@@ -30,11 +30,7 @@ const EXPIRY_SKEW_MS: u64 = 30_000;
 pub fn read_claude_quota(claude_home: &Path, now_epoch_secs: u64) -> Option<AgentQuotaSnapshot> {
     let creds = read_safe_json_value(&claude_home.join(".credentials.json"));
     let settings = read_safe_json_value(&claude_home.join("settings.json"));
-    let sibling_claude_json = if claude_home.file_name().and_then(|n| n.to_str()) == Some(".claude") {
-        claude_home.parent().and_then(|p| read_safe_json_value(&p.join(".claude.json")))
-    } else {
-        None
-    };
+    let sibling_claude_json = read_safe_json_value(&claude_home.join(".claude.json"));
     let project_files =
         collect_recent_files_recursive(&claude_home.join("projects"), "jsonl", MAX_DIR_DEPTH, MAX_LOG_FILES_PER_AGENT);
 
@@ -94,7 +90,9 @@ pub fn extract_claude_cached_quota(
 ) -> Option<AgentQuotaSnapshot> {
     let cached = claude_json.get("cachedUsageUtilization").and_then(Value::as_object)?;
     let fetched_secs = parse_json_timestamp_epoch_secs(cached.get("fetchedAtMs").or_else(|| cached.get("fetchedAt")))?;
-    if now_epoch_secs.saturating_sub(fetched_secs) > CACHED_USAGE_MAX_AGE_SECS {
+    if fetched_secs > now_epoch_secs.saturating_add(300)
+        || now_epoch_secs.saturating_sub(fetched_secs) > CACHED_USAGE_MAX_AGE_SECS
+    {
         return None;
     }
 

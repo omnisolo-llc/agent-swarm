@@ -50,6 +50,13 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+const SAFE_STATUS_CLASSES = new Set(["pending", "running", "in_progress", "completed", "failed", "cancelled", "warn"]);
+
+function safeStatusClass(status: string): string {
+  const norm = status.trim().toLowerCase();
+  return SAFE_STATUS_CLASSES.has(norm) ? norm : "unknown";
+}
+
 function formatTs(tsMs: number): string {
   if (!Number.isFinite(tsMs) || tsMs <= 0) return "";
   try {
@@ -57,6 +64,11 @@ function formatTs(tsMs: number): string {
   } catch {
     return "";
   }
+}
+
+function formatIsoTime(iso: string): string {
+  const tIdx = iso.indexOf("T");
+  return tIdx >= 0 ? `${iso.slice(tIdx + 1, tIdx + 9)}Z` : iso;
 }
 
 function renderEntryItem(entry: TrajectoryEntry): HTMLLIElement {
@@ -76,7 +88,7 @@ function renderEntryItem(entry: TrajectoryEntry): HTMLLIElement {
 
   if (entry.kind === "tool_call") {
     head.appendChild(el("span", "swarm-traj__title", entry.title));
-    head.appendChild(el("span", `swarm-traj__status swarm-traj__status--${entry.status}`, entry.status));
+    head.appendChild(el("span", `swarm-traj__status swarm-traj__status--${safeStatusClass(entry.status)}`, entry.status));
     if (entry.permission) {
       head.appendChild(el("span", "swarm-traj__perm", entry.permission.decision));
     }
@@ -86,7 +98,7 @@ function renderEntryItem(entry: TrajectoryEntry): HTMLLIElement {
 
   const iso = formatTs(entry.ts_ms);
   if (iso) {
-    const timeEl = el("time", "swarm-traj__time", iso.slice(11, 19) + "Z");
+    const timeEl = el("time", "swarm-traj__time", formatIsoTime(iso));
     timeEl.dateTime = iso;
     head.appendChild(timeEl);
   }
@@ -131,6 +143,8 @@ export function mountTrajectoryTemplate(
   let activeFilter: TrajectoryFilter = options.initialFilter ?? "all";
   let visibleCount = pageSize;
   let searchQuery = "";
+  let destroyed = false;
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
   let doc: TrajectoryDocument = normalizeTrajectory(input);
   if (options.sanitizeText) doc = sanitizeTrajectory(doc, options.sanitizeText);
 
@@ -142,27 +156,31 @@ export function mountTrajectoryTemplate(
   );
   root.setAttribute("role", "region");
   root.setAttribute("aria-label", options.ariaLabel ?? "Agent run trajectory");
-  root.setAttribute("aria-live", "polite");
 
   const header = el("div", "swarm-traj__header");
   const meta = el("div", "swarm-traj__meta");
+  meta.setAttribute("aria-live", "polite");
   header.appendChild(meta);
 
   const controls = el("div", "swarm-traj__controls");
   const filterGroup = el("div", "swarm-traj__filters");
   const filterButtons = new Map<TrajectoryFilter, HTMLButtonElement>();
+  const cleanups: Array<() => void> = [];
   for (const f of FILTERS) {
     const btn = el("button", "swarm-traj__chip", f.label);
     btn.type = "button";
     btn.setAttribute("aria-pressed", String(activeFilter === f.id));
-    btn.addEventListener("click", () => {
+    const onClick = (): void => {
+      if (destroyed) return;
       activeFilter = f.id;
       visibleCount = pageSize;
       for (const [id, b] of filterButtons) {
         b.setAttribute("aria-pressed", String(id === activeFilter));
       }
       renderBody();
-    });
+    };
+    btn.addEventListener("click", onClick);
+    cleanups.push(() => btn.removeEventListener("click", onClick));
     filterButtons.set(f.id, btn);
     filterGroup.appendChild(btn);
   }
@@ -173,11 +191,18 @@ export function mountTrajectoryTemplate(
   search.placeholder = "Filter logs…";
   search.setAttribute("aria-label", "Filter trajectory entries");
   search.value = searchQuery;
-  search.addEventListener("input", () => {
+  const onInput = (): void => {
+    if (destroyed) return;
     searchQuery = search.value;
     visibleCount = pageSize;
-    renderBody();
-  });
+    if (searchTimer !== undefined) clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      searchTimer = undefined;
+      if (!destroyed) renderBody();
+    }, 100);
+  };
+  search.addEventListener("input", onInput);
+  cleanups.push(() => search.removeEventListener("input", onInput));
   controls.appendChild(search);
   header.appendChild(controls);
   root.appendChild(header);
@@ -221,6 +246,7 @@ export function mountTrajectoryTemplate(
       const moreBtn = el("button", "swarm-traj__more", `Show more (${remaining} remaining)`);
       moreBtn.type = "button";
       moreBtn.addEventListener("click", () => {
+        if (destroyed) return;
         visibleCount = nextVisibleCount;
         renderBody();
       });
@@ -238,12 +264,21 @@ export function mountTrajectoryTemplate(
 
   return {
     update(nextInput: unknown): void {
+      if (destroyed) return;
       let next = normalizeTrajectory(nextInput);
       if (options.sanitizeText) next = sanitizeTrajectory(next, options.sanitizeText);
       doc = next;
       render();
     },
     destroy(): void {
+      if (destroyed) return;
+      destroyed = true;
+      if (searchTimer !== undefined) {
+        clearTimeout(searchTimer);
+        searchTimer = undefined;
+      }
+      for (const fn of cleanups) fn();
+      cleanups.length = 0;
       root.replaceChildren();
       if (root.parentNode === container) {
         container.removeChild(root);

@@ -20,9 +20,29 @@ const DEFAULT_WORKSPACE: &str = "default-workspace";
 const DEFAULT_AGENT: &str = "sandbox-agent";
 
 /// Default denied sensitive host/workspace paths enforced by [`SandboxCedarGuard`].
-pub const DEFAULT_DENIED_PATHS: &[&str] = &["/etc/shadow", "/etc/gshadow", "/proc/kcore"];
+pub const DEFAULT_DENIED_PATHS: &[&str] = &[
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/proc/kcore",
+    "/proc/self/environ",
+    "/proc/self/mem",
+    "/proc/1/environ",
+    "/dev/mem",
+    "/dev/kmem",
+    "/root",
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+    "/run/containerd/containerd.sock",
+    "/var/run/secrets/kubernetes.io",
+    "/run/secrets/kubernetes.io",
+];
 
 static DEFAULT_GUARD: OnceLock<std::result::Result<SandboxCedarGuard, String>> = OnceLock::new();
+static DEFAULT_DENIED_VEC: OnceLock<Vec<String>> = OnceLock::new();
+static DEFAULT_PRINCIPAL: OnceLock<std::result::Result<AgentPrincipal, String>> = OnceLock::new();
+static DEFAULT_NET_PRINCIPAL: OnceLock<std::result::Result<AgentPrincipal, String>> = OnceLock::new();
 
 fn default_guard() -> Result<&'static SandboxCedarGuard> {
     match DEFAULT_GUARD.get_or_init(|| SandboxCedarGuard::new(DEFAULT_CUSTOM_PERMIT).map_err(|e| e.to_string())) {
@@ -31,6 +51,10 @@ fn default_guard() -> Result<&'static SandboxCedarGuard> {
             Err(SwarmError::Sandbox(format!("omni-policy agent guard failed to initialize (fail-closed): {msg}")))
         }
     }
+}
+
+fn default_denied_vec() -> &'static [String] {
+    DEFAULT_DENIED_VEC.get_or_init(|| DEFAULT_DENIED_PATHS.iter().map(|p| (*p).to_owned()).collect())
 }
 
 /// Scope identifying the acting agent, owning tenant, workspace, and delegation depth.
@@ -238,6 +262,9 @@ impl SandboxCedarGuard {
         session_max_depth: i64,
         next_depth: i64,
     ) -> Result<PolicyDecision> {
+        if session_depth < 0 || session_max_depth < 0 || next_depth <= session_depth || next_depth > session_max_depth {
+            return Err(SwarmError::Sandbox("delegation depth out of bounds".into()));
+        }
         let principal = scope.to_principal()?;
         let session =
             AgentSession::new(session_id, resource_tenant_id, resource_workspace_id, session_depth, session_max_depth)
@@ -250,33 +277,100 @@ impl SandboxCedarGuard {
     }
 }
 
+fn default_principal(network_enabled: bool) -> Result<&'static AgentPrincipal> {
+    let cell = if network_enabled { &DEFAULT_NET_PRINCIPAL } else { &DEFAULT_PRINCIPAL };
+    cell.get_or_init(|| {
+        AgentGuardScope { network_enabled, ..AgentGuardScope::default() }.to_principal().map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|msg| SwarmError::Sandbox(format!("invalid default Cedar principal: {msg}")))
+}
+
+/// Evaluates `Agent::Action::"NetworkEgress"` via the default immutable Cedar guard for an explicit scope.
+pub fn check_scoped_egress(
+    scope: &AgentGuardScope,
+    resource_tenant_id: &str,
+    resource_workspace_id: &str,
+    normalized_host: &str,
+    host_matched_allowlist: bool,
+) -> Result<()> {
+    let guard = default_guard()?;
+    let allow = if host_matched_allowlist { vec![normalized_host.to_owned()] } else { Vec::new() };
+    guard.check_egress(scope, resource_tenant_id, resource_workspace_id, normalized_host, &allow, None)?;
+    Ok(())
+}
+
+/// Evaluates `Agent::Action::"AccessSecret"` via the default immutable Cedar guard for an explicit scope.
+pub fn check_scoped_secret(
+    scope: &AgentGuardScope,
+    resource_tenant_id: &str,
+    resource_workspace_id: &str,
+    key: &str,
+    denied: bool,
+) -> bool {
+    if denied {
+        return false;
+    }
+    let Ok(guard) = default_guard() else {
+        return false;
+    };
+    guard.check_secret_access(scope, resource_tenant_id, resource_workspace_id, key, false, false, false).is_ok()
+}
+
 /// Evaluates `Agent::Action::"NetworkEgress"` via the default immutable Cedar guard after
 /// [`crate::EgressPolicy`] domain matching.
 pub(crate) fn check_default_egress(normalized_host: &str, host_matched_allowlist: bool) -> Result<()> {
+    if !host_matched_allowlist {
+        return Err(SwarmError::EgressBlocked(format!("egress to `{normalized_host}` denied (not in allowlist)")));
+    }
     let guard = default_guard()?;
-    let scope = AgentGuardScope { network_enabled: true, ..AgentGuardScope::default() };
-    let allow = if host_matched_allowlist { vec![normalized_host.to_owned()] } else { Vec::new() };
-    guard.check_egress(&scope, DEFAULT_TENANT, DEFAULT_WORKSPACE, normalized_host, &allow, None)?;
-    Ok(())
+    let principal = default_principal(true)?;
+    let workspace = AgentWorkspace::new(DEFAULT_WORKSPACE, DEFAULT_TENANT)
+        .map_err(|e| SwarmError::EgressBlocked(format!("invalid workspace: {e}")))?
+        .with_allowed_egress_hosts([normalized_host.to_owned()]);
+    let decision = guard
+        .engine
+        .authorize_network_egress(principal, &workspace, normalized_host, None, AgentActionContext::default())
+        .map_err(|e| SwarmError::EgressBlocked(format!("omni-policy egress error: {e}")))?;
+    if decision.is_allowed() {
+        Ok(())
+    } else {
+        Err(SwarmError::EgressBlocked(format!(
+            "egress to `{normalized_host}` denied by omni-policy ({})",
+            format_denial(&decision)
+        )))
+    }
 }
 
 /// Evaluates `Agent::Action::"AccessSecret"` via the default immutable Cedar guard for env filtering.
 pub(crate) fn check_default_secret(key: &str, denied: bool) -> bool {
-    let Ok(guard) = default_guard() else {
+    if denied {
+        return false;
+    }
+    let (Ok(guard), Ok(principal)) = (default_guard(), default_principal(false)) else {
         return false;
     };
-    let scope = AgentGuardScope::default();
-    guard.check_secret_access(&scope, DEFAULT_TENANT, DEFAULT_WORKSPACE, key, denied, false, false).is_ok()
+    let Ok(secret) = AgentSecret::new(key, DEFAULT_TENANT, DEFAULT_WORKSPACE, key) else {
+        return false;
+    };
+    guard
+        .engine
+        .authorize_access_secret(principal, &secret, AgentActionContext::default())
+        .is_ok_and(|d| d.is_allowed())
 }
 
 /// Evaluates `Agent::Action::"ReadFile"` via the default immutable Cedar guard for mount paths.
 pub(crate) fn check_default_mount_path(path: &str) -> Result<()> {
     let guard = default_guard()?;
-    let scope = AgentGuardScope::default();
-    let denied: Vec<String> = DEFAULT_DENIED_PATHS.iter().map(|p| (*p).to_owned()).collect();
-    guard
-        .check_file_access(&scope, DEFAULT_TENANT, DEFAULT_WORKSPACE, path, &denied, false, false, false)
-        .map_err(|e| SwarmError::InvalidRequest(e.to_string()))?;
+    let principal = default_principal(false)?;
+    let workspace = AgentWorkspace::new(DEFAULT_WORKSPACE, DEFAULT_TENANT)
+        .map_err(|e| SwarmError::InvalidRequest(format!("invalid workspace: {e}")))?
+        .with_denied_paths(default_denied_vec().iter().cloned());
+    let decision = guard
+        .engine
+        .authorize_file_access(principal, &workspace, false, path, AgentActionContext::default())
+        .map_err(|e| SwarmError::InvalidRequest(format!("omni-policy file error: {e}")))?;
+    enforce_sandbox_decision("path", path, decision).map_err(|e| SwarmError::InvalidRequest(e.to_string()))?;
     Ok(())
 }
 
@@ -299,6 +393,11 @@ pub fn check_task_delegation_metadata(
     };
     let depth = parse_i64("delegation_depth", raw_depth)?;
     let max_depth = parse_i64("max_delegation_depth", raw_max)?;
+    if depth < 0 || max_depth < 0 {
+        return Err(SwarmError::InvalidRequest("delegation depth values must be non-negative".into()));
+    }
+    let next_depth =
+        depth.checked_add(1).ok_or_else(|| SwarmError::InvalidRequest("delegation_depth integer overflow".into()))?;
     let tenant = tenant_id.unwrap_or(DEFAULT_TENANT);
     let guard = default_guard()?;
     let scope = AgentGuardScope {
@@ -308,7 +407,7 @@ pub fn check_task_delegation_metadata(
         max_delegation_depth: max_depth,
         ..AgentGuardScope::default()
     };
-    guard.check_delegation(&scope, session_id, tenant, DEFAULT_WORKSPACE, depth, max_depth, depth.saturating_add(1))?;
+    guard.check_delegation(&scope, session_id, tenant, DEFAULT_WORKSPACE, depth, max_depth, next_depth)?;
     Ok(())
 }
 

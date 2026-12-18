@@ -582,12 +582,20 @@ fn days_in_month(y: i64, mo: i64) -> Option<i64> {
 }
 
 fn epoch_ms_from_parts(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Option<i64> {
+    if !(1..=9999).contains(&y) {
+        return None;
+    }
     let max_d = days_in_month(y, mo)?;
     if !(1..=max_d).contains(&d) || !(0..=23).contains(&h) || !(0..=59).contains(&mi) || !(0..=60).contains(&s) {
         return None;
     }
     let days = days_from_civil(y, mo, d);
-    Some(((days * 86_400) + h * 3_600 + mi * 60 + s) * 1_000)
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(h.checked_mul(3_600)?)?
+        .checked_add(mi.checked_mul(60)?)?
+        .checked_add(s)?;
+    secs.checked_mul(1_000)
 }
 
 fn clamp_epoch(ms: i64) -> u64 {
@@ -835,13 +843,10 @@ pub fn acp_frame_indicates_quota_exhausted(line: &str) -> bool {
 
     if let Some(method) = obj.get("method").and_then(Value::as_str) {
         if method == "session/update" {
-            // Only treat explicit error/quota status updates as exhaustion; ignore assistant text chunks.
+            if crate::acp_frames::is_untrusted_acp_session_update(&value) {
+                return false;
+            }
             if let Some(params) = obj.get("params").and_then(Value::as_object) {
-                let update_kind =
-                    params.get("update").and_then(|u| u.get("sessionUpdate")).and_then(Value::as_str).unwrap_or("");
-                if matches!(update_kind, "agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk") {
-                    return false;
-                }
                 if params.get("quotaExceeded").and_then(Value::as_bool) == Some(true)
                     || params.get("update").and_then(|u| u.get("quotaExceeded")).and_then(Value::as_bool) == Some(true)
                 {
@@ -1040,14 +1045,19 @@ pub fn extract_multi_window_quota_from_json(value: &Value, now_ms: u64) -> Optio
                         if norm.contains("five") || norm.contains("5h") {
                             meta.five_hour_limited = true;
                         }
-                        meta.windows.push(win);
+                        if meta.windows.len() < 64 {
+                            meta.windows.push(win);
+                        }
                         continue;
                     }
                 }
             }
             if norm == "windows" || norm == "rate_limits" || norm == "ratelimits" {
                 if let Some(arr) = v.as_array() {
-                    for (idx, item) in arr.iter().enumerate() {
+                    for (idx, item) in arr.iter().take(64).enumerate() {
+                        if meta.windows.len() >= 64 {
+                            break;
+                        }
                         if let Some(child) = item.as_object() {
                             let label = child
                                 .get("label")

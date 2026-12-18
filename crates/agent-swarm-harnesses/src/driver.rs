@@ -227,7 +227,7 @@ impl AllowReadOnlyAndMcpPolicy {
                 || [Some(request.tool.as_str()), request.raw.get("title").and_then(serde_json::Value::as_str)]
                     .into_iter()
                     .flatten()
-                    .any(contains_unsafe_web_query_injection)
+                    .any(|s| contains_unsafe_web_query_injection(s) || has_matching_token(s, is_web_query_exec_token))
             {
                 return false;
             }
@@ -256,7 +256,7 @@ impl AllowReadOnlyAndMcpPolicy {
             return false;
         }
 
-        if self.matches_configured_mcp(&request.raw, &candidates) {
+        if self.matches_configured_mcp(&request.raw, &structured_tool_ids) {
             return true;
         }
 
@@ -366,7 +366,10 @@ impl AllowReadOnlyAndMcpPolicy {
         if self.mcp_servers.is_empty() {
             return false;
         }
-        if let Some(server) = raw.get("serverName").and_then(serde_json::Value::as_str)
+        let kind = raw.get("kind").and_then(serde_json::Value::as_str).map(|s| s.trim().to_ascii_lowercase());
+        let allows_server_name_match = matches!(kind.as_deref(), None | Some("other" | "mcp"));
+        if allows_server_name_match
+            && let Some(server) = raw.get("serverName").and_then(serde_json::Value::as_str)
             && self.mcp_servers.contains(&server.trim().to_ascii_lowercase())
         {
             return true;
@@ -383,9 +386,6 @@ impl AllowReadOnlyAndMcpPolicy {
                 return true;
             }
         }
-        // Single-underscore structured MCP names (`mcp_<server>_<tool>`) are matched strictly
-        // on structured `raw.name` / `raw.toolName`, never on free-form `title` / `request.tool`.
-        // When both fields are present, both must be strings and agree case-insensitively.
         let structured_name = match (raw.get("name"), raw.get("toolName")) {
             (Some(a), Some(b)) => match (a.as_str(), b.as_str()) {
                 (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => Some(a),
@@ -482,7 +482,31 @@ fn contains_unsafe_shell_or_exec_for_write(raw: &str) -> bool {
 }
 
 fn contains_unsafe_web_query_injection(raw: &str) -> bool {
-    raw.contains([';', '`', '\n', '\r']) || raw.contains("$(") || raw.contains("&&") || raw.contains("||")
+    raw.contains([';', '`', '\n', '\r', '\0']) || raw.contains("$(") || raw.contains("&&") || raw.contains("||")
+}
+
+fn is_web_query_exec_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "powershell"
+            | "pwsh"
+            | "run_command"
+            | "execute_command"
+            | "command_execution"
+            | "curl"
+            | "wget"
+            | "busybox"
+            | "socat"
+            | "netcat"
+            | "xargs"
+    )
 }
 
 fn structured_write_tool_name(raw: &serde_json::Value) -> Option<String> {
@@ -559,6 +583,21 @@ fn is_explicit_exec_tool_token(token: &str) -> bool {
             | "command_execution"
             | "curl"
             | "wget"
+            | "python"
+            | "python3"
+            | "node"
+            | "perl"
+            | "ruby"
+            | "env"
+            | "xargs"
+            | "busybox"
+            | "ash"
+            | "socat"
+            | "ssh"
+            | "nc"
+            | "tee"
+            | "ln"
+            | "dd"
     )
 }
 
@@ -729,7 +768,16 @@ impl SessionContext {
             let secret_env: BTreeMap<String, String> = self
                 .env
                 .iter()
-                .filter(|(k, _)| !self.non_secret_env_keys.contains(k.as_str()))
+                .filter(|(k, _)| {
+                    if !self.non_secret_env_keys.contains(k.as_str()) {
+                        return true;
+                    }
+                    let upper = k.to_ascii_uppercase();
+                    agent_swarm_sandbox::DEFAULT_AI_SECRET_ENV_KEYS.contains(&k.as_str())
+                        || ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY", "PRIVATE_KEY"]
+                            .iter()
+                            .any(|pat| upper.contains(pat))
+                })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             extend_redactor(&base, extra_env.into_iter().chain(std::iter::once(&secret_env)), &self.mcp_servers)

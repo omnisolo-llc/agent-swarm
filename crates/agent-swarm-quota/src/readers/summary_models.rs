@@ -401,23 +401,20 @@ fn finalize_group(
 }
 
 fn normalize_named_window(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.contains("week") || lower == "7d" || lower == "seven_day" || lower == "sevenday" {
-        "7d".to_owned()
-    } else if lower.contains("day") || lower == "24h" || lower == "1d" {
-        "24h".to_owned()
-    } else if lower == "20h" {
-        "20h".to_owned()
-    } else if lower.is_empty()
-        || lower == "5h"
-        || lower.contains("5h")
-        || lower.contains("five_hour")
-        || lower.contains("five-hour")
-        || lower.contains("hour")
-    {
-        "5h".to_owned()
-    } else {
-        raw.trim().to_owned()
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase().replace(['-', ' '], "_");
+    match lower.as_str() {
+        "" | "5h" | "five_hour" | "five_hours" | "5_hour" | "5_hours" | "5hour" => "5h".to_owned(),
+        "20h" | "twenty_hour" | "20_hour" => "20h".to_owned(),
+        "24h" | "1d" | "daily" | "day" | "one_day" | "1_day" | "1day" | "24_hour" | "24_hours" => "24h".to_owned(),
+        "7d" | "weekly" | "week" | "seven_day" | "sevenday" | "seven_days" | "7_day" | "7_days" | "7day" => {
+            "7d".to_owned()
+        }
+        "30d" | "monthly" | "month" | "thirty_day" | "30_day" | "30day" => "30d".to_owned(),
+        _ if lower.contains("seven_day") || lower.contains("sevenday") || lower.contains("week") => "7d".to_owned(),
+        _ if lower.contains("thirty_day") || lower.contains("30_day") || lower.contains("30day") => "30d".to_owned(),
+        _ if lower.contains("five_hour") || lower.contains("5_hour") => "5h".to_owned(),
+        _ => trimmed.to_owned(),
     }
 }
 

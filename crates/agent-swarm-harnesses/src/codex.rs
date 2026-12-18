@@ -178,6 +178,7 @@ impl CodexDriver {
             args.push("--skip-git-repo-check".into());
         }
         if let Some(model) = ctx.model.as_deref().filter(|m| !m.is_empty()) {
+            validate_cli_token("model", model)?;
             args.push("--model".into());
             args.push(model.into());
         }
@@ -188,8 +189,9 @@ impl CodexDriver {
         }
         if matches!(ctx.permission_mode, PermissionMode::ReadOnlyAndMcp | PermissionMode::WorkdirWriteAndMcp) {
             let allow_workspace_write = ctx.permission_mode == PermissionMode::WorkdirWriteAndMcp;
+            validate_codex_restricted_extra_args(&self.cfg.args, allow_workspace_write)?;
             validate_codex_restricted_extra_args(&self.cfg.extra_args, allow_workspace_write)?;
-            if !has_codex_flag(&self.cfg.extra_args, "--sandbox") {
+            if !has_codex_flag(&self.cfg.extra_args, "--sandbox") && !has_codex_flag(&self.cfg.args, "--sandbox") {
                 args.push("--sandbox".into());
                 args.push(if allow_workspace_write { "workspace-write".into() } else { "read-only".into() });
             }
@@ -202,11 +204,24 @@ impl CodexDriver {
         }
         args.extend(self.cfg.extra_args.iter().cloned());
         if let Some(thread) = thread {
+            validate_cli_token("thread id", thread)?;
             args.push(thread.into());
         }
         args.push("-".into());
         Ok((args, mcp_env))
     }
+}
+
+pub(crate) fn validate_cli_token(label: &str, value: &str) -> Result<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(SwarmError::InvalidRequest(format!("invalid {label} `{value}`")));
+    }
+    Ok(())
 }
 
 fn has_codex_flag(args: &[String], flag: &str) -> bool {
@@ -255,25 +270,61 @@ fn has_codex_config_key(args: &[String], key: &str) -> bool {
 }
 
 fn validate_codex_restricted_extra_args(extra_args: &[String], allow_workspace_write: bool) -> Result<()> {
-    const FORBIDDEN_CONFIG_PREFIXES: &[&str] =
-        &["sandbox", "approval_policy", "mcp_servers", "shell_environment_policy", "profile", "profiles"];
+    const FORBIDDEN_CONFIG_PREFIXES: &[&str] = &[
+        "sandbox",
+        "approval_policy",
+        "mcp_servers",
+        "shell_environment_policy",
+        "profile",
+        "profiles",
+        "model_providers",
+        "features",
+        "tools",
+        "experimental",
+        "network_access",
+        "projects",
+        "trusted_projects",
+        "cwd",
+        "working_dir",
+        "otel",
+    ];
     let mode_label = if allow_workspace_write { "WorkdirWriteAndMcp" } else { "ReadOnlyAndMcp" };
     let is_allowed_sandbox = |val: &str| val == "read-only" || (allow_workspace_write && val == "workspace-write");
     let mut i = 0;
     while i < extra_args.len() {
         let arg = extra_args[i].as_str();
-        if arg.starts_with("--dangerously-") || arg == "--yolo" || arg.starts_with("--yolo=") {
-            return Err(SwarmError::InvalidRequest(format!("`{arg}` is forbidden under {mode_label}")));
-        }
-        if arg == "--approve-for-me"
+        if arg.starts_with("--dangerously-")
+            || arg == "--yolo"
+            || arg.starts_with("--yolo=")
+            || arg == "--approve-for-me"
             || arg.starts_with("--approve-for-me=")
             || arg == "--full-auto"
             || arg.starts_with("--full-auto=")
+            || arg == "--ask-for-approval"
+            || arg.starts_with("--ask-for-approval=")
+            || arg == "-a"
+            || (arg.starts_with("-a") && arg.len() > 2 && !arg.starts_with("--"))
+            || arg == "--cd"
+            || arg.starts_with("--cd=")
+            || arg == "-C"
+            || (arg.starts_with("-C") && arg.len() > 2)
+            || arg == "--enable"
+            || arg.starts_with("--enable=")
+            || arg == "--disable"
+            || arg.starts_with("--disable=")
+            || arg == "--config-file"
+            || arg.starts_with("--config-file=")
+            || arg == "--oss"
+            || arg.starts_with("--oss=")
+            || arg == "--local-provider"
+            || arg.starts_with("--local-provider=")
+            || arg == "--sandbox-mode"
+            || arg.starts_with("--sandbox-mode=")
         {
             return Err(SwarmError::InvalidRequest(format!("`{arg}` is forbidden under {mode_label}")));
         }
         if arg == "-p"
-            || (arg.starts_with("-p") && arg.len() > 2)
+            || (arg.starts_with("-p") && arg.len() > 2 && !arg.starts_with("--"))
             || arg == "--profile"
             || arg.starts_with("--profile=")
         {
@@ -300,6 +351,10 @@ fn validate_codex_restricted_extra_args(extra_args: &[String], allow_workspace_w
         if let Some(val) =
             arg.strip_prefix("--sandbox=").or_else(|| arg.strip_prefix("-s=")).or_else(|| arg.strip_prefix("-s"))
         {
+            if !arg.starts_with("--sandbox=") && arg.starts_with("--") {
+                i += 1;
+                continue;
+            }
             if !is_allowed_sandbox(val) {
                 return Err(SwarmError::InvalidRequest(format!("`--sandbox={val}` is forbidden under {mode_label}")));
             }
@@ -502,7 +557,7 @@ pub(crate) async fn run_jsonl_turn(
                 _ => {
                     let _ = ctx.events.send(SwarmEventKind::Log {
                         level: "debug".into(),
-                        message: ctx.redactor.redact(&truncate(trimmed, LOG_LINE_LIMIT)),
+                        message: truncate(&ctx.redactor.redact(trimmed), LOG_LINE_LIMIT),
                     });
                 }
             }
@@ -518,7 +573,12 @@ pub(crate) async fn run_jsonl_turn(
         Ok(()) => {
             let code = child.wait_timeout(Duration::from_secs(10)).await;
             child.terminate(Duration::from_millis(50)).await;
-            let stderr = child.stderr_tail().into_iter().map(|l| ctx.redactor.redact(&l)).collect();
+            let stderr = child
+                .stderr_drained(Duration::from_millis(500))
+                .await
+                .into_iter()
+                .map(|l| ctx.redactor.redact(&l))
+                .collect();
             Ok(ProcessExit { code, stderr })
         }
         Err(err) => {
@@ -589,7 +649,11 @@ impl CodexTurn {
         let kind = event.get("type").and_then(Value::as_str).unwrap_or_default();
         match kind {
             "thread.started" => {
-                self.thread_id = event.get("thread_id").and_then(Value::as_str).map(str::to_owned);
+                if let Some(tid) = event.get("thread_id").and_then(Value::as_str)
+                    && validate_cli_token("thread id", tid).is_ok()
+                {
+                    self.thread_id = Some(tid.to_owned());
+                }
             }
             "turn.completed" => {
                 self.completed = true;
@@ -611,7 +675,9 @@ impl CodexTurn {
                     "agent_message" => {
                         if let (true, Some(text)) = (kind == "item.completed", text) {
                             let clean = self.redactor.redact(text);
-                            self.messages.push(clean.clone());
+                            if self.messages.len() < 4096 {
+                                self.messages.push(clean.clone());
+                            }
                             let _ = events.send(SwarmEventKind::AgentMessageChunk { text: clean });
                         }
                     }
@@ -634,8 +700,10 @@ impl CodexTurn {
                         let redacted_title = self.redactor.redact(&codex_item_title(item));
                         let is_new_item = if id.is_empty() {
                             kind == "item.started" || kind == "item.completed"
-                        } else {
+                        } else if self.seen_item_ids.len() < 4096 {
                             self.seen_item_ids.insert(id.clone())
+                        } else {
+                            !self.seen_item_ids.contains(&id)
                         };
                         if is_new_item {
                             self.tool_calls_count = self.tool_calls_count.saturating_add(1);
@@ -654,8 +722,10 @@ impl CodexTurn {
                         if item_type == "web_search" {
                             let counted = if id.is_empty() {
                                 kind == "item.started" || kind == "item.completed"
-                            } else {
+                            } else if self.counted_search_ids.len() < 4096 {
                                 self.counted_search_ids.insert(id.clone())
+                            } else {
+                                !self.counted_search_ids.contains(&id)
                             };
                             if counted {
                                 self.web_searches_count = self.web_searches_count.saturating_add(1);
