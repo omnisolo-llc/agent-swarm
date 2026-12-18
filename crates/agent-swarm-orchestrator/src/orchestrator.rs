@@ -312,6 +312,41 @@ impl std::fmt::Debug for SwarmOrchestrator {
     }
 }
 
+/// Build the failover routing decision used when a reused session's credential is unavailable.
+fn build_failover_route_decision(
+    req: &TaskRequest,
+    session_id: &SessionId,
+    shared_session: bool,
+    capsule: Option<SessionCapsule>,
+) -> RouteDecision {
+    match req.isolation_mode {
+        Some(IsolationMode::PerSessionMicroVm) => RouteDecision::Dedicated {
+            session_id: session_id.clone(),
+            min_tier: req.effective_min_tier(),
+            teardown_on_complete: true,
+            import: capsule,
+        },
+        Some(IsolationMode::SharedSandbox) => RouteDecision::Shared {
+            session_id: session_id.clone(),
+            min_tier: req.effective_min_tier(),
+            workspace_mode: WorkspaceIsolation::CleanScratch,
+            import: capsule,
+        },
+        None if shared_session => RouteDecision::Shared {
+            session_id: session_id.clone(),
+            min_tier: req.effective_min_tier(),
+            workspace_mode: WorkspaceIsolation::CleanScratch,
+            import: capsule,
+        },
+        None => RouteDecision::Fresh {
+            session_id: session_id.clone(),
+            reuse_warm_sandbox: true,
+            workspace_mode: WorkspaceIsolation::CleanScratch,
+            import: capsule,
+        },
+    }
+}
+
 /// Detect a quota-exhaustion frame in a harness error.
 fn quota_frame(err: &SwarmError) -> Option<QuotaFrame> {
     match err {
@@ -1553,32 +1588,7 @@ impl SwarmOrchestrator {
                         .ok()
                         .and_then(Result::ok);
                     slot_guard.discard_active().await;
-                    let decision = match req.isolation_mode {
-                        Some(IsolationMode::PerSessionMicroVm) => RouteDecision::Dedicated {
-                            session_id: session_id.clone(),
-                            min_tier: req.effective_min_tier(),
-                            teardown_on_complete: true,
-                            import: capsule,
-                        },
-                        Some(IsolationMode::SharedSandbox) => RouteDecision::Shared {
-                            session_id: session_id.clone(),
-                            min_tier: req.effective_min_tier(),
-                            workspace_mode: WorkspaceIsolation::CleanScratch,
-                            import: capsule,
-                        },
-                        None if shared_session => RouteDecision::Shared {
-                            session_id: session_id.clone(),
-                            min_tier: req.effective_min_tier(),
-                            workspace_mode: WorkspaceIsolation::CleanScratch,
-                            import: capsule,
-                        },
-                        None => RouteDecision::Fresh {
-                            session_id: session_id.clone(),
-                            reuse_warm_sandbox: true,
-                            workspace_mode: WorkspaceIsolation::CleanScratch,
-                            import: capsule,
-                        },
-                    };
+                    let decision = build_failover_route_decision(req, session_id, shared_session, capsule);
                     return self
                         .run_fresh_inner(
                             req,
@@ -1650,32 +1660,7 @@ impl SwarmOrchestrator {
                         .ok()
                         .and_then(Result::ok);
                     slot_guard.discard_active().await;
-                    let decision = match req.isolation_mode {
-                        Some(IsolationMode::PerSessionMicroVm) => RouteDecision::Dedicated {
-                            session_id: session_id.clone(),
-                            min_tier: req.effective_min_tier(),
-                            teardown_on_complete: true,
-                            import: capsule,
-                        },
-                        Some(IsolationMode::SharedSandbox) => RouteDecision::Shared {
-                            session_id: session_id.clone(),
-                            min_tier: req.effective_min_tier(),
-                            workspace_mode: WorkspaceIsolation::CleanScratch,
-                            import: capsule,
-                        },
-                        None if shared_session => RouteDecision::Shared {
-                            session_id: session_id.clone(),
-                            min_tier: req.effective_min_tier(),
-                            workspace_mode: WorkspaceIsolation::CleanScratch,
-                            import: capsule,
-                        },
-                        None => RouteDecision::Fresh {
-                            session_id: session_id.clone(),
-                            reuse_warm_sandbox: true,
-                            workspace_mode: WorkspaceIsolation::CleanScratch,
-                            import: capsule,
-                        },
-                    };
+                    let decision = build_failover_route_decision(req, session_id, shared_session, capsule);
                     return self
                         .run_fresh_inner(
                             req,
