@@ -205,6 +205,41 @@ pub fn probe_linux_memory_pressure_pct() -> u8 {
 }
 
 #[cfg(target_os = "linux")]
+fn parse_inactive_file_bytes(memory_stat: &str) -> u64 {
+    memory_stat
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_ascii_whitespace();
+            match (parts.next(), parts.next()) {
+                (Some("inactive_file"), Some(val)) => val.parse::<u64>().ok(),
+                _ => None,
+            }
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+fn compute_cgroup_v2_working_set_pct(limit: u64, current: u64, memory_stat: Option<&str>) -> Option<u8> {
+    if limit == 0 {
+        return None;
+    }
+    let inactive_file = memory_stat.map_or(0, parse_inactive_file_bytes);
+    let working_set = current.saturating_sub(inactive_file);
+    let pct = ((u128::from(working_set).saturating_mul(100)) / u128::from(limit)).min(100);
+    Some(pct as u8)
+}
+
+#[cfg(target_os = "linux")]
+fn read_cgroup_v2_memory_pct_at(cg_dir: &std::path::Path) -> Option<u8> {
+    let max_raw = std::fs::read_to_string(cg_dir.join("memory.max")).ok()?;
+    let limit = max_raw.trim().parse::<u64>().ok()?;
+    let cur_raw = std::fs::read_to_string(cg_dir.join("memory.current")).ok()?;
+    let current = cur_raw.trim().parse::<u64>().ok()?;
+    let stat_raw = std::fs::read_to_string(cg_dir.join("memory.stat")).ok();
+    compute_cgroup_v2_working_set_pct(limit, current, stat_raw.as_deref())
+}
+
+#[cfg(target_os = "linux")]
 fn read_cgroup_v2_memory_pct() -> Option<u8> {
     let cg_rel = std::fs::read_to_string("/proc/self/cgroup").ok().and_then(|raw| {
         raw.lines().find_map(|line| line.strip_prefix("0::").map(|p| p.trim_start_matches('/').to_owned()))
@@ -216,14 +251,7 @@ fn read_cgroup_v2_memory_pct() -> Option<u8> {
         }
         _ => std::path::PathBuf::from("/sys/fs/cgroup"),
     };
-    let max_raw = std::fs::read_to_string(cg_dir.join("memory.max")).ok()?;
-    let limit = max_raw.trim().parse::<u64>().ok()?;
-    if limit == 0 {
-        return None;
-    }
-    let cur_raw = std::fs::read_to_string(cg_dir.join("memory.current")).ok()?;
-    let current = cur_raw.trim().parse::<u64>().ok()?;
-    Some(((current.saturating_mul(100)) / limit).min(100) as u8)
+    read_cgroup_v2_memory_pct_at(&cg_dir)
 }
 
 #[cfg(target_os = "linux")]
@@ -295,5 +323,29 @@ mod tests {
             st.cached_mem_pct = 82;
             assert_eq!(effective_limit_locked(&st), 4);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_v2_working_set_excludes_reclaimable_inactive_file_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("memory.max"), "16000000000\n").unwrap();
+        std::fs::write(dir.path().join("memory.current"), "15360000000\n").unwrap();
+        std::fs::write(
+            dir.path().join("memory.stat"),
+            "anon 2560000000\nfile 11200000000\ninactive_file 10080000000\nactive_file 1120000000\n",
+        )
+        .unwrap();
+        // 15.36 GB total minus 10.08 GB reclaimable inactive_file = 5.28 GB working set (33%), not 96%.
+        assert_eq!(read_cgroup_v2_memory_pct_at(dir.path()), Some(33));
+
+        // High non-reclaimable anon working set (92%) must still register critical pressure.
+        std::fs::write(dir.path().join("memory.current"), "15000000000\n").unwrap();
+        std::fs::write(dir.path().join("memory.stat"), "anon 14720000000\ninactive_file 280000000\n").unwrap();
+        assert_eq!(read_cgroup_v2_memory_pct_at(dir.path()), Some(92));
+
+        // Missing memory.stat safely falls back to memory.current without underflow/panic.
+        std::fs::remove_file(dir.path().join("memory.stat")).unwrap();
+        assert_eq!(read_cgroup_v2_memory_pct_at(dir.path()), Some(93));
     }
 }
