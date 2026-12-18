@@ -44,8 +44,10 @@ pub struct SlotRecord {
     pub tasks_served: u64,
     /// Dedicated (`FreshSandbox` / `PerSessionMicroVm`) slot — never pooled.
     pub dedicated: bool,
-    /// Owning tenant (shared sandboxes are never shared across distinct tenants).
+    /// Owning tenant (never shared across distinct tenants when multi_tenant or shared).
     pub tenant_id: Option<String>,
+    /// Whether this slot serves a multi-tenant workload (never reused across tenants).
+    pub multi_tenant: bool,
     /// Multi-session shared warm sandbox (`IsolationMode::SharedSandbox`).
     pub shared: bool,
     /// Concurrent sessions currently hosted inside this shared sandbox.
@@ -162,15 +164,20 @@ impl WarmPoolManager {
     /// another concurrent isolated session, preferring lowest matching tier and
     /// highest allocation (`MostAllocated` bin-packing), and atomically reserve
     /// `session_id` inside `active_sessions`.
+    #[allow(clippy::too_many_arguments)]
     pub fn pick_for_shared(
         &mut self,
         harness: &HarnessKind,
         min_tier: SandboxTier,
         tenant_id: Option<&str>,
+        multi_tenant: bool,
         workspace: &WorkspaceKey,
         max_sessions: usize,
         session_id: &SessionId,
     ) -> Option<SlotId> {
+        if multi_tenant && tenant_id.is_none() {
+            return None;
+        }
         let cap = max_sessions.max(1);
         let chosen = self
             .slots
@@ -181,6 +188,7 @@ impl WarmPoolManager {
                     && s.state != SlotState::Draining
                     && &s.harness == harness
                     && s.tier >= min_tier
+                    && s.multi_tenant == multi_tenant
                     && s.tenant_id.as_deref() == tenant_id
                     && &s.workspace == workspace
                     && s.active_sessions.len() < cap
@@ -204,21 +212,36 @@ impl WarmPoolManager {
     ///
     /// Order: lowest matching tier first, then clean idle slots (KV-prefix
     /// affinity), otherwise the least-recently-used idle slot whose session
-    /// gets evicted.
+    /// gets evicted. When `multi_tenant` is set, only slots already bound to the
+    /// exact `tenant_id` (or never-used pre-warmed slots, which are then stamped
+    /// to `tenant_id`) are eligible.
+    #[allow(clippy::too_many_arguments)]
     pub fn pick_for_fresh(
         &mut self,
         harness: &HarnessKind,
         min_tier: SandboxTier,
+        tenant_id: Option<&str>,
+        multi_tenant: bool,
         workspace: &WorkspaceKey,
         prompt: &str,
         kv: &KvPrefixRouter,
     ) -> Option<Pick> {
+        if multi_tenant && tenant_id.is_none() {
+            return None;
+        }
         let eligible = |s: &&SlotRecord| {
+            let tenant_ok = if multi_tenant {
+                (s.multi_tenant && s.tenant_id.as_deref() == tenant_id)
+                    || (!s.dirty && s.tasks_served == 0 && s.tenant_id.is_none() && !s.multi_tenant)
+            } else {
+                !s.multi_tenant && (s.tenant_id.is_none() || tenant_id.is_none() || s.tenant_id.as_deref() == tenant_id)
+            };
             !s.dedicated
                 && !s.shared
                 && s.state == SlotState::Idle
                 && &s.harness == harness
                 && s.tier >= min_tier
+                && tenant_ok
                 && &s.workspace == workspace
         };
         let min_clean_tier = self.slots.values().filter(eligible).filter(|s| s.session.is_none()).map(|s| s.tier).min();
@@ -236,6 +259,10 @@ impl WarmPoolManager {
         }?;
         let slot = self.slots.get_mut(&chosen)?;
         slot.state = SlotState::Busy;
+        if multi_tenant {
+            slot.multi_tenant = true;
+            slot.tenant_id = tenant_id.map(str::to_owned);
+        }
         let evict = slot.session.take();
         Some(Pick { slot_id: chosen, needs_reset: slot.dirty || evict.is_some(), evict })
     }
@@ -250,9 +277,13 @@ impl WarmPoolManager {
         harness: &HarnessKind,
         min_tier: SandboxTier,
         tenant_id: Option<&str>,
+        multi_tenant: bool,
         workspace: &WorkspaceKey,
         idle_session_last_used: impl Fn(&SessionId) -> Option<u64>,
     ) -> Option<(SlotId, SessionId)> {
+        if multi_tenant && tenant_id.is_none() {
+            return None;
+        }
         self.slots
             .values()
             .filter(|s| {
@@ -261,6 +292,7 @@ impl WarmPoolManager {
                     && s.state != SlotState::Draining
                     && &s.harness == harness
                     && s.tier >= min_tier
+                    && s.multi_tenant == multi_tenant
                     && s.tenant_id.as_deref() == tenant_id
                     && &s.workspace == workspace
             })
@@ -384,6 +416,7 @@ mod tests {
             tasks_served: active_sessions as u64,
             dedicated: false,
             tenant_id: Some("tenant-a".into()),
+            multi_tenant: true,
             shared,
             active_sessions: sessions,
             dirty: false,
@@ -423,12 +456,19 @@ mod tests {
         ));
 
         let picked = pool
-            .pick_for_shared(&harness, SandboxTier::Container, Some("tenant-a"), &ws, 8, &SessionId::new("new-s"))
+            .pick_for_shared(&harness, SandboxTier::Container, Some("tenant-a"), true, &ws, 8, &SessionId::new("new-s"))
             .expect("shared slot picked");
         assert_eq!(
             picked,
             SlotId::new("slot-c-packed"),
             "MostAllocated + lowest matching tier must pick the packed Container slot over MicroVm or empty Container"
+        );
+        // Multi-tenant shared slot with None tenant_id is rejected.
+        let mut anon = slot_record("slot-anon", SandboxTier::Container, Arc::clone(&provider), dir.path(), true, 0, 5);
+        anon.tenant_id = None;
+        pool.insert(anon);
+        assert!(
+            pool.pick_for_shared(&harness, SandboxTier::Container, None, true, &ws, 8, &SessionId::new("x")).is_none()
         );
     }
 
@@ -445,8 +485,13 @@ mod tests {
         pool.insert(slot_record("slot-vm", SandboxTier::MicroVm, Arc::clone(&provider), dir.path(), false, 0, 10));
         pool.insert(slot_record("slot-c", SandboxTier::Container, Arc::clone(&provider), dir.path(), false, 0, 20));
 
-        let pick =
-            pool.pick_for_fresh(&harness, SandboxTier::Container, &ws, "prompt", &kv).expect("fresh slot picked");
+        // Cross-tenant multi-tenant request must not reuse tenant-a's exclusive warm slot.
+        assert!(
+            pool.pick_for_fresh(&harness, SandboxTier::Container, Some("tenant-b"), true, &ws, "prompt", &kv).is_none()
+        );
+        let pick = pool
+            .pick_for_fresh(&harness, SandboxTier::Container, Some("tenant-a"), true, &ws, "prompt", &kv)
+            .expect("fresh slot picked");
         assert_eq!(pick.slot_id, SlotId::new("slot-c"), "lowest matching tier (Container) beats MicroVm");
     }
 }

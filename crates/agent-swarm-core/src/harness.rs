@@ -57,6 +57,7 @@ impl FromStr for HarnessKind {
             "goose" => Ok(HarnessKind::Goose),
             _ => {
                 if let Some(name) = trimmed.strip_prefix("custom:") {
+                    let name = name.trim();
                     if name.is_empty() {
                         return Err("custom harness name must not be empty".into());
                     }

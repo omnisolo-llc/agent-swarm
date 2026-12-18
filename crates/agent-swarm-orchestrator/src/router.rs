@@ -91,19 +91,54 @@ impl SessionPolicyRouter {
                 }
                 SessionLookup::Missing => match on_missing {
                     OnMissing::Fail => Err(SwarmError::SessionNotFound(session_id.clone())),
-                    OnMissing::StartFresh => Ok(Self::route_for_mode(
-                        req,
-                        session_id.clone(),
-                        true,
-                        WorkspaceIsolation::CleanScratch,
-                        req.capsule.clone(),
-                    )),
+                    OnMissing::StartFresh => {
+                        if let Some(presented) = expected_fence {
+                            let known = req
+                                .capsule
+                                .as_ref()
+                                .map(|c| c.fence)
+                                .or_else(|| stored_capsule(session_id).map(|c| c.fence));
+                            match known {
+                                Some(current) if current != *presented => {
+                                    return Err(SwarmError::StaleFence {
+                                        session: session_id.clone(),
+                                        presented: *presented,
+                                        current,
+                                    });
+                                }
+                                None => {
+                                    return Err(SwarmError::StaleFence {
+                                        session: session_id.clone(),
+                                        presented: *presented,
+                                        current: FenceToken::ZERO,
+                                    });
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                        Ok(Self::route_for_mode(
+                            req,
+                            session_id.clone(),
+                            true,
+                            WorkspaceIsolation::CleanScratch,
+                            req.capsule.clone(),
+                        ))
+                    }
                     OnMissing::ImportCapsuleToFresh => {
                         let capsule = req
                             .capsule
                             .clone()
                             .or_else(|| stored_capsule(session_id))
                             .ok_or_else(|| SwarmError::SessionNotFound(session_id.clone()))?;
+                        if let Some(presented) = expected_fence {
+                            if *presented != capsule.fence {
+                                return Err(SwarmError::StaleFence {
+                                    session: session_id.clone(),
+                                    presented: *presented,
+                                    current: capsule.fence,
+                                });
+                            }
+                        }
                         Ok(Self::route_for_mode(
                             req,
                             session_id.clone(),

@@ -120,7 +120,7 @@ struct WireThreadMessageFrame<'a> {
     payload: &'a RoomWsPostMessage,
 }
 
-fn redact_ticket_text(input: &str) -> String {
+pub(crate) fn redact_ticket_text(input: &str) -> String {
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
@@ -193,6 +193,31 @@ fn contains_forbidden_percent_encoding(raw: &str) -> bool {
     false
 }
 
+fn decode_percent_segment_strict(raw: &str) -> Result<String, RoomError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(RoomError::InvalidConfig("ws_path contains incomplete percent-encoding".to_owned()));
+            }
+            let Some(hi) = (bytes[i + 1] as char).to_digit(16) else {
+                return Err(RoomError::InvalidConfig("ws_path contains invalid percent-encoding".to_owned()));
+            };
+            let Some(lo) = (bytes[i + 2] as char).to_digit(16) else {
+                return Err(RoomError::InvalidConfig("ws_path contains invalid percent-encoding".to_owned()));
+            };
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| RoomError::InvalidConfig("ws_path room_id is not valid UTF-8".to_owned()))
+}
+
 /// Validate a minted `ws_path` (e.g. `/v1/rooms/:roomId/ws?ticket=...`).
 pub fn validate_ws_path(ws_path: &str) -> Result<String, RoomError> {
     if ws_path.bytes().any(|b| b.is_ascii_control()) || ws_path.chars().any(char::is_whitespace) {
@@ -221,12 +246,14 @@ pub fn validate_ws_path(ws_path: &str) -> Result<String, RoomError> {
         || !raw_segs[0].is_empty()
         || raw_segs[1] != "v1"
         || raw_segs[2] != "rooms"
-        || raw_segs[3].is_empty()
-        || raw_segs[3] == "."
-        || raw_segs[3] == ".."
         || raw_segs[4] != "ws"
     {
         return Err(RoomError::InvalidConfig("ws_path must match /v1/rooms/<room_id>/ws".to_owned()));
+    }
+    let decoded_room = decode_percent_segment_strict(raw_segs[3])?;
+    let validated_room = validate_segment(&decoded_room, "room_id")?;
+    if validated_room != decoded_room {
+        return Err(RoomError::InvalidConfig("ws_path room_id must not contain surrounding whitespace".to_owned()));
     }
     if raw_query.contains('&') {
         return Err(RoomError::InvalidConfig(
@@ -402,8 +429,24 @@ impl RoomWsClient {
             .await
             .map_err(|_| RoomError::Http("timed out waiting for room.connected".to_owned()))??;
 
+        let expected_room_id = match &config.target {
+            RoomWsTarget::Ticket { room_id, .. } => room_id.trim().to_owned(),
+            RoomWsTarget::WsPath(p) => {
+                let path_only = p.split_once('?').map_or(p.as_str(), |(l, _)| l);
+                path_only.split('/').nth(3).unwrap_or_default().to_owned()
+            }
+        };
         let connected = match connected_event {
             Some(RoomWsEvent::RoomConnected { room_id, tenant_id, agent_id, open_threads }) => {
+                if !expected_room_id.is_empty() && room_id != expected_room_id {
+                    return Err(RoomError::Api {
+                        status: 502,
+                        code: "room_id_mismatch".to_owned(),
+                        message: format!(
+                            "websocket connected to unexpected room `{room_id}` (expected `{expected_room_id}`)"
+                        ),
+                    });
+                }
                 RoomConnectedInfo { room_id, tenant_id, agent_id, open_threads }
             }
             Some(RoomWsEvent::Error { status, code, message, .. }) => {
@@ -549,6 +592,7 @@ impl RoomWsClient {
             };
             writer.send(msg).await.map_err(|err| {
                 self.closed.store(true, Ordering::SeqCst);
+                let _ = guard.take();
                 map_ws_transport_error(&err)
             })
         })
@@ -557,6 +601,9 @@ impl RoomWsClient {
             Ok(res) => res,
             Err(_) => {
                 self.closed.store(true, Ordering::SeqCst);
+                if let Ok(mut guard) = self.writer.try_lock() {
+                    let _ = guard.take();
+                }
                 Err(RoomError::Http("timed out sending WebSocket frame".to_owned()))
             }
         }
@@ -564,16 +611,16 @@ impl RoomWsClient {
 
     /// Gracefully send a WebSocket close frame and close the underlying stream.
     pub async fn close(&self) -> Result<(), RoomError> {
-        if self.closed.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
+        let already_closed = self.closed.swap(true, Ordering::SeqCst);
         let close_timeout = self.close_timeout;
         let _ = tokio::time::timeout(close_timeout, async {
             let mut guard = self.writer.lock().await;
             if let Some(mut writer) = guard.take() {
-                let close_frame = CloseFrame { code: CloseCode::Normal, reason: "client_disconnect".into() };
-                let _ = writer.send(Message::Close(Some(close_frame))).await;
-                let _ = writer.close().await;
+                if !already_closed {
+                    let close_frame = CloseFrame { code: CloseCode::Normal, reason: "client_disconnect".into() };
+                    let _ = writer.send(Message::Close(Some(close_frame))).await;
+                    let _ = writer.close().await;
+                }
             }
         })
         .await;
@@ -583,9 +630,7 @@ impl RoomWsClient {
 
 impl Drop for RoomWsClient {
     fn drop(&mut self) {
-        if self.closed.swap(true, Ordering::SeqCst) {
-            return;
-        }
+        let already_closed = self.closed.swap(true, Ordering::SeqCst);
         let writer = Arc::clone(&self.writer);
         let close_timeout = self.close_timeout;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -593,9 +638,11 @@ impl Drop for RoomWsClient {
                 let _ = tokio::time::timeout(close_timeout, async move {
                     let mut guard = writer.lock().await;
                     if let Some(mut sink) = guard.take() {
-                        let close_frame = CloseFrame { code: CloseCode::Normal, reason: "client_dropped".into() };
-                        let _ = sink.send(Message::Close(Some(close_frame))).await;
-                        let _ = sink.close().await;
+                        if !already_closed {
+                            let close_frame = CloseFrame { code: CloseCode::Normal, reason: "client_dropped".into() };
+                            let _ = sink.send(Message::Close(Some(close_frame))).await;
+                            let _ = sink.close().await;
+                        }
                     }
                 })
                 .await;
@@ -614,8 +661,30 @@ impl AgentRoomClient {
         req: &WsTicketRequest,
         read_only: bool,
     ) -> Result<RoomWsClient, RoomError> {
-        let ticket_resp = self.mint_ws_ticket(room_id, req).await?;
+        let expected_room = validate_segment(room_id, "room_id")?;
+        let ticket_resp = self.mint_ws_ticket(&expected_room, req).await?;
+        let validated_path = validate_ws_path(&ticket_resp.ws_path)?;
+        let path_only = validated_path.split_once('?').map_or(validated_path.as_str(), |(l, _)| l);
+        let raw_minted_room = path_only.split('/').nth(3).unwrap_or_default();
+        let minted_room = decode_percent_segment_strict(raw_minted_room)?;
+        if minted_room != expected_room {
+            return Err(RoomError::Api {
+                status: 502,
+                code: "room_id_mismatch".to_owned(),
+                message: format!("minted ws_path targets room `{minted_room}` (expected `{expected_room}`)"),
+            });
+        }
         let config = RoomWsConfig::from_ticket_response(self.base_url(), &ticket_resp).with_read_only(read_only);
-        RoomWsClient::connect(config).await
+        let client = RoomWsClient::connect(config).await?;
+        if client.connected_info().room_id != expected_room {
+            let actual = client.connected_info().room_id.clone();
+            let _ = client.close().await;
+            return Err(RoomError::Api {
+                status: 502,
+                code: "room_id_mismatch".to_owned(),
+                message: format!("websocket connected to room `{actual}` (expected `{expected_room}`)"),
+            });
+        }
+        Ok(client)
     }
 }

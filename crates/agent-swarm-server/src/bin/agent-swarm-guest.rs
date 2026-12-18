@@ -29,6 +29,7 @@ const BASE_ALLOWLIST: &[&str] = &[
     "http_proxy",
     "https_proxy",
     "all_proxy",
+    "no_proxy",
     "SWARM_EGRESS_REQUIRE_PROXY",
     "SWARM_EGRESS_PROXY",
     "SWARM_EGRESS_BLOCKED_DOMAINS",
@@ -45,9 +46,28 @@ fn usage() -> ! {
 }
 
 fn writable(dir: Option<String>) -> bool {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     let Some(dir) = dir else { return false };
-    let probe = std::path::Path::new(&dir).join(format!(".agent-swarm-probe-{}", std::process::id()));
-    let ok = std::fs::write(&probe, b"ok").is_ok();
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+        ^ u128::from(std::process::id()).rotate_left(32);
+    let mut rand_buf = [0u8; 8];
+    if let Ok(mut urandom) = std::fs::File::open("/dev/urandom") {
+        let _ = std::io::Read::read_exact(&mut urandom, &mut rand_buf);
+    }
+    let rand_u64 = u64::from_le_bytes(rand_buf);
+    let probe =
+        std::path::Path::new(&dir).join(format!(".agent-swarm-probe-{}-{nonce:x}-{rand_u64:016x}", std::process::id()));
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&probe);
+    let ok = match opened {
+        Ok(mut f) => f.write_all(b"ok").is_ok(),
+        Err(_) => return false,
+    };
     let _ = std::fs::remove_file(&probe);
     ok
 }
@@ -97,20 +117,33 @@ fn exec(args: &[String]) -> i32 {
         libc::umask(0o077);
     }
     let no_core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    // SAFETY: `no_core` is a valid, initialised rlimit; failure is non-fatal.
-    unsafe {
-        libc::setrlimit(libc::RLIMIT_CORE, &raw const no_core);
+    // SAFETY: `no_core` is a valid, initialised rlimit.
+    let rlimit_rc = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const no_core) };
+    if rlimit_rc != 0 {
+        eprintln!("agent-swarm-guest: warning: setrlimit(RLIMIT_CORE, 0) failed: {}", std::io::Error::last_os_error());
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: `getppid` is async-signal-safe and has no preconditions.
+    let orig_ppid = unsafe { libc::getppid() };
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `prctl` and `getppid` have no aliasing/memory preconditions.
+        // Note: `CommandExt::exec` replaces the current process in place without
+        // forking, so set PR_SET_PDEATHSIG and verify `getppid() == orig_ppid`
+        // directly before `exec`.
+        let rc = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+        if rc != 0 {
+            eprintln!("agent-swarm-guest: prctl(PR_SET_PDEATHSIG) failed: {}", std::io::Error::last_os_error());
+            return 126;
+        }
+        let cur_ppid = unsafe { libc::getppid() };
+        if cur_ppid != orig_ppid {
+            eprintln!("agent-swarm-guest: parent exited before exec (ppid {orig_ppid} -> {cur_ppid})");
+            return 126;
+        }
     }
     let mut cmd = Command::new(program);
     cmd.args(rest).env_clear().envs(&env);
-    #[cfg(target_os = "linux")]
-    // SAFETY: the pre_exec closure only calls the async-signal-safe `prctl`.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            Ok(())
-        });
-    }
     let err = cmd.exec();
     eprintln!("agent-swarm-guest: exec `{program}` failed: {err}");
     127

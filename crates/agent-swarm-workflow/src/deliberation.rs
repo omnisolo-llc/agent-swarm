@@ -29,6 +29,8 @@ pub enum DeliberationPhase {
     Execute,
     /// All queued work finished successfully.
     Completed,
+    /// One or more queued tasks failed permanently during execution.
+    Failed,
     /// Rejected by a critic or after exhausting revision rounds.
     Rejected,
     /// The time budget elapsed before execution started.
@@ -38,7 +40,7 @@ pub enum DeliberationPhase {
 impl DeliberationPhase {
     /// Whether no further transition is possible.
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Rejected | Self::TimedOut)
+        matches!(self, Self::Completed | Self::Failed | Self::Rejected | Self::TimedOut)
     }
 
     fn can_transition_to(self, to: Self) -> bool {
@@ -49,7 +51,7 @@ impl DeliberationPhase {
                 | (Critique, Revise | Approved | Rejected | TimedOut)
                 | (Revise, Critique | Rejected | TimedOut)
                 | (Approved, Execute | TimedOut)
-                | (Execute, Completed)
+                | (Execute, Completed | Failed)
         )
     }
 }
@@ -179,12 +181,15 @@ impl Deliberation {
         self.approvals.len()
     }
 
+    fn normalize_family(family: Option<&str>) -> Option<String> {
+        family.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase)
+    }
+
     fn transition(&mut self, to: DeliberationPhase, actor: &str, reason: &str, now_ms: i64) -> Result<()> {
         let from = self.phase;
         if !from.can_transition_to(to) {
             return Err(WorkflowError::InvalidPhase { action: "transition", phase: format!("{from:?}") });
         }
-        self.phase = to;
         self.mesh.publish(MeshEvent::new(
             TOPIC_DELIBERATION,
             actor,
@@ -194,7 +199,9 @@ impl Deliberation {
                 "turn_count": self.history.len(),
             }),
             now_ms,
-        ))
+        ))?;
+        self.phase = to;
+        Ok(())
     }
 
     /// Enforces the time budget and the expected phase before any action.
@@ -242,15 +249,20 @@ impl Deliberation {
     ) -> Result<()> {
         self.guard("propose", &[DeliberationPhase::Propose], now_ms)?;
         plan.validate()?;
-        if self.config.require_cross_family_critic && model_family.is_none() {
+        let normalized_family = Self::normalize_family(model_family);
+        if self.config.require_cross_family_critic && normalized_family.is_none() {
             return Err(WorkflowError::PolicyViolation(
                 "proposer model family is required when cross-family critics are enforced".into(),
             ));
         }
-        self.record(agent_id, model_family, TurnKind::Proposal, rationale, now_ms);
-        self.proposer = Some((agent_id.to_owned(), model_family.map(str::to_owned)));
+        self.record(agent_id, normalized_family.as_deref(), TurnKind::Proposal, rationale, now_ms);
+        if let Err(err) = self.transition(DeliberationPhase::Critique, agent_id, "plan proposed", now_ms) {
+            self.history.pop();
+            return Err(err);
+        }
+        self.proposer = Some((agent_id.to_owned(), normalized_family));
         self.plan = Some(plan);
-        self.transition(DeliberationPhase::Critique, agent_id, "plan proposed", now_ms)
+        Ok(())
     }
 
     /// Records a critique; may move to `Approved`, `Revise` or `Rejected`.
@@ -267,8 +279,9 @@ impl Deliberation {
         if agent_id == proposer_id {
             return Err(WorkflowError::PolicyViolation("the proposer cannot critique its own plan".into()));
         }
+        let normalized_family = Self::normalize_family(model_family);
         if self.config.require_cross_family_critic
-            && (model_family.is_none() || model_family == proposer_family.as_deref())
+            && (normalized_family.is_none() || normalized_family == proposer_family)
         {
             return Err(WorkflowError::PolicyViolation(format!(
                 "critic {agent_id} must come from a different model family than the proposer"
@@ -277,30 +290,48 @@ impl Deliberation {
         if verdict == CritiqueVerdict::Approve && self.approvals.contains(agent_id) {
             return Err(WorkflowError::PolicyViolation(format!("critic {agent_id} already approved this revision")));
         }
-        self.record(agent_id, model_family, TurnKind::Critique(verdict), comments, now_ms);
+        self.record(agent_id, normalized_family.as_deref(), TurnKind::Critique(verdict), comments, now_ms);
         match verdict {
             CritiqueVerdict::Approve => {
-                self.approvals.insert(agent_id.to_owned());
-                if self.approvals.len() >= self.config.min_approvals {
-                    self.transition(DeliberationPhase::Approved, agent_id, "approval quorum reached", now_ms)?;
+                if self.approvals.len() + 1 >= self.config.min_approvals {
+                    if let Err(err) =
+                        self.transition(DeliberationPhase::Approved, agent_id, "approval quorum reached", now_ms)
+                    {
+                        self.history.pop();
+                        return Err(err);
+                    }
                 }
+                self.approvals.insert(agent_id.to_owned());
                 Ok(())
             }
             CritiqueVerdict::Reject => {
-                self.transition(DeliberationPhase::Rejected, agent_id, "critic rejected the plan", now_ms)
+                if let Err(err) =
+                    self.transition(DeliberationPhase::Rejected, agent_id, "critic rejected the plan", now_ms)
+                {
+                    self.history.pop();
+                    return Err(err);
+                }
+                Ok(())
             }
             CritiqueVerdict::RequestChanges => {
-                self.revisions_requested += 1;
-                if self.revisions_requested > self.config.max_revision_rounds {
-                    return self.transition(
-                        DeliberationPhase::Rejected,
-                        agent_id,
-                        "max revision rounds exhausted",
-                        now_ms,
-                    );
+                let next_revisions = self.revisions_requested + 1;
+                if next_revisions > self.config.max_revision_rounds {
+                    if let Err(err) =
+                        self.transition(DeliberationPhase::Rejected, agent_id, "max revision rounds exhausted", now_ms)
+                    {
+                        self.history.pop();
+                        return Err(err);
+                    }
+                    self.revisions_requested = next_revisions;
+                    return Ok(());
                 }
+                if let Err(err) = self.transition(DeliberationPhase::Revise, agent_id, "changes requested", now_ms) {
+                    self.history.pop();
+                    return Err(err);
+                }
+                self.revisions_requested = next_revisions;
                 self.approvals.clear();
-                self.transition(DeliberationPhase::Revise, agent_id, "changes requested", now_ms)
+                Ok(())
             }
         }
     }
@@ -314,8 +345,12 @@ impl Deliberation {
         }
         plan.validate()?;
         self.record(agent_id, family.as_deref(), TurnKind::Revision, notes, now_ms);
+        if let Err(err) = self.transition(DeliberationPhase::Critique, agent_id, "plan revised", now_ms) {
+            self.history.pop();
+            return Err(err);
+        }
         self.plan = Some(plan);
-        self.transition(DeliberationPhase::Critique, agent_id, "plan revised", now_ms)
+        Ok(())
     }
 
     /// `Approved -> Execute`: atomically materializes the approved plan into `store`.
@@ -326,7 +361,11 @@ impl Deliberation {
             self.plan.as_ref().ok_or_else(|| WorkflowError::InvalidArgument("approved session has no plan".into()))?;
         store.enqueue_plan(plan, now_ms)?;
         self.record("system", None, TurnKind::Execution, "plan materialized", now_ms);
-        self.transition(DeliberationPhase::Execute, "system", "plan enqueued", now_ms)
+        if let Err(err) = self.transition(DeliberationPhase::Execute, "system", "plan enqueued", now_ms) {
+            self.history.pop();
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// `Execute -> Completed`, once every task in the queue completed successfully.
@@ -341,6 +380,31 @@ impl Deliberation {
             )));
         }
         self.record("system", None, TurnKind::Completion, "all tasks completed", now_ms);
-        self.transition(DeliberationPhase::Completed, "system", "plan completed", now_ms)
+        if let Err(err) = self.transition(DeliberationPhase::Completed, "system", "plan completed", now_ms) {
+            self.history.pop();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// `Execute -> Failed`, when the materialized plan has finished without succeeding
+    /// (at least one failed/cancelled task and no pending/in-progress tasks).
+    pub fn fail(&mut self, store: &dyn TaskQueueStore, reason: &str, now_ms: i64) -> Result<()> {
+        self.guard("fail", &[DeliberationPhase::Execute], now_ms)?;
+        let plan_id = self.plan.as_ref().map(|p| p.plan_id().to_owned()).unwrap_or_default();
+        let progress = store.plan_progress(&plan_id)?;
+        if !progress.is_finished() || progress.is_success() {
+            return Err(WorkflowError::InvalidArgument(format!(
+                "plan {plan_id} has not failed (completed={}/{}, failed={}, cancelled={})",
+                progress.completed, progress.total, progress.failed, progress.cancelled
+            )));
+        }
+        let msg = if reason.trim().is_empty() { "plan execution failed" } else { reason.trim() };
+        self.record("system", None, TurnKind::Completion, msg, now_ms);
+        if let Err(err) = self.transition(DeliberationPhase::Failed, "system", msg, now_ms) {
+            self.history.pop();
+            return Err(err);
+        }
+        Ok(())
     }
 }

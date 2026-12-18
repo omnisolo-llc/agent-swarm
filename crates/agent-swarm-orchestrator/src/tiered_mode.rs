@@ -255,13 +255,64 @@ impl TieredTaskDispatcher {
         self.inner.read().config.clone()
     }
 
-    /// Replace or refresh live quota buckets and sync reset metadata into the scheduler.
-    pub fn update_buckets(&self, buckets: Vec<PlanQuotaBucket>) {
+    /// Validate and replace live quota buckets (max 256, unique case-insensitive
+    /// `(plan_id, bucket_id)`, finite `remaining_pct` in `0.0..=100.0`, finite
+    /// `cost_multiplier > 0.0`).
+    pub fn try_update_buckets(&self, buckets: Vec<PlanQuotaBucket>) -> agent_swarm_core::Result<()> {
+        const MAX_BUCKETS: usize = 256;
+        if buckets.len() > MAX_BUCKETS {
+            return Err(agent_swarm_core::SwarmError::InvalidRequest(format!(
+                "quota bucket count {} exceeds maximum of {MAX_BUCKETS}",
+                buckets.len()
+            )));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(buckets.len());
+        for b in &buckets {
+            if b.plan_id.trim().is_empty() || b.bucket_id.trim().is_empty() || b.models.is_empty() {
+                return Err(agent_swarm_core::SwarmError::InvalidRequest(
+                    "quota bucket plan_id, bucket_id, and models must be non-empty".into(),
+                ));
+            }
+            if !b.remaining_pct.is_finite() || !(0.0..=100.0).contains(&b.remaining_pct) {
+                return Err(agent_swarm_core::SwarmError::InvalidRequest(format!(
+                    "quota bucket {}:{} remaining_pct must be finite in 0.0..=100.0",
+                    b.plan_id, b.bucket_id
+                )));
+            }
+            if !b.cost_multiplier.is_finite() || b.cost_multiplier <= 0.0 {
+                return Err(agent_swarm_core::SwarmError::InvalidRequest(format!(
+                    "quota bucket {}:{} cost_multiplier must be finite and > 0.0",
+                    b.plan_id, b.bucket_id
+                )));
+            }
+            let key = (b.plan_id.to_ascii_lowercase(), b.bucket_id.to_ascii_lowercase());
+            if !seen.insert(key) {
+                return Err(agent_swarm_core::SwarmError::InvalidRequest(format!(
+                    "duplicate quota bucket {}:{}",
+                    b.plan_id, b.bucket_id
+                )));
+            }
+        }
         let mut g = self.inner.write();
-        g.buckets = buckets;
-        let snapshot = g.buckets.clone();
-        let catalog = g.catalog.clone();
-        g.scheduler.sync_buckets(&snapshot, &catalog);
+        let st = &mut *g;
+        st.buckets = buckets;
+        st.scheduler.sync_buckets(&st.buckets, &st.catalog);
+        Ok(())
+    }
+
+    /// Replace or refresh live quota buckets (clamping non-finite values) and sync reset metadata into the scheduler.
+    pub fn update_buckets(&self, mut buckets: Vec<PlanQuotaBucket>) {
+        buckets.truncate(256);
+        for b in &mut buckets {
+            b.remaining_pct = if b.remaining_pct.is_finite() { b.remaining_pct.clamp(0.0, 100.0) } else { 0.0 };
+            if !b.cost_multiplier.is_finite() || b.cost_multiplier <= 0.0 {
+                b.cost_multiplier = 1.0;
+            }
+        }
+        let mut g = self.inner.write();
+        let st = &mut *g;
+        st.buckets = buckets;
+        st.scheduler.sync_buckets(&st.buckets, &st.catalog);
     }
 
     /// Update a single bucket's remaining percentage and optional reset timestamp.
@@ -272,10 +323,12 @@ impl TieredTaskDispatcher {
         remaining_pct: f64,
         reset_at_epoch_ms: Option<u64>,
     ) {
+        let clamped_pct = if remaining_pct.is_finite() { remaining_pct.clamp(0.0, 100.0) } else { 0.0 };
         let mut g = self.inner.write();
-        for b in &mut g.buckets {
+        let st = &mut *g;
+        for b in &mut st.buckets {
             if b.plan_id.eq_ignore_ascii_case(plan_id) && b.bucket_id.eq_ignore_ascii_case(bucket_id) {
-                b.remaining_pct = remaining_pct.clamp(0.0, 100.0);
+                b.remaining_pct = clamped_pct;
                 if let Some(ts) = reset_at_epoch_ms {
                     b.reset_at_epoch_ms = Some(ts);
                 }
@@ -284,9 +337,7 @@ impl TieredTaskDispatcher {
                 }
             }
         }
-        let snapshot = g.buckets.clone();
-        let catalog = g.catalog.clone();
-        g.scheduler.sync_buckets(&snapshot, &catalog);
+        st.scheduler.sync_buckets(&st.buckets, &st.catalog);
     }
 
     /// Select the best model & bucket for an explicit [`ModelTier`].
@@ -332,6 +383,35 @@ impl TieredTaskDispatcher {
     #[must_use]
     pub fn plan_workflow(&self, executor_count: usize, now_ms: u64) -> OrchestratorPipelinePlan {
         let g = self.inner.read();
+        if !g.config.enabled {
+            let utilization =
+                compute_plan_utilization(&g.catalog, &g.buckets, now_ms, g.config.pre_reset_burst_window_ms);
+            let disabled_decision = TierSelectionDecision::AllExhausted {
+                earliest_reset_at_epoch_ms: None,
+                exhausted_buckets: Vec::new(),
+                recommended_retry_after_ms: 0,
+            };
+            return OrchestratorPipelinePlan {
+                planner: StageAssignment {
+                    stage_name: "plan".into(),
+                    role: WorkflowRole::Planner,
+                    decision: disabled_decision.clone(),
+                },
+                executors: (0..executor_count.max(1))
+                    .map(|idx| StageAssignment {
+                        stage_name: format!("execute-{}", idx + 1),
+                        role: WorkflowRole::Executor,
+                        decision: disabled_decision.clone(),
+                    })
+                    .collect(),
+                reviewer: StageAssignment {
+                    stage_name: "review".into(),
+                    role: WorkflowRole::Reviewer,
+                    decision: disabled_decision,
+                },
+                utilization,
+            };
+        }
         let planner_policy = g.config.policy_for_role(WorkflowRole::Planner, None);
         let planner_decision = select_tiered_model(&g.catalog, &g.buckets, &planner_policy, now_ms);
 
@@ -348,7 +428,9 @@ impl TieredTaskDispatcher {
                 }
                 // Reserve concurrency on the simulated working view so parallel executors respect max_concurrent.
                 for b in &mut working_buckets {
-                    if b.plan_id == primary.plan_id && b.bucket_id == primary.bucket_id {
+                    if b.plan_id.eq_ignore_ascii_case(&primary.plan_id)
+                        && b.bucket_id.eq_ignore_ascii_case(&primary.bucket_id)
+                    {
                         b.active_sessions = b.active_sessions.saturating_add(1);
                     }
                 }
@@ -399,23 +481,26 @@ impl TieredTaskDispatcher {
             parsed_frame.map(|f| f.reason).unwrap_or_else(|| raw_error_text.trim().chars().take(200).collect());
 
         let mut g = self.inner.write();
+        let st = &mut *g;
+        let max_reset = now_ms.saturating_add(agent_swarm_quota::MAX_HORIZON_MS);
         let effective_reset = reset_at
             .filter(|&ts| ts > now_ms)
-            .unwrap_or_else(|| now_ms.saturating_add(g.config.reset_scheduler.fallback_reset_backoff_ms));
+            .unwrap_or_else(|| now_ms.saturating_add(st.config.reset_scheduler.fallback_reset_backoff_ms))
+            .min(max_reset);
 
-        for b in &mut g.buckets {
-            if b.plan_id == failed_candidate.plan_id && b.bucket_id == failed_candidate.bucket_id {
+        for b in &mut st.buckets {
+            if b.plan_id.eq_ignore_ascii_case(&failed_candidate.plan_id)
+                && b.bucket_id.eq_ignore_ascii_case(&failed_candidate.bucket_id)
+            {
                 b.remaining_pct = 0.0;
                 b.cooldown_until_epoch_ms = Some(effective_reset);
                 b.reset_at_epoch_ms = Some(effective_reset);
             }
         }
 
-        let policy = g.config.policy_for_role(role, None);
-        let catalog = g.catalog.clone();
-        let buckets_snap = g.buckets.clone();
+        let policy = st.config.policy_for_role(role, None);
         let task_id = task_id.into();
-        g.scheduler.handle_exhaustion(
+        st.scheduler.handle_exhaustion(
             &ExhaustionEvent {
                 task_id: &task_id,
                 exhausted_plan_id: &failed_candidate.plan_id,
@@ -423,8 +508,8 @@ impl TieredTaskDispatcher {
                 reset_at_epoch_ms: Some(effective_reset),
                 reason: &reason,
             },
-            &catalog,
-            &buckets_snap,
+            &st.catalog,
+            &st.buckets,
             &policy,
             now_ms,
         )
@@ -472,13 +557,18 @@ impl TieredTaskDispatcher {
         &self,
         plan_id: &str,
         bucket_id: &str,
-        evaluation: ProbeEvaluation,
+        mut evaluation: ProbeEvaluation,
         now_ms: u64,
     ) -> Vec<ScheduledQuotaAction> {
+        let max_retry = now_ms.saturating_add(agent_swarm_quota::MAX_HORIZON_MS);
+        if let ProbeEvaluation::StillExhausted { ref mut next_retry_at_epoch_ms, .. } = evaluation {
+            *next_retry_at_epoch_ms = (*next_retry_at_epoch_ms).min(max_retry);
+        }
         let mut g = self.inner.write();
+        let st = &mut *g;
         match &evaluation {
             ProbeEvaluation::QuotaAvailable => {
-                for b in &mut g.buckets {
+                for b in &mut st.buckets {
                     if b.plan_id.eq_ignore_ascii_case(plan_id) && b.bucket_id.eq_ignore_ascii_case(bucket_id) {
                         b.remaining_pct = 100.0;
                         b.cooldown_until_epoch_ms = None;
@@ -489,7 +579,7 @@ impl TieredTaskDispatcher {
                 }
             }
             ProbeEvaluation::StillExhausted { next_retry_at_epoch_ms, .. } => {
-                for b in &mut g.buckets {
+                for b in &mut st.buckets {
                     if b.plan_id.eq_ignore_ascii_case(plan_id) && b.bucket_id.eq_ignore_ascii_case(bucket_id) {
                         b.remaining_pct = 0.0;
                         b.cooldown_until_epoch_ms = Some(*next_retry_at_epoch_ms);
@@ -499,7 +589,7 @@ impl TieredTaskDispatcher {
             }
             ProbeEvaluation::TransientProbeError { .. } => {}
         }
-        g.scheduler.apply_probe_result(plan_id, bucket_id, evaluation, now_ms)
+        st.scheduler.apply_probe_result(plan_id, bucket_id, evaluation, now_ms)
     }
 
     /// Record that a reset-time prewarm ping succeeded.

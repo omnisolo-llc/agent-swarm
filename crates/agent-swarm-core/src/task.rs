@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+/// Maximum number of fallback harnesses accepted on a [`TaskRequest`].
+pub const MAX_FALLBACK_HARNESSES: usize = 16;
+
 /// Who pays for model usage. Budgets are tracked per payer mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -241,9 +244,12 @@ impl TaskRequest {
 
     /// Ordered harness chain: preferred first, then de-duplicated fallbacks.
     pub fn harness_chain(&self) -> Vec<HarnessKind> {
-        let mut chain = vec![self.harness.clone()];
+        let mut seen = std::collections::HashSet::with_capacity(self.fallback_harnesses.len().min(64) + 1);
+        seen.insert(&self.harness);
+        let mut chain = Vec::with_capacity(self.fallback_harnesses.len().min(64) + 1);
+        chain.push(self.harness.clone());
         for h in &self.fallback_harnesses {
-            if !chain.contains(h) {
+            if seen.insert(h) {
                 chain.push(h.clone());
             }
         }

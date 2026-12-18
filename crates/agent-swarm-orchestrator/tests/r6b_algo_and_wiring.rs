@@ -283,6 +283,7 @@ async fn recovery_guards_refuse_arena_pool_and_tiered_scheduler_plus_warmer_work
             min_warm: 1,
             max_slots: 2,
         }],
+        arena_auth_slots: std::collections::BTreeSet::from(["slot-1".to_owned()]),
         ..OrchestratorConfig::default()
     };
     let orch = SwarmOrchestrator::builder()
@@ -304,12 +305,12 @@ async fn recovery_guards_refuse_arena_pool_and_tiered_scheduler_plus_warmer_work
         .unwrap();
     assert_eq!(first.auth_slot.as_deref(), Some("slot-1"));
 
-    // Cooldown slot-1, then try reuse with `arena_pool=true` metadata -> must refuse failover.
+    // Cooldown slot-1, then try reuse (even with spoofed `arena_pool=false` metadata) -> must refuse failover.
     let now = agent_swarm_core::now_ms();
     pool.mark_exhausted("slot-1", &QuotaFrame::from_delay(60_000, now, "cooldown"), now);
     let mut blocked_req =
         TaskRequest::new(worker_kind(), "continue").with_policy(SessionPolicy::reuse(first.session_id.clone()));
-    blocked_req.metadata.insert("arena_pool".into(), "true".into());
+    blocked_req.metadata.insert("arena_pool".into(), "false".into());
     let err = orch.run(blocked_req).await.unwrap_err();
     assert_eq!(err.code, "RESOURCE_EXHAUSTED", "unexpected err: {err:?}");
     let slot2 = orch.quota_status().auth_slots.into_iter().find(|s| s.slot_id == "slot-2").unwrap();

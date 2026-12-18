@@ -1,15 +1,16 @@
 //! Orchestrator configuration.
 
+use crate::lifecycle::DEFAULT_MIN_RETRY_COOLDOWN_MS;
 use crate::retry::TaskRetryPolicy;
-use agent_swarm_core::{HarnessKind, McpServerSpec, PermissionMode, SandboxTier};
+use agent_swarm_core::{HarnessKind, McpServerSpec, PayerMode, PermissionMode, Result, SandboxTier, SwarmError};
 use agent_swarm_sandbox::{Cidr, TierPolicy};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 
 /// Embedded Sentinel egress proxy settings for [`SwarmOrchestrator`](crate::SwarmOrchestrator).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct OrchestratorSentinelConfig {
     /// Bind an embedded `SentinelProxy`, route sandboxes through `ProxyOnly`,
     /// and substitute surrogate tokens for scoped auth-pool secrets.
@@ -28,7 +29,8 @@ pub struct OrchestratorSentinelConfig {
     pub read_only_hosts: Vec<String>,
     /// Domains blocked by the proxy; `None` uses [`SentinelConfig::default`](agent_swarm_sandbox::SentinelConfig::default) blocked domains.
     pub blocked_domains: Option<Vec<String>>,
-    /// Private CIDRs exempt from private-IP blocking (tests only).
+    /// Private CIDRs exempt from private-IP blocking (tests only; never deserialized from JSON).
+    #[serde(skip_deserializing)]
     pub allow_private_for_tests: Vec<Cidr>,
     /// Mapping of auth-slot env variable name (e.g. `OPENAI_API_KEY`) to
     /// allowed upstream host domain suffixes for surrogate token swapping.
@@ -52,6 +54,7 @@ impl Default for OrchestratorSentinelConfig {
 
 /// Warm pool sizing for one `(harness, tier)` pair.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WarmPoolSpec {
     /// Harness served by the slots.
     pub harness: HarnessKind,
@@ -65,6 +68,7 @@ pub struct WarmPoolSpec {
 
 /// Orchestrator tunables.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct OrchestratorConfig {
     /// Warm pool specs.
     pub warm_pools: Vec<WarmPoolSpec>,
@@ -72,6 +76,9 @@ pub struct OrchestratorConfig {
     pub default_max_slots: usize,
     /// Maximum queued (not yet running) tasks before `QUEUE_FULL`.
     pub queue_capacity: usize,
+    /// Maximum queued tasks permitted simultaneously per tenant (clamped to `1..=queue_capacity`).
+    #[serde(default = "default_max_queue_per_tenant")]
+    pub max_queue_per_tenant: usize,
     /// Maximum concurrently running tasks.
     pub max_concurrent: usize,
     /// Fail-closed tier policy.
@@ -83,10 +90,16 @@ pub struct OrchestratorConfig {
     /// Maximum serialized byte budget of retained replay events per task.
     #[serde(default = "default_max_event_bytes")]
     pub max_event_bytes: usize,
+    /// Global byte budget of retained replay events across finished tasks.
+    #[serde(default = "default_max_total_retained_event_bytes")]
+    pub max_total_retained_event_bytes: usize,
     /// Finished tasks retained for status queries.
     pub finished_task_retention: usize,
     /// Capsules retained for `ImportCapsuleToFresh` recovery.
     pub capsule_retention: usize,
+    /// Maximum approximate byte size of a single stored session capsule.
+    #[serde(default = "default_max_capsule_bytes")]
+    pub max_capsule_bytes: usize,
     /// Default task timeout.
     pub default_task_timeout_ms: u64,
     /// Hard upper bound enforced on caller-supplied `TaskRequest::timeout_ms`.
@@ -94,8 +107,26 @@ pub struct OrchestratorConfig {
     pub max_task_timeout_ms: u64,
     /// Default budget reservation per task (micro-USD) when the task sets none.
     pub default_reservation_micro_usd: u64,
+    /// Minimum reservation per billed task (micro-USD, clamped to at least 1).
+    #[serde(default = "default_min_reservation_micro_usd")]
+    pub min_reservation_micro_usd: u64,
+    /// Operator-configured payer mode applied when no `auth_pool` slot is leased.
+    #[serde(default)]
+    pub default_payer: PayerMode,
+    /// Whether unpooled requests may honor caller-supplied `TaskRequest::payer` (default `false`, fail-closed).
+    #[serde(default)]
+    pub allow_caller_payer: bool,
+    /// Maximum number of distinct unbudgeted `(tenant, payer)` scopes recorded in `UsageLedger`.
+    #[serde(default = "default_max_ledger_scopes")]
+    pub max_ledger_scopes: usize,
     /// Idle sessions older than this are exported + closed by maintenance.
     pub session_idle_ttl_ms: u64,
+    /// Minimum cooldown between automatic session failovers (ms).
+    #[serde(default = "default_min_recovery_cooldown_ms")]
+    pub min_recovery_cooldown_ms: u64,
+    /// Auth slot IDs designated as Arena pools (automatic recovery/failover is refused).
+    #[serde(default)]
+    pub arena_auth_slots: BTreeSet<String>,
     /// Maximum concurrent dedicated sandboxes (`FreshSandbox { teardown_on_complete: false }` / `PerSessionMicroVm`).
     #[serde(default = "default_max_dedicated_sandboxes")]
     pub max_dedicated_sandboxes: usize,
@@ -152,6 +183,30 @@ fn default_max_event_bytes() -> usize {
     4 * 1024 * 1024
 }
 
+fn default_max_total_retained_event_bytes() -> usize {
+    64 * 1024 * 1024
+}
+
+fn default_max_capsule_bytes() -> usize {
+    512 * 1024
+}
+
+fn default_max_queue_per_tenant() -> usize {
+    64
+}
+
+fn default_min_reservation_micro_usd() -> u64 {
+    1
+}
+
+fn default_max_ledger_scopes() -> usize {
+    1024
+}
+
+fn default_min_recovery_cooldown_ms() -> u64 {
+    DEFAULT_MIN_RETRY_COOLDOWN_MS
+}
+
 fn default_max_task_timeout_ms() -> u64 {
     60 * 60 * 1000
 }
@@ -166,17 +221,26 @@ impl Default for OrchestratorConfig {
             warm_pools: Vec::new(),
             default_max_slots: 4,
             queue_capacity: 256,
+            max_queue_per_tenant: default_max_queue_per_tenant(),
             max_concurrent: 16,
             tier_policy: TierPolicy::default(),
             replay_capacity: agent_swarm_harnesses::DEFAULT_REPLAY_CAPACITY,
             task_event_capacity: 4096,
             max_event_bytes: default_max_event_bytes(),
+            max_total_retained_event_bytes: default_max_total_retained_event_bytes(),
             finished_task_retention: 1024,
             capsule_retention: 1024,
+            max_capsule_bytes: default_max_capsule_bytes(),
             default_task_timeout_ms: 30 * 60 * 1000,
             max_task_timeout_ms: default_max_task_timeout_ms(),
             default_reservation_micro_usd: 10_000,
+            min_reservation_micro_usd: default_min_reservation_micro_usd(),
+            default_payer: PayerMode::ManagedApi,
+            allow_caller_payer: false,
+            max_ledger_scopes: default_max_ledger_scopes(),
             session_idle_ttl_ms: 30 * 60 * 1000,
+            min_recovery_cooldown_ms: default_min_recovery_cooldown_ms(),
+            arena_auth_slots: BTreeSet::new(),
             max_dedicated_sandboxes: default_max_dedicated_sandboxes(),
             slot_wait_timeout_ms: 30_000,
             cancel_grace_ms: default_cancel_grace_ms(),
@@ -194,13 +258,25 @@ impl Default for OrchestratorConfig {
 }
 
 impl OrchestratorConfig {
+    /// Validate invariants that cannot be enforced by serde alone.
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for spec in &self.warm_pools {
+            let key = spec.harness.as_wire();
+            if !seen.insert(key.clone()) {
+                return Err(SwarmError::InvalidRequest(format!("duplicate warm_pools entry for harness `{key}`")));
+            }
+        }
+        Ok(())
+    }
+
     /// Warm spec for a harness, if any.
     pub fn spec_for(&self, harness: &HarnessKind) -> Option<&WarmPoolSpec> {
         self.warm_pools.iter().find(|s| &s.harness == harness)
     }
 
-    /// Maximum non-dedicated slots for a harness.
+    /// Maximum non-dedicated slots for a harness (clamped to at least 1).
     pub fn max_slots_for(&self, harness: &HarnessKind) -> usize {
-        self.spec_for(harness).map_or(self.default_max_slots, |s| s.max_slots.max(s.min_warm).max(1))
+        self.spec_for(harness).map_or_else(|| self.default_max_slots.max(1), |s| s.max_slots.max(s.min_warm).max(1))
     }
 }

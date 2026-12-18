@@ -102,9 +102,18 @@ where
 }
 
 /// Mandatory pre-offload sanitizer: redacts PII & secrets across prompt,
-/// metadata, and capsule turns, and strips host `env`, `workspace`, and `mcp_servers`.
+/// metadata (keys and values), and capsule fields, and strips host `env`,
+/// `workspace`, `mcp_servers`, `capsule.native_handle`, and `capsule.workspace_ref`.
 #[must_use]
 pub fn redact_task_for_burst(task: &TaskRequest, redactor: &LeakRedactor) -> RedactedBurstTask {
+    redact_task_with_redactors(task, redactor, None)
+}
+
+fn redact_task_with_redactors(
+    task: &TaskRequest,
+    primary: &LeakRedactor,
+    extra: Option<&LeakRedactor>,
+) -> RedactedBurstTask {
     let mut sanitized = task.clone();
     let mut redactions = sanitized.env.len();
     sanitized.env.clear();
@@ -116,22 +125,45 @@ pub fn redact_task_for_burst(task: &TaskRequest, redactor: &LeakRedactor) -> Red
         redactions += 1;
     }
     let mut scrub = |field: &mut String| {
-        let next = redactor.redact(field);
+        let mut next = primary.redact(field);
+        if let Some(ext) = extra {
+            next = ext.redact_owned(next);
+        }
         if next != *field {
             redactions += 1;
             *field = next;
         }
     };
     scrub(&mut sanitized.prompt);
-    for val in sanitized.metadata.values_mut() {
-        scrub(val);
+    let old_meta = std::mem::take(&mut sanitized.metadata);
+    for (mut k, mut v) in old_meta {
+        scrub(&mut k);
+        scrub(&mut v);
+        sanitized.metadata.insert(k, v);
     }
     if let Some(ref mut capsule) = sanitized.capsule {
+        let mut sid = capsule.session_id.as_str().to_owned();
+        scrub(&mut sid);
+        capsule.session_id = agent_swarm_core::SessionId::new(sid);
+        let old_cap_meta = std::mem::take(&mut capsule.metadata);
+        for (mut k, mut v) in old_cap_meta {
+            scrub(&mut k);
+            scrub(&mut v);
+            capsule.metadata.insert(k, v);
+        }
         if let Some(ref mut summary) = capsule.summary {
             scrub(summary);
         }
         for turn in &mut capsule.turns {
             scrub(&mut turn.content);
+        }
+    }
+    if let Some(ref mut capsule) = sanitized.capsule {
+        if capsule.native_handle.take().is_some() {
+            redactions += 1;
+        }
+        if capsule.workspace_ref.take().is_some() {
+            redactions += 1;
         }
     }
     RedactedBurstTask { request: sanitized, redactions_applied: redactions }
@@ -224,6 +256,14 @@ impl ElasticBurstController {
 
     #[must_use]
     pub fn evaluate(&self, pressure: &LocalPressure) -> BurstDecision {
+        if pressure.queue_depth >= self.policy.max_local_queue_depth {
+            return BurstDecision::RejectBackpressure {
+                reason: format!(
+                    "local queue saturated ({}/{})",
+                    pressure.queue_depth, self.policy.max_local_queue_depth
+                ),
+            };
+        }
         let trigger = if pressure.queue_depth >= self.policy.queue_depth_threshold {
             Some(BurstReason::QueueDepthExceeded {
                 queue_depth: pressure.queue_depth,
@@ -242,18 +282,24 @@ impl ElasticBurstController {
                 return BurstDecision::OffloadRemote { reason };
             }
         }
-        if pressure.queue_depth >= self.policy.max_local_queue_depth {
-            return BurstDecision::RejectBackpressure {
-                reason: format!(
-                    "local queue saturated ({}/{})",
-                    pressure.queue_depth, self.policy.max_local_queue_depth
-                ),
-            };
-        }
         BurstDecision::ExecuteLocal
     }
 
+    /// Dispatch `task` using only this controller's configured redactor.
     pub async fn dispatch(&self, task: TaskRequest, pressure: &LocalPressure) -> Result<BurstDispatchOutcome> {
+        self.dispatch_with_redactor(task, pressure, None).await
+    }
+
+    /// Dispatch `task`, applying both the controller's PII/secret redactor and
+    /// an optional request-scoped `extra_redactor` (e.g. from `auth_pool`,
+    /// `sentinel`, `default_mcp_servers`, and `req.env`), bounded by
+    /// `policy.remote_timeout_ms`.
+    pub async fn dispatch_with_redactor(
+        &self,
+        task: TaskRequest,
+        pressure: &LocalPressure,
+        extra_redactor: Option<&LeakRedactor>,
+    ) -> Result<BurstDispatchOutcome> {
         match self.evaluate(pressure) {
             BurstDecision::ExecuteLocal => Ok(BurstDispatchOutcome::LocalPending(task)),
             BurstDecision::RejectBackpressure { .. } => {
@@ -262,8 +308,11 @@ impl ElasticBurstController {
             BurstDecision::OffloadRemote { .. } => {
                 let target =
                     self.target.as_ref().ok_or_else(|| SwarmError::NoCapacity("burst target missing".into()))?;
-                let redacted = redact_task_for_burst(&task, &self.redactor);
-                let result = target.offload(redacted.request).await?;
+                let redacted = redact_task_with_redactors(&task, &self.redactor, extra_redactor);
+                let timeout_ms = self.policy.remote_timeout_ms.max(1);
+                let result = tokio::time::timeout(Duration::from_millis(timeout_ms), target.offload(redacted.request))
+                    .await
+                    .map_err(|_| SwarmError::Timeout(timeout_ms))??;
                 Ok(BurstDispatchOutcome::Offloaded {
                     target: target.target_name().to_owned(),
                     result,

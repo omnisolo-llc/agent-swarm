@@ -29,15 +29,63 @@ struct LimiterState {
     samples: u64,
     last_mem_check: Option<Instant>,
     cached_mem_pct: u8,
+    refreshing_mem: bool,
     low_gradient_streak: u8,
     closed: bool,
+}
+
+#[derive(Debug)]
+struct LimiterInner {
+    state: Mutex<LimiterState>,
+    notify: Notify,
+}
+
+impl LimiterInner {
+    fn apply_mem_pct(&self, pct: u8) {
+        let notify = {
+            let mut st = self.state.lock();
+            let prev_eff = effective_limit_locked(&st);
+            st.cached_mem_pct = pct;
+            st.last_mem_check = Some(Instant::now());
+            st.refreshing_mem = false;
+            effective_limit_locked(&st) > prev_eff
+        };
+        if notify {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn maybe_refresh_memory(self: &Arc<Self>) {
+        let should_run = {
+            let mut st = self.state.lock();
+            let stale = st.last_mem_check.is_none_or(|t| t.elapsed() >= MEM_REFRESH_INTERVAL);
+            if stale && !st.refreshing_mem {
+                st.refreshing_mem = true;
+                true
+            } else {
+                false
+            }
+        };
+        if !should_run {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let inner = Arc::clone(self);
+            rt.spawn_blocking(move || {
+                let pct = probe_linux_memory_pressure_pct();
+                inner.apply_mem_pct(pct);
+            });
+        } else {
+            let pct = probe_linux_memory_pressure_pct();
+            self.apply_mem_pct(pct);
+        }
+    }
 }
 
 /// Adaptive concurrency limiter replacing a static `Semaphore`.
 #[derive(Debug)]
 pub struct AdaptiveConcurrencyLimiter {
-    state: Mutex<LimiterState>,
-    notify: Notify,
+    inner: Arc<LimiterInner>,
 }
 
 /// RAII concurrency permit released back to [`AdaptiveConcurrencyLimiter`] on drop.
@@ -48,10 +96,10 @@ pub struct AdaptivePermit {
 
 impl Drop for AdaptivePermit {
     fn drop(&mut self) {
-        let mut st = self.limiter.state.lock();
+        let mut st = self.limiter.inner.state.lock();
         st.in_flight = st.in_flight.saturating_sub(1);
         drop(st);
-        self.limiter.notify.notify_waiters();
+        self.limiter.inner.notify.notify_waiters();
     }
 }
 
@@ -61,58 +109,70 @@ impl AdaptiveConcurrencyLimiter {
     pub fn new(max_concurrent: usize) -> Arc<Self> {
         let max_limit = max_concurrent.max(1);
         Arc::new(Self {
-            state: Mutex::new(LimiterState {
-                min_limit: 1,
-                max_limit,
-                current_limit: max_limit,
-                in_flight: 0,
-                in_flight_high_water: 0,
-                short_rtt_ms: 0.0,
-                long_rtt_ms: 0.0,
-                samples: 0,
-                last_mem_check: None,
-                cached_mem_pct: 0,
-                low_gradient_streak: 0,
-                closed: false,
+            inner: Arc::new(LimiterInner {
+                state: Mutex::new(LimiterState {
+                    min_limit: 1,
+                    max_limit,
+                    current_limit: max_limit,
+                    in_flight: 0,
+                    in_flight_high_water: 0,
+                    short_rtt_ms: 0.0,
+                    long_rtt_ms: 0.0,
+                    samples: 0,
+                    last_mem_check: None,
+                    cached_mem_pct: 0,
+                    refreshing_mem: false,
+                    low_gradient_streak: 0,
+                    closed: false,
+                }),
+                notify: Notify::new(),
             }),
-            notify: Notify::new(),
         })
     }
 
     /// Acquire a concurrency permit, returning `None` once closed.
     pub async fn acquire(self: &Arc<Self>) -> Option<AdaptivePermit> {
         loop {
-            let notified = self.notify.notified();
+            self.inner.maybe_refresh_memory();
+            let notified = self.inner.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            {
-                let mut st = self.state.lock();
+            let mem_throttled = {
+                let mut st = self.inner.state.lock();
                 if st.closed {
                     return None;
                 }
-                refresh_memory_pressure(&mut st);
                 let eff = effective_limit_locked(&st);
                 if st.in_flight < eff {
                     st.in_flight += 1;
                     st.in_flight_high_water = st.in_flight_high_water.max(st.in_flight);
                     return Some(AdaptivePermit { limiter: Arc::clone(self) });
                 }
+                st.cached_mem_pct >= ELEVATED_MEM_PCT || st.refreshing_mem
+            };
+            if mem_throttled {
+                tokio::select! {
+                    biased;
+                    () = notified => {}
+                    () = tokio::time::sleep(MEM_REFRESH_INTERVAL) => {}
+                }
+            } else {
+                notified.await;
             }
-            notified.await;
         }
     }
 
     /// Feed a completed task latency sample (`ms`) and overload signal (`NoCapacity`/`Timeout`)
     /// into the AIMD + Gradient2 controller.
     pub fn record_sample(&self, latency_ms: f64, overloaded: bool) {
-        let mut st = self.state.lock();
-        refresh_memory_pressure(&mut st);
+        self.inner.maybe_refresh_memory();
+        let mut st = self.inner.state.lock();
         if overloaded {
-            let next = ((st.current_limit * 3) / 4).min(st.current_limit.saturating_sub(1));
+            let next = (st.current_limit.saturating_mul(3) / 4).min(st.current_limit.saturating_sub(1));
             st.current_limit = next.max(st.min_limit);
             st.in_flight_high_water = st.in_flight;
             drop(st);
-            self.notify.notify_waiters();
+            self.inner.notify.notify_waiters();
             return;
         }
 
@@ -146,21 +206,21 @@ impl AdaptiveConcurrencyLimiter {
             }
         }
         drop(st);
-        self.notify.notify_waiters();
+        self.inner.notify.notify_waiters();
     }
 
     /// Return `(in_flight, effective_limit, current_limit, memory_pressure_pct)`.
     #[must_use]
     pub fn snapshot(&self) -> (usize, usize, usize, u8) {
-        let mut st = self.state.lock();
-        refresh_memory_pressure(&mut st);
+        self.inner.maybe_refresh_memory();
+        let st = self.inner.state.lock();
         (st.in_flight, effective_limit_locked(&st), st.current_limit, st.cached_mem_pct)
     }
 
     /// Close the limiter so pending `acquire()` waiters exit cleanly.
     pub fn close(&self) {
-        self.state.lock().closed = true;
-        self.notify.notify_waiters();
+        self.inner.state.lock().closed = true;
+        self.inner.notify.notify_waiters();
     }
 }
 
@@ -173,15 +233,6 @@ fn effective_limit_locked(st: &LimiterState) -> usize {
         st.max_limit
     };
     st.current_limit.min(mem_cap).clamp(st.min_limit, st.max_limit)
-}
-
-fn refresh_memory_pressure(st: &mut LimiterState) {
-    let now = Instant::now();
-    if st.last_mem_check.is_some_and(|prev| now.saturating_duration_since(prev) < MEM_REFRESH_INTERVAL) {
-        return;
-    }
-    st.last_mem_check = Some(now);
-    st.cached_mem_pct = probe_linux_memory_pressure_pct();
 }
 
 /// Probe Linux cgroup v2 and host `/proc/meminfo` memory pressure percentage (`0..=100`).
@@ -316,7 +367,7 @@ mod tests {
         assert!(pct <= 100);
         let lim = AdaptiveConcurrencyLimiter::new(8);
         {
-            let mut st = lim.state.lock();
+            let mut st = lim.inner.state.lock();
             st.last_mem_check = Some(Instant::now());
             st.cached_mem_pct = 92;
             assert_eq!(effective_limit_locked(&st), 1);

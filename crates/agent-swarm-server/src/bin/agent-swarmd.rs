@@ -1,7 +1,7 @@
 //! `agent-swarmd` — agent-swarm control-plane daemon.
 
 use agent_swarm_server::config::{DaemonConfig, default_state_dir};
-use agent_swarm_server::{AppState, router, validate_bind};
+use agent_swarm_server::{AppState, validate_bind};
 use clap::Parser;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -98,7 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tick.tick().await;
             match maint.run_maintenance().await {
                 Ok(r) => tracing::debug!(?r, "maintenance"),
-                Err(e) => tracing::warn!(error = %e, "maintenance failed"),
+                Err(e) => tracing::warn!(error = %maint.scrub_error(e), "maintenance failed"),
             }
             if agent_swarm_sandbox::is_pid1_or_subreaper() {
                 let tracked = agent_swarm_sandbox::tracked_child_pids();
@@ -107,13 +107,88 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let app = router(AppState { orchestrator: Arc::clone(&orch), token: token.map(Arc::from) });
+    let admin_token = read_optional_token("AGENT_SWARM_ADMIN_TOKEN")?;
+    let tenant_tokens = read_tenant_tokens("AGENT_SWARM_TENANT_TOKENS_JSON")?;
+    let allowed_hosts: Vec<String> = std::env::var("AGENT_SWARM_ALLOWED_HOSTS")
+        .ok()
+        .map(|raw| raw.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let opts = agent_swarm_server::RouterOptions {
+        admin_token: admin_token.map(Arc::from),
+        tenant_tokens,
+        allowed_hosts,
+        allow_remote_hosts: args.allow_remote,
+        require_explicit_admin_token: token.is_some(),
+        shutdown: Some(shutdown_rx),
+        ..Default::default()
+    };
+    let app = agent_swarm_server::router_with_options(
+        AppState { orchestrator: Arc::clone(&orch), token: token.map(Arc::from) },
+        opts,
+    );
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "agent-swarmd listening");
-    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
+    let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut serve_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = sig_rx.await;
+            })
+            .await;
+    });
+    tokio::select! {
+        _ = &mut serve_handle => {}
+        () = shutdown_signal() => {
+            let _ = shutdown_tx.send(true);
+            let _ = sig_tx.send(());
+            if tokio::time::timeout(Duration::from_secs(10), &mut serve_handle).await.is_err() {
+                tracing::warn!("HTTP server drain exceeded 10s; aborting remaining connections");
+                serve_handle.abort();
+            }
+        }
+    }
+    let _ = shutdown_tx.send(true);
     tracing::info!("draining");
     orch.shutdown(Duration::from_secs(10)).await;
     Ok(())
+}
+
+fn read_optional_token(var: &str) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    match std::env::var(var) {
+        Ok(raw) if raw.is_empty() => Ok(None),
+        Ok(raw) => {
+            if !agent_swarm_server::is_valid_configured_token(&raw) || raw.len() < 16 {
+                return Err(
+                    format!("{var} must be >= 16 characters with no whitespace padding or control chars").into()
+                );
+            }
+            Ok(Some(raw))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn read_tenant_tokens(var: &str) -> Result<std::collections::HashMap<String, String>, Box<dyn std::error::Error>> {
+    match std::env::var(var) {
+        Ok(raw) if raw.trim().is_empty() => Ok(std::collections::HashMap::new()),
+        Ok(raw) => {
+            let map: std::collections::HashMap<String, String> = serde_json::from_str(&raw)?;
+            let mut out = std::collections::HashMap::with_capacity(map.len());
+            for (tok, tenant) in map {
+                if !agent_swarm_server::is_valid_configured_token(&tok) || tok.len() < 16 {
+                    return Err(format!("{var} contains an invalid tenant bearer token").into());
+                }
+                let trimmed = tenant.trim().to_owned();
+                agent_swarm_core::validate_tenant_id(&trimmed)?;
+                out.insert(tok, trimmed);
+            }
+            Ok(out)
+        }
+        Err(std::env::VarError::NotPresent) => Ok(std::collections::HashMap::new()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 async fn shutdown_signal() {

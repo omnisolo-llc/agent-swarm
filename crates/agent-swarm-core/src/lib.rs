@@ -55,7 +55,10 @@ pub use hygiene::{
     DEFAULT_HARNESS_PREFIXES, DEFAULT_NON_SESSION_STEMS, is_non_session_config_id,
     is_non_session_config_id_with_extras, is_non_session_config_stem, is_non_session_config_stem_with_extra,
 };
-pub use ids::{FenceCounter, FenceToken, SessionId, SlotId, TaskId};
+pub use ids::{
+    FenceCounter, FenceToken, MAX_SAFE_ID_LEN, SessionId, SlotId, TaskId, normalize_tenant_id, validate_identifier,
+    validate_tenant_id,
+};
 pub use lifecycle::{
     AutoMemoryScribeConfig, AutoMemoryScribeState, CompactionSavingsLog, DEFAULT_STALL_THRESHOLD_MINUTES,
     ExtractedMemoryCandidate, HandoffState, InteractionState, LifecycleError, LifecycleFamily, LifecycleState,
@@ -76,14 +79,14 @@ pub use mcp::{
 pub use policy::{OnMissing, SessionPolicy};
 pub use process::{IdentityWrapper, ProcessSpec, ProcessWrapper};
 pub use redact::{
-    GUEST_ENV_END, POSIX_ENV_EXEC, RedactedMap, collect_env_secrets, encode_guest_env_stdin, is_baseline_env_key,
-    is_safe_argv_env, is_valid_posix_env_key, mask_secret_remnant,
+    GUEST_ENV_END, POSIX_ENV_EXEC, RESERVED_GUEST_ENV_KEYS, RedactedMap, collect_env_secrets, encode_guest_env_stdin,
+    is_baseline_env_key, is_reserved_guest_env_key, is_safe_argv_env, is_valid_posix_env_key, mask_secret_remnant,
 };
 pub use sandbox::{
     IsolationMode, NetworkMode, ReadOnlyMount, ResourceLimits, SandboxHandle, SandboxSpec, SandboxTier,
     WorkspaceIsolation,
 };
-pub use task::{PayerMode, TaskRequest, TaskResult, TaskStatus, Usage};
+pub use task::{MAX_FALLBACK_HARNESSES, PayerMode, TaskRequest, TaskResult, TaskStatus, Usage};
 pub use time::now_ms;
 pub use trajectory::{
     DEFAULT_MAX_ENTRIES, DEFAULT_MAX_ENTRY_BYTES, DEFAULT_MAX_TEXT_BYTES, PermissionOutcome, TRAJECTORY_SCHEMA_VERSION,

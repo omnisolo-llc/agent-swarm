@@ -95,6 +95,7 @@ struct Inner {
 /// Shared per-task state (events, status, cancellation).
 pub(crate) struct TaskRecord {
     pub id: TaskId,
+    pub tenant_id: Option<String>,
     pub cancel: CancellationToken,
     seq: EventSequencer,
     inner: Mutex<Inner>,
@@ -105,7 +106,41 @@ pub(crate) struct TaskRecord {
 }
 
 fn estimate_event_bytes(ev: &SwarmEvent) -> usize {
-    serde_json::to_vec(ev).map_or(256, |v| v.len())
+    let base = 96usize
+        .saturating_add(ev.task_id.as_str().len())
+        .saturating_add(ev.session_id.as_ref().map_or(0, |s| s.as_str().len()));
+    let payload = match &ev.kind {
+        SwarmEventKind::Queued { .. } | SwarmEventKind::Heartbeat => 16,
+        SwarmEventKind::Routed { slot_id, harness, policy, .. } => 48usize
+            .saturating_add(slot_id.as_str().len())
+            .saturating_add(harness.as_wire().len())
+            .saturating_add(policy.len()),
+        SwarmEventKind::SessionStarted { session_id, .. } => 24usize.saturating_add(session_id.as_str().len()),
+        SwarmEventKind::AgentMessageChunk { text } | SwarmEventKind::AgentThoughtChunk { text } => text.len(),
+        SwarmEventKind::ToolCall { id, title, status, kind, target } => 48usize
+            .saturating_add(id.len())
+            .saturating_add(title.len())
+            .saturating_add(status.len())
+            .saturating_add(kind.as_ref().map_or(0, String::len))
+            .saturating_add(target.as_ref().map_or(0, String::len)),
+        SwarmEventKind::PermissionDecision { tool, decision, tool_call_id } => 32usize
+            .saturating_add(tool.len())
+            .saturating_add(decision.len())
+            .saturating_add(tool_call_id.as_ref().map_or(0, String::len)),
+        SwarmEventKind::UsageUpdate { .. } => 64,
+        SwarmEventKind::QuotaRotated { from_slot, to_slot, reason } => {
+            32usize.saturating_add(from_slot.len()).saturating_add(to_slot.len()).saturating_add(reason.len())
+        }
+        SwarmEventKind::HarnessFallback { from, to, reason } => {
+            32usize.saturating_add(from.as_wire().len()).saturating_add(to.as_wire().len()).saturating_add(reason.len())
+        }
+        SwarmEventKind::CapsuleImported { report } => {
+            64usize.saturating_add(report.notes.iter().map(String::len).sum::<usize>())
+        }
+        SwarmEventKind::Log { level, message } => 24usize.saturating_add(level.len()).saturating_add(message.len()),
+        SwarmEventKind::Finished { error, .. } => 32usize.saturating_add(error.as_ref().map_or(0, String::len)),
+    };
+    base.saturating_add(payload)
 }
 
 impl TaskRecord {
@@ -114,10 +149,22 @@ impl TaskRecord {
         Self::with_max_bytes(id, capacity, 4 * 1024 * 1024, redactor)
     }
 
+    #[cfg(test)]
     pub fn with_max_bytes(id: TaskId, capacity: usize, max_event_bytes: usize, redactor: LeakRedactor) -> Self {
+        Self::with_tenant_and_max_bytes(id, None, capacity, max_event_bytes, redactor)
+    }
+
+    pub fn with_tenant_and_max_bytes(
+        id: TaskId,
+        tenant_id: Option<String>,
+        capacity: usize,
+        max_event_bytes: usize,
+        redactor: LeakRedactor,
+    ) -> Self {
         let (done_tx, _) = watch::channel(false);
         Self {
             id,
+            tenant_id,
             cancel: CancellationToken::new(),
             seq: EventSequencer::new(),
             inner: Mutex::new(Inner {
@@ -135,6 +182,10 @@ impl TaskRecord {
             max_event_bytes: max_event_bytes.max(1024),
             redactor,
         }
+    }
+
+    pub fn retained_event_bytes(&self) -> usize {
+        self.inner.lock().total_bytes
     }
 
     fn push_event_locked(&self, inner: &mut Inner, kind: SwarmEventKind) -> u64 {
@@ -172,8 +223,7 @@ impl TaskRecord {
         self.push_event_locked(&mut inner, kind)
     }
 
-    pub fn subscribe(&self, after_seq: u64) -> (Vec<SwarmEvent>, broadcast::Receiver<SwarmEvent>) {
-        let mut inner = self.inner.lock();
+    fn collect_replay_locked(&self, inner: &Inner, after_seq: u64) -> Vec<SwarmEvent> {
         let mut replay = Vec::new();
         let mut cursor = after_seq;
         for (ev, _) in &inner.events {
@@ -210,6 +260,18 @@ impl TaskRecord {
                 },
             });
         }
+        replay
+    }
+
+    /// Snapshot buffered replay events without allocating a live broadcast channel.
+    pub fn replay(&self, after_seq: u64) -> Vec<SwarmEvent> {
+        let inner = self.inner.lock();
+        self.collect_replay_locked(&inner, after_seq)
+    }
+
+    pub fn subscribe(&self, after_seq: u64) -> (Vec<SwarmEvent>, broadcast::Receiver<SwarmEvent>) {
+        let mut inner = self.inner.lock();
+        let replay = self.collect_replay_locked(&inner, after_seq);
         let rx = if inner.state.is_terminal() {
             let (_closed_tx, rx) = broadcast::channel(1);
             rx

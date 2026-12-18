@@ -122,6 +122,12 @@ fn validate_base_url(raw: &str) -> Result<String, RoomError> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(RoomError::InvalidConfig("base_url must not contain embedded credentials".to_owned()));
     }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(RoomError::InvalidConfig("base_url must not contain query parameters or fragments".to_owned()));
+    }
+    if parsed.port() == Some(0) {
+        return Err(RoomError::InvalidConfig("base_url port must not be 0".to_owned()));
+    }
     let Some(host) = parsed.host_str() else {
         return Err(RoomError::InvalidConfig("base_url must include a host".to_owned()));
     };
@@ -249,12 +255,27 @@ impl AgentRoomClient {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
             builder = builder.json(payload);
         }
-        let resp = builder.headers(headers).send().await.map_err(|e| RoomError::Http(e.without_url().to_string()))?;
+        let mut resp =
+            builder.headers(headers).send().await.map_err(|e| RoomError::Http(e.without_url().to_string()))?;
 
+        const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
         let status = resp.status();
         let retry_after_secs =
             resp.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
-        let raw_bytes = resp.bytes().await.map_err(|e| RoomError::Http(e.without_url().to_string()))?;
+        if resp.content_length().is_some_and(|len| len > MAX_HTTP_RESPONSE_BYTES as u64) {
+            return Err(RoomError::Http(format!(
+                "response body exceeds maximum allowed size ({MAX_HTTP_RESPONSE_BYTES} bytes)"
+            )));
+        }
+        let mut raw_bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| RoomError::Http(e.without_url().to_string()))? {
+            if raw_bytes.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE_BYTES {
+                return Err(RoomError::Http(format!(
+                    "response body exceeds maximum allowed size ({MAX_HTTP_RESPONSE_BYTES} bytes)"
+                )));
+            }
+            raw_bytes.extend_from_slice(&chunk);
+        }
 
         if status.is_success() {
             return serde_json::from_slice::<Resp>(&raw_bytes)
@@ -398,7 +419,9 @@ impl AgentRoomClient {
         thread_id: &str,
         max_wait: Duration,
     ) -> Result<DiscussionOutcome, RoomError> {
-        let hard_local_deadline = Instant::now() + max_wait;
+        let hard_local_deadline = Instant::now()
+            .checked_add(max_wait)
+            .ok_or_else(|| RoomError::InvalidConfig("max_wait exceeds maximum representable deadline".to_owned()))?;
 
         loop {
             let state = self.get_thread(room_id, thread_id).await?;

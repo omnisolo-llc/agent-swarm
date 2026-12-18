@@ -60,7 +60,7 @@ pub fn canonical_tool_input_digest(value: &Value) -> String {
 }
 
 /// Who is attempting to resolve a permission request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ApprovalActor {
     /// A human acting through the UI, echoing the nonce rendered with the prompt.
@@ -69,6 +69,20 @@ pub enum ApprovalActor {
     BackgroundAgent { agent_id: String },
     /// A coordinating agent (never allowed to approve).
     Coordinator { coordinator_id: String },
+}
+
+impl std::fmt::Debug for ApprovalActor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HumanUi { .. } => f.debug_struct("HumanUi").field("ui_nonce", &"[REDACTED]").finish(),
+            Self::BackgroundAgent { agent_id } => {
+                f.debug_struct("BackgroundAgent").field("agent_id", agent_id).finish()
+            }
+            Self::Coordinator { coordinator_id } => {
+                f.debug_struct("Coordinator").field("coordinator_id", coordinator_id).finish()
+            }
+        }
+    }
 }
 
 /// How broadly an approval applies.
@@ -84,7 +98,7 @@ pub enum PermissionScope {
 }
 
 /// A permission prompt awaiting a human decision.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingPermissionRequest {
     pub request_id: String,
     pub session_id: String,
@@ -93,9 +107,23 @@ pub struct PendingPermissionRequest {
     pub input_digest: String,
     /// Shell command, when the tool executes one.
     pub command: Option<String>,
-    /// Nonce rendered alongside the prompt in the UI.
+    /// Nonce rendered alongside the prompt in the UI (redacted from `Debug`).
     pub ui_nonce: String,
     pub created_at_ms: u64,
+}
+
+impl std::fmt::Debug for PendingPermissionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingPermissionRequest")
+            .field("request_id", &self.request_id)
+            .field("session_id", &self.session_id)
+            .field("tool_name", &self.tool_name)
+            .field("input_digest", &self.input_digest)
+            .field("command", &self.command)
+            .field("ui_nonce", &"[REDACTED]")
+            .field("created_at_ms", &self.created_at_ms)
+            .finish()
+    }
 }
 
 /// Approval submitted for a pending request.
@@ -271,11 +299,106 @@ impl PermissionGate {
     }
 }
 
-const SHELL_METACHARS: &[&str] = &["|", ";", "&", ">", "<", "`", "$(", "${", "\n", "\\"];
-const DANGEROUS_PROGRAMS: &[&str] = &[
-    "rm", "sudo", "su", "doas", "dd", "shred", "mkfs", "chmod", "chown", "eval", "exec", "sh", "bash", "zsh", "fish",
-    "env", "xargs", "kill", "pkill", "killall", "reboot", "shutdown", "find",
+const SHELL_METACHARS: &[&str] = &[
+    "|", ";", "&", ">", "<", "`", "$(", "${", "$", "\n", "\r", "\0", "\\", "'", "\"", "?", "[", "]", "=", "~", "{",
+    "}", "(", ")", "!",
 ];
+const DANGEROUS_PROGRAMS: &[&str] = &[
+    "rm",
+    "sudo",
+    "su",
+    "doas",
+    "dd",
+    "shred",
+    "mkfs",
+    "chmod",
+    "chown",
+    "eval",
+    "exec",
+    "sh",
+    "bash",
+    "dash",
+    "ash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "mksh",
+    "zsh",
+    "fish",
+    "busybox",
+    "env",
+    "xargs",
+    "kill",
+    "pkill",
+    "killall",
+    "reboot",
+    "shutdown",
+    "find",
+    "python",
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "perl",
+    "ruby",
+    "php",
+    "lua",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "timeout",
+    "nohup",
+    "command",
+    "builtin",
+    "nice",
+    "ionice",
+    "stdbuf",
+    "time",
+    "watch",
+    "strace",
+    "ltrace",
+    "chroot",
+    "nsenter",
+    "unshare",
+    "setarch",
+    "setsid",
+    "awk",
+    "gawk",
+    "mawk",
+    "nawk",
+    "sed",
+    "socat",
+    "nc",
+    "netcat",
+    "curl",
+    "wget",
+    "tee",
+    "cp",
+    "mv",
+    "ln",
+    "tar",
+    "zip",
+    "unzip",
+    "rsync",
+    "scp",
+    "ssh",
+    "docker",
+    "podman",
+    "kubectl",
+    "systemctl",
+    "service",
+    "mount",
+    "umount",
+    "fdisk",
+    "parted",
+    "wipefs",
+    "passwd",
+    "useradd",
+    "usermod",
+    "visudo",
+];
+
+const DANGEROUS_PREFIXES: &[&str] = &["mkfs", "python", "perl", "ruby", "php", "lua"];
 
 /// Why a command could not be generalized into a safe pattern.
 #[derive(Clone, Debug, PartialEq, Eq, Error, Serialize, Deserialize)]
@@ -290,20 +413,44 @@ pub enum CommandPatternError {
 }
 
 fn program_name(token: &str) -> &str {
-    token.rsplit('/').next().unwrap_or(token)
+    let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    base.strip_suffix(".exe").or_else(|| base.strip_suffix(".EXE")).unwrap_or(base)
+}
+
+fn has_forbidden_shell_chars(s: &str) -> bool {
+    s.bytes().any(|b| b.is_ascii_control()) || SHELL_METACHARS.iter().any(|m| s.contains(m))
+}
+
+fn is_dangerous_program(token: &str) -> bool {
+    let prog = program_name(token).to_ascii_lowercase();
+    if prog.is_empty() {
+        return true;
+    }
+    DANGEROUS_PROGRAMS.contains(&prog.as_str()) || DANGEROUS_PREFIXES.iter().any(|p| prog.starts_with(p))
 }
 
 /// Returns `true` for patterns that must never be auto-approved: bare
-/// wildcards, shell operators, or privileged/destructive programs.
+/// wildcards, shell operators/quotes/globs/control chars, env-var prefixes,
+/// mid-pattern `*`, or privileged/destructive/interpreter/wrapper programs.
 #[must_use]
 pub fn is_dangerous_command_pattern(pattern: &str) -> bool {
     let trimmed = pattern.trim();
-    if trimmed.is_empty() || SHELL_METACHARS.iter().any(|m| trimmed.contains(m)) {
+    if trimmed.is_empty() || has_forbidden_shell_chars(trimmed) {
         return true;
     }
-    let Some(first) = trimmed.split_whitespace().next() else { return true };
-    let prog = program_name(first);
-    first.contains('*') || prog.starts_with("mkfs") || DANGEROUS_PROGRAMS.contains(&prog)
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let Some((&first, rest)) = tokens.split_first() else { return true };
+    if first.contains('*') || is_dangerous_program(first) {
+        return true;
+    }
+    // Only a single standalone trailing `*` token is permitted.
+    for (idx, tok) in rest.iter().enumerate() {
+        let is_last = idx + 1 == rest.len();
+        if tok.contains('*') && !(is_last && *tok == "*") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Generalize a concrete command into a reusable prefix pattern, e.g.
@@ -313,7 +460,7 @@ pub fn synthesize_command_pattern(command: &str) -> Result<String, CommandPatter
     if trimmed.is_empty() {
         return Err(CommandPatternError::Empty);
     }
-    if SHELL_METACHARS.iter().any(|m| trimmed.contains(m)) {
+    if has_forbidden_shell_chars(trimmed) || trimmed.contains('*') {
         return Err(CommandPatternError::ShellOperators);
     }
     let mut tokens = trimmed.split_whitespace();
@@ -339,7 +486,7 @@ pub fn synthesize_command_pattern(command: &str) -> Result<String, CommandPatter
 /// with shell operators never match a pattern.
 #[must_use]
 pub fn command_matches_pattern(pattern: &str, command: &str) -> bool {
-    if SHELL_METACHARS.iter().any(|m| command.contains(m)) || is_dangerous_command_pattern(pattern) {
+    if has_forbidden_shell_chars(command) || command.contains('*') || is_dangerous_command_pattern(pattern) {
         return false;
     }
     let pat: Vec<&str> = pattern.split_whitespace().collect();

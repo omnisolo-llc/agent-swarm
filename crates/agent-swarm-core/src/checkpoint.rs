@@ -121,25 +121,20 @@ pub fn validate_session_id(session_id: &str) -> Result<(), CheckpointError> {
 }
 
 struct SessionLockGuard {
-    lock_path: PathBuf,
-}
-
-impl Drop for SessionLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
-    }
+    _file: fs::File,
 }
 
 /// Durable file-backed store for [`SessionCheckpoint`]s.
 ///
 /// Every file is written atomically via a temporary sibling file with `0600`
 /// permissions (on Unix) before `rename`, and concurrent updates to the same
-/// session id are serialized with an advisory `.lock` file.
+/// session id are serialized with an OS advisory lock on a persistent `.lock`
+/// file descriptor (never unlinked while active, so stale-lock unlink races
+/// cannot occur and locks release automatically on process exit).
 #[derive(Clone, Debug)]
 pub struct SessionCheckpointStore {
     root: PathBuf,
     lock_timeout: Duration,
-    stale_lock_age: Duration,
 }
 
 impl SessionCheckpointStore {
@@ -152,7 +147,7 @@ impl SessionCheckpointStore {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
         }
-        Ok(Self { root, lock_timeout: Duration::from_secs(5), stale_lock_age: Duration::from_secs(30) })
+        Ok(Self { root, lock_timeout: Duration::from_secs(5) })
     }
 
     /// Root directory of the store.
@@ -169,28 +164,30 @@ impl SessionCheckpointStore {
     fn acquire_lock(&self, session_id: &str) -> Result<SessionLockGuard, CheckpointError> {
         validate_session_id(session_id)?;
         let lock_path = self.root.join(format!("{session_id}.lock"));
-        let deadline = std::time::Instant::now() + self.lock_timeout;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        let deadline = std::time::Instant::now().checked_add(self.lock_timeout);
         loop {
-            match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "pid={}", std::process::id());
-                    return Ok(SessionLockGuard { lock_path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if let Ok(meta) = fs::metadata(&lock_path) {
-                        if let Ok(modified) = meta.modified() {
-                            if modified.elapsed().unwrap_or_default() > self.stale_lock_age {
-                                let _ = fs::remove_file(&lock_path);
-                                continue;
-                            }
-                        }
-                    }
-                    if std::time::Instant::now() >= deadline {
+            match file.try_lock() {
+                Ok(()) => return Ok(SessionLockGuard { _file: file }),
+                Err(fs::TryLockError::WouldBlock) => {
+                    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                         return Err(CheckpointError::LockTimeout(session_id.to_owned()));
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(e) => return Err(CheckpointError::Io(e)),
+                Err(fs::TryLockError::Error(e)) => return Err(CheckpointError::Io(e)),
             }
         }
     }
@@ -251,8 +248,9 @@ impl SessionCheckpointStore {
     }
 
     /// Optimistic compare-and-swap save: succeeds only if the on-disk
-    /// `storage_generation` matches `expected_generation` (`None` requires that
-    /// no checkpoint exists yet).
+    /// `storage_generation` matches `expected_generation`. Passing `None`
+    /// requires that **no** checkpoint file exists yet (even an existing file
+    /// whose `storage_generation` is `None` is rejected).
     pub fn compare_and_save(
         &self,
         checkpoint: &mut SessionCheckpoint,
@@ -260,12 +258,17 @@ impl SessionCheckpointStore {
     ) -> Result<String, CheckpointError> {
         let path = self.checkpoint_path(&checkpoint.session_id)?;
         let _lock = self.acquire_lock(&checkpoint.session_id)?;
-        let current_gen = self.read_unlocked(&path)?.and_then(|c| c.storage_generation);
-        if current_gen.as_deref() != expected_generation {
+        let existing = self.read_unlocked(&path)?;
+        let matches = match (&existing, expected_generation) {
+            (None, None) => true,
+            (Some(cp), Some(exp)) => cp.storage_generation.as_deref() == Some(exp),
+            (Some(_), None) | (None, Some(_)) => false,
+        };
+        if !matches {
             return Err(CheckpointError::GenerationMismatch {
                 session_id: checkpoint.session_id.clone(),
                 expected: expected_generation.map(ToOwned::to_owned),
-                actual: current_gen,
+                actual: existing.and_then(|c| c.storage_generation),
             });
         }
         let next_gen = Uuid::new_v4().to_string();

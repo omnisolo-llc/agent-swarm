@@ -249,11 +249,7 @@ pub fn is_under_allowed_roots(path: &Path, allowed_roots: &[PathBuf]) -> bool {
 
 /// Validate a session identifier used to construct per-session isolated paths.
 pub fn validate_session_id(session_id: &str) -> Result<()> {
-    let ok = !session_id.is_empty()
-        && session_id.len() <= 64
-        && session_id.as_bytes()[0].is_ascii_alphanumeric()
-        && session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if ok { Ok(()) } else { Err(SwarmError::InvalidRequest(format!("invalid session id `{session_id}`"))) }
+    agent_swarm_core::validate_identifier("session id", session_id)
 }
 
 /// Derive a session-scoped [`SandboxHandle`] inside a shared warm sandbox,

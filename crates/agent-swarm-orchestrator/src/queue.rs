@@ -1,14 +1,17 @@
 //! Bounded priority queue with per-tenant WFQ/DRR fairness, wait-time aging,
 //! and fast backpressure.
 
-use agent_swarm_core::{Result, SwarmError};
+use agent_swarm_core::{Result, SwarmError, normalize_tenant_id};
 use parking_lot::Mutex;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
-const DEFAULT_TENANT_KEY: &str = "_default";
+/// Minimum clamped queue priority (prevents defeating wait-time aging).
+pub const MIN_QUEUE_PRIORITY: i32 = -100;
+/// Maximum clamped queue priority (prevents defeating wait-time aging).
+pub const MAX_QUEUE_PRIORITY: i32 = 100;
 const DEFAULT_AGING_STEP: Duration = Duration::from_millis(200);
 
 struct Entry<T> {
@@ -41,25 +44,36 @@ struct TenantBucket<T> {
     virtual_start: u64,
     min_priority: i32,
     max_priority: i32,
+    oldest_enqueued_at: Option<Instant>,
 }
 
 impl<T> TenantBucket<T> {
     fn new(virtual_start: u64, priority: i32) -> Self {
-        Self { heap: BinaryHeap::new(), virtual_start, min_priority: priority, max_priority: priority }
+        Self {
+            heap: BinaryHeap::new(),
+            virtual_start,
+            min_priority: priority,
+            max_priority: priority,
+            oldest_enqueued_at: None,
+        }
     }
 
     fn push(&mut self, entry: Entry<T>) {
         self.min_priority = self.min_priority.min(entry.priority);
         self.max_priority = self.max_priority.max(entry.priority);
+        self.oldest_enqueued_at =
+            Some(self.oldest_enqueued_at.map_or(entry.enqueued_at, |cur| cur.min(entry.enqueued_at)));
         self.heap.push(entry);
     }
 
     fn pop_aged(&mut self, now: Instant, aging_step: Duration) -> Option<Entry<T>> {
-        if self.heap.len() <= 1 || self.min_priority == self.max_priority {
+        let can_age = self.oldest_enqueued_at.is_some_and(|t| now.saturating_duration_since(t) >= aging_step);
+        if self.heap.len() <= 1 || self.min_priority == self.max_priority || !can_age {
             let popped = self.heap.pop();
             if self.heap.is_empty() {
                 self.min_priority = i32::MAX;
                 self.max_priority = i32::MIN;
+                self.oldest_enqueued_at = None;
             }
             return popped;
         }
@@ -79,6 +93,7 @@ impl<T> TenantBucket<T> {
         let mut chosen = None;
         let mut min_p = i32::MAX;
         let mut max_p = i32::MIN;
+        let mut oldest: Option<Instant> = None;
         let mut rest = Vec::with_capacity(entries.len().saturating_sub(1));
         for (idx, e) in entries.into_iter().enumerate() {
             if idx == best_idx {
@@ -86,19 +101,21 @@ impl<T> TenantBucket<T> {
             } else {
                 min_p = min_p.min(e.priority);
                 max_p = max_p.max(e.priority);
+                oldest = Some(oldest.map_or(e.enqueued_at, |cur| cur.min(e.enqueued_at)));
                 rest.push(e);
             }
         }
         self.min_priority = min_p;
         self.max_priority = max_p;
+        self.oldest_enqueued_at = oldest;
         self.heap = BinaryHeap::from(rest);
         chosen
     }
 }
 
 struct Inner<T> {
-    tenants: HashMap<String, TenantBucket<T>>,
-    rr_order: VecDeque<String>,
+    tenants: HashMap<Option<String>, TenantBucket<T>>,
+    rr_order: VecDeque<Option<String>>,
     total_len: usize,
     virtual_clock: u64,
     next_seq: u64,
@@ -112,6 +129,7 @@ pub struct PriorityQueue<T> {
     inner: Mutex<Inner<T>>,
     notify: Notify,
     capacity: usize,
+    per_tenant_capacity: usize,
 }
 
 impl<T> std::fmt::Debug for PriorityQueue<T> {
@@ -123,6 +141,7 @@ impl<T> std::fmt::Debug for PriorityQueue<T> {
 impl<T> PriorityQueue<T> {
     /// Create a queue holding at most `capacity` items.
     pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
         Self {
             inner: Mutex::new(Inner {
                 tenants: HashMap::new(),
@@ -134,8 +153,16 @@ impl<T> PriorityQueue<T> {
                 aging_step: DEFAULT_AGING_STEP,
             }),
             notify: Notify::new(),
-            capacity: capacity.max(1),
+            capacity: cap,
+            per_tenant_capacity: cap,
         }
+    }
+
+    /// Cap how many items a single tenant may queue simultaneously (clamped to `1..=capacity`).
+    #[must_use]
+    pub fn with_per_tenant_capacity(mut self, cap: usize) -> Self {
+        self.per_tenant_capacity = cap.clamp(1, self.capacity);
+        self
     }
 
     /// Override the wait-time aging interval (useful for deterministic unit tests).
@@ -164,7 +191,8 @@ impl<T> PriorityQueue<T> {
         item: T,
         on_queued: impl FnOnce(usize),
     ) -> Result<usize> {
-        let tenant_key = tenant_id.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_TENANT_KEY).to_owned();
+        let priority = priority.clamp(MIN_QUEUE_PRIORITY, MAX_QUEUE_PRIORITY);
+        let tenant_key = normalize_tenant_id(tenant_id);
         let ahead = {
             let mut inner = self.inner.lock();
             if inner.closed {
@@ -172,6 +200,11 @@ impl<T> PriorityQueue<T> {
             }
             if inner.total_len >= self.capacity {
                 return Err(SwarmError::QueueFull { capacity: self.capacity });
+            }
+            if let Some(existing) = inner.tenants.get(&tenant_key) {
+                if existing.heap.len() >= self.per_tenant_capacity {
+                    return Err(SwarmError::QueueFull { capacity: self.per_tenant_capacity });
+                }
             }
             let same_tenant_ahead =
                 inner.tenants.get(&tenant_key).map_or(0, |b| b.heap.iter().filter(|e| e.priority >= priority).count());
@@ -268,21 +301,27 @@ impl<T> PriorityQueue<T> {
         let mut found = None;
         let mut emptied_key = None;
         for (key, bucket) in &mut inner.tenants {
+            if !bucket.heap.iter().any(|e| pred(&e.item)) {
+                continue;
+            }
             let entries: Vec<Entry<T>> = std::mem::take(&mut bucket.heap).into_vec();
-            let mut rest = Vec::with_capacity(entries.len());
+            let mut rest = Vec::with_capacity(entries.len().saturating_sub(1));
             let mut min_p = i32::MAX;
             let mut max_p = i32::MIN;
+            let mut oldest: Option<Instant> = None;
             for e in entries {
                 if found.is_none() && pred(&e.item) {
                     found = Some(e.item);
                 } else {
                     min_p = min_p.min(e.priority);
                     max_p = max_p.max(e.priority);
+                    oldest = Some(oldest.map_or(e.enqueued_at, |cur| cur.min(e.enqueued_at)));
                     rest.push(e);
                 }
             }
             bucket.min_priority = min_p;
             bucket.max_priority = max_p;
+            bucket.oldest_enqueued_at = oldest;
             bucket.heap = BinaryHeap::from(rest);
             if found.is_some() {
                 if bucket.heap.is_empty() {

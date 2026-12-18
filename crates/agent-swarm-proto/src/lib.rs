@@ -280,11 +280,14 @@ pub fn policy_from_pb(p: pb::SessionPolicy) -> Result<SessionPolicy, String> {
         return Ok(SessionPolicy::default());
     };
     match mode {
-        pb::session_policy::Mode::ReuseSession(r) => Ok(SessionPolicy::ReuseSession {
-            session_id: SessionId::new(r.session_id),
-            expected_fence: r.expected_fence.map(FenceToken),
-            on_missing: on_missing_from_pb(r.on_missing)?,
-        }),
+        pb::session_policy::Mode::ReuseSession(r) => {
+            agent_swarm_core::validate_identifier("session_id", &r.session_id).map_err(|e| e.to_string())?;
+            Ok(SessionPolicy::ReuseSession {
+                session_id: SessionId::new(r.session_id),
+                expected_fence: r.expected_fence.map(FenceToken),
+                on_missing: on_missing_from_pb(r.on_missing)?,
+            })
+        }
         pb::session_policy::Mode::FreshSession(f) => Ok(SessionPolicy::FreshSession {
             reuse_warm_sandbox: f.reuse_warm_sandbox.unwrap_or(true),
             workspace_mode: workspace_from_pb(f.workspace_mode)?,
@@ -452,8 +455,19 @@ fn mcp_spec_from_pb(spec: pb::McpServerSpec) -> Result<McpServerSpec, String> {
 
 /// Convert Protobuf [`pb::TaskRequest`] into [`TaskRequest`].
 pub fn task_request_from_pb(req: pb::TaskRequest) -> Result<TaskRequest, String> {
-    let task_id = if req.task_id.trim().is_empty() { TaskId::random() } else { TaskId::new(req.task_id) };
+    let task_id = if req.task_id.trim().is_empty() {
+        TaskId::random()
+    } else {
+        agent_swarm_core::validate_identifier("task_id", &req.task_id).map_err(|e| e.to_string())?;
+        TaskId::new(req.task_id)
+    };
     let harness = harness_from_pb(req.harness.ok_or_else(|| "task request missing harness".to_owned())?)?;
+    if req.fallback_harnesses.len() > agent_swarm_core::MAX_FALLBACK_HARNESSES {
+        return Err(format!(
+            "fallback_harnesses exceeds maximum of {} entries",
+            agent_swarm_core::MAX_FALLBACK_HARNESSES
+        ));
+    }
     let mut fallback_harnesses = Vec::with_capacity(req.fallback_harnesses.len());
     for h in req.fallback_harnesses {
         fallback_harnesses.push(harness_from_pb(h)?);

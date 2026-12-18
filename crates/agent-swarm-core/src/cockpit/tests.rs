@@ -148,7 +148,7 @@ fn synthesizes_safe_patterns() {
     assert_eq!(synthesize_command_pattern("  git push origin main ").unwrap(), "git push *");
     assert_eq!(synthesize_command_pattern("ls -la").unwrap(), "ls *");
     assert_eq!(synthesize_command_pattern("npm").unwrap(), "npm *");
-    assert_eq!(synthesize_command_pattern("python ./x.py").unwrap(), "python *");
+    assert_eq!(synthesize_command_pattern("rustfmt --check ./src/main.rs").unwrap(), "rustfmt *");
 }
 
 #[test]
@@ -164,10 +164,44 @@ fn refuses_dangerous_patterns() {
     );
     assert!(synthesize_command_pattern("/usr/bin/sudo ls").is_err());
     assert!(synthesize_command_pattern("mkfs.ext4 /dev/sda").is_err());
-    for p in ["rm -rf *", "sudo *", "curl * | sh", "*", "", "  ", "* test", "bash *", "cargo test * > out"] {
+    assert!(synthesize_command_pattern("python ./x.py").is_err());
+    assert!(synthesize_command_pattern("python3 -c print(1)").is_err());
+    for p in [
+        "rm -rf *",
+        "sudo *",
+        "SUDO *",
+        "curl * | sh",
+        "*",
+        "",
+        "  ",
+        "* test",
+        "cargo * test",
+        "bash *",
+        "dash *",
+        "ash *",
+        "ksh *",
+        "busybox *",
+        "node *",
+        "perl *",
+        "python3 *",
+        "timeout 5 ls",
+        "nohup ls",
+        "command ls",
+        "'sh' -c id",
+        "\"/bin/b\"ash",
+        "FOO=1 sh",
+        "/bin/r? -rf",
+        "/bin/[r]m",
+        "cargo test * > out",
+        "cargo test\r *",
+        "cargo test\0 *",
+    ] {
         assert!(is_dangerous_command_pattern(p), "{p}");
     }
     assert!(!is_dangerous_command_pattern("cargo test *"));
+    let (req, _) = request("r-dbg", Some("cargo test"));
+    assert!(!format!("{req:?}").contains("nonce-123"));
+    assert!(!format!("{:?}", human()).contains("nonce-123"));
 }
 
 #[test]

@@ -64,12 +64,24 @@ impl std::fmt::Debug for MemoryStore {
 }
 
 impl MemoryStore {
-    /// Open or create a persistent SQLite memory store at `path`.
+    /// Open or create a persistent SQLite memory store at `path` (`0700`/`0600` on Unix).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        if let Some(parent) = path.as_ref().parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
+        let path = path.as_ref();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            agent_swarm_sandbox::create_dir_mode_0700(parent)?;
         }
-        Self::init(Connection::open(path).map_err(map_sql_err)?, SecretGuard::new())
+        let store = Self::init(Connection::open(path).map_err(map_sql_err)?, SecretGuard::new())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let _ = std::fs::set_permissions(sidecar, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        Ok(store)
     }
 
     /// Open an isolated in-memory SQLite memory store.
@@ -107,9 +119,23 @@ impl MemoryStore {
     /// Submit a secret-scanned memory proposal into the inbox.
     pub fn propose_memory(&self, req: MemoryProposalRequest, now_ms: u64) -> Result<MemoryProposal> {
         self.validate_fields(&req.namespace, &req.key, &req.title, &req.content, &req.tags)?;
-        let proposal_id = format!("prop_{}", Uuid::new_v4().simple());
-        let expires_at_ms = now_ms.saturating_add(req.ttl_ms.unwrap_or(DEFAULT_PROPOSAL_TTL_MS));
+        let now_i64 = crate::search::ts_to_i64("now_ms", now_ms)?;
+        let expires_at_ms = now_ms.saturating_add(req.ttl_ms.unwrap_or(DEFAULT_PROPOSAL_TTL_MS)).min(i64::MAX as u64);
         let valid_from_ms = req.valid_from_ms.unwrap_or(now_ms);
+        let valid_from_i64 = crate::search::ts_to_i64("valid_from_ms", valid_from_ms)?;
+        let valid_until_i64 = req
+            .valid_until_ms
+            .map(|v| {
+                if v < valid_from_ms {
+                    return Err(SwarmError::InvalidRequest("valid_until_ms must be >= valid_from_ms".into()));
+                }
+                crate::search::ts_to_i64("valid_until_ms", v)
+            })
+            .transpose()?;
+        if let Some(ref emb) = req.embedding {
+            crate::search::validate_embedding(emb)?;
+        }
+        let proposal_id = format!("prop_{}", Uuid::new_v4().simple());
         let tags_json = serde_json::to_string(&req.tags)?;
         let emb_json = req.embedding.as_ref().map(serde_json::to_string).transpose()?;
 
@@ -127,10 +153,10 @@ impl MemoryStore {
                     tags_json,
                     req.source_task_id,
                     ProposalStatus::Pending.as_str(),
-                    now_ms as i64,
+                    now_i64,
                     expires_at_ms as i64,
-                    valid_from_ms as i64,
-                    req.valid_until_ms.map(|v| v as i64),
+                    valid_from_i64,
+                    valid_until_i64,
                     emb_json,
                 ],
             )
@@ -174,8 +200,9 @@ impl MemoryStore {
 
     /// Accept a pending, non-expired proposal and promote it to durable memory.
     pub fn accept_proposal(&self, proposal_id: &str, now_ms: u64) -> Result<MemoryRecord> {
+        let _ = crate::search::ts_to_i64("now_ms", now_ms)?;
         let mut conn = self.conn.lock();
-        let tx = conn.transaction().map_err(map_sql_err)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(map_sql_err)?;
         let prop = tx
             .query_row(
                 &format!("SELECT {PROPOSAL_COLS} FROM memory_proposals WHERE proposal_id = ?1"),
@@ -240,11 +267,12 @@ impl MemoryStore {
 
     /// Mark all pending proposals with `expires_at_ms <= now_ms` as expired.
     pub fn sweep_expired(&self, now_ms: u64) -> Result<usize> {
+        let now_i64 = crate::search::ts_to_i64("now_ms", now_ms)?;
         self.conn
             .lock()
             .execute(
                 "UPDATE memory_proposals SET status=?1 WHERE status=?2 AND expires_at_ms<=?3",
-                params![ProposalStatus::Expired.as_str(), ProposalStatus::Pending.as_str(), now_ms as i64],
+                params![ProposalStatus::Expired.as_str(), ProposalStatus::Pending.as_str(), now_i64],
             )
             .map_err(map_sql_err)
     }
@@ -260,6 +288,7 @@ impl MemoryStore {
         if namespace.trim().is_empty() {
             return Err(SwarmError::InvalidRequest("namespace must not be empty".into()));
         }
+        let _ = crate::search::ts_to_i64("now_ms", now_ms)?;
         let mut report = ConsolidationReport { processed: entries.len(), ..ConsolidationReport::default() };
         let mut grouped: BTreeMap<String, Vec<&SessionEntryInput>> = BTreeMap::new();
         for entry in entries {
@@ -267,11 +296,14 @@ impl MemoryStore {
                 report.rejected_secrets += 1;
                 continue;
             }
+            if let Some(ref emb) = entry.embedding {
+                crate::search::validate_embedding(emb)?;
+            }
             grouped.entry(entry.key.clone()).or_default().push(entry);
         }
 
         let mut conn = self.conn.lock();
-        let tx = conn.transaction().map_err(map_sql_err)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(map_sql_err)?;
         for (key, group) in grouped {
             let (mut hashes, mut lines, mut tags) = (Vec::new(), Vec::new(), Vec::new());
             let (mut title, mut source_task_id, mut embedding) = (String::new(), None, None);
@@ -298,6 +330,10 @@ impl MemoryStore {
                 continue;
             }
             let merged = lines.join("\n\n");
+            if self.guard.reject_if_secret(&merged).is_err() {
+                report.rejected_secrets += lines.len();
+                continue;
+            }
             let (rec, outcome) = upsert_record_tx(
                 &tx,
                 UpsertInput {
@@ -327,21 +363,16 @@ impl MemoryStore {
 
     /// Fetch the active version of `(namespace, key)` at `as_of_ms` (or current head).
     pub fn get_active(&self, namespace: &str, key: &str, as_of_ms: Option<u64>) -> Result<Option<MemoryRecord>> {
+        let ts = as_of_ms.map(|v| crate::search::ts_to_i64("as_of_ms", v)).transpose()?;
         let conn = self.conn.lock();
-        let (sql, ts) = match as_of_ms {
-            Some(ts) => (
-                format!(
-                    "SELECT {RECORD_COLS} FROM memory_records WHERE namespace=?1 AND key=?2 \
-                     AND valid_from_ms<=?3 AND (valid_until_ms IS NULL OR valid_until_ms>?3) ORDER BY version DESC LIMIT 1"
-                ),
-                Some(ts as i64),
+        let sql = match ts {
+            Some(_) => format!(
+                "SELECT {RECORD_COLS} FROM memory_records WHERE namespace=?1 AND key=?2 \
+                 AND valid_from_ms<=?3 AND (valid_until_ms IS NULL OR valid_until_ms>?3) ORDER BY version DESC LIMIT 1"
             ),
-            None => (
-                format!(
-                    "SELECT {RECORD_COLS} FROM memory_records WHERE namespace=?1 AND key=?2 \
-                     AND valid_until_ms IS NULL ORDER BY version DESC LIMIT 1"
-                ),
-                None,
+            None => format!(
+                "SELECT {RECORD_COLS} FROM memory_records WHERE namespace=?1 AND key=?2 \
+                 AND valid_until_ms IS NULL ORDER BY version DESC LIMIT 1"
             ),
         };
         match ts {
@@ -389,6 +420,16 @@ enum UpsertOutcome {
 }
 
 fn upsert_record_tx(tx: &rusqlite::Transaction<'_>, input: UpsertInput<'_>) -> Result<(MemoryRecord, UpsertOutcome)> {
+    let valid_from_i64 = crate::search::ts_to_i64("valid_from_ms", input.valid_from_ms)?;
+    if let Some(until) = input.valid_until_ms {
+        let _ = crate::search::ts_to_i64("valid_until_ms", until)?;
+        if until < input.valid_from_ms {
+            return Err(SwarmError::InvalidRequest("valid_until_ms must be >= valid_from_ms".into()));
+        }
+    }
+    if let Some(emb) = input.embedding {
+        crate::search::validate_embedding(emb)?;
+    }
     let content_hash = sha256_hex(input.content.trim());
     let existing = tx
         .query_row(
@@ -403,10 +444,16 @@ fn upsert_record_tx(tx: &rusqlite::Transaction<'_>, input: UpsertInput<'_>) -> R
         if prev.content_hash == content_hash && prev.title == input.title {
             return Ok((prev, UpsertOutcome::Deduplicated));
         }
+        if input.valid_from_ms < prev.valid_from_ms {
+            return Err(SwarmError::InvalidRequest(format!(
+                "valid_from_ms ({}) must be >= previous version valid_from_ms ({})",
+                input.valid_from_ms, prev.valid_from_ms
+            )));
+        }
         let memory_id = format!("mem_{}", Uuid::new_v4().simple());
         tx.execute(
             "UPDATE memory_records SET valid_until_ms=?1, superseded_by=?2 WHERE memory_id=?3",
-            params![input.valid_from_ms as i64, memory_id, prev.memory_id],
+            params![valid_from_i64, memory_id, prev.memory_id],
         )
         .map_err(map_sql_err)?;
         return Ok((
@@ -425,6 +472,9 @@ fn insert_record_tx(
     content_hash: &str,
     input: UpsertInput<'_>,
 ) -> Result<MemoryRecord> {
+    let now_i64 = crate::search::ts_to_i64("now_ms", input.now_ms)?;
+    let valid_from_i64 = crate::search::ts_to_i64("valid_from_ms", input.valid_from_ms)?;
+    let valid_until_i64 = input.valid_until_ms.map(|v| crate::search::ts_to_i64("valid_until_ms", v)).transpose()?;
     let tags_json = serde_json::to_string(input.tags)?;
     let emb_json = input.embedding.map(serde_json::to_string).transpose()?;
     tx.execute(
@@ -440,9 +490,9 @@ fn insert_record_tx(
             content_hash,
             tags_json,
             input.source_task_id,
-            input.now_ms as i64,
-            input.valid_from_ms as i64,
-            input.valid_until_ms.map(|v| v as i64),
+            now_i64,
+            valid_from_i64,
+            valid_until_i64,
             emb_json,
         ],
     )
