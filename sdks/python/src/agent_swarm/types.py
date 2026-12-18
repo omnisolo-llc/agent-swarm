@@ -62,7 +62,7 @@ __all__ = [
 # Scalars / enums (string literals on the wire)
 # ---------------------------------------------------------------------------
 
-#: ``acp_v1 | codex | claude_code | open_code | goose | custom:<name>``
+#: ``acp_v1 | codex | claude_code | open_code | goose | direct_api | custom:<name>``
 HarnessKind = str
 
 SandboxTier = Literal["local_process", "os_sandbox", "container", "gvisor", "micro_vm", "k8s_sandbox"]
@@ -76,7 +76,7 @@ TurnRole = Literal["system", "user", "assistant", "tool"]
 ImportMode = Literal["native_resume", "prompt_envelope"]
 SlotState = Literal["idle", "busy", "draining"]
 
-HARNESS_KINDS: tuple[str, ...] = ("acp_v1", "codex", "claude_code", "open_code", "goose")
+HARNESS_KINDS: tuple[str, ...] = ("acp_v1", "codex", "claude_code", "open_code", "goose", "direct_api")
 #: Ordered weakest -> strongest.
 SANDBOX_TIERS: tuple[str, ...] = ("local_process", "os_sandbox", "container", "gvisor", "micro_vm", "k8s_sandbox")
 ISOLATION_MODES: tuple[str, ...] = ("shared_sandbox", "per_session_microvm")
