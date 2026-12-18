@@ -925,6 +925,36 @@ impl MicroVmProvider {
         };
         if t.is_configured() { Ok(t) } else { Err(not_configured("guest exec command")) }
     }
+
+    async fn set_vm_state(&self, handle: &SandboxHandle, paused: bool) -> Result<()> {
+        self.check_handle(handle)?;
+        let (fc_state, action, missing_msg) = if paused {
+            ("Paused", "pause", "boxlite pause template")
+        } else {
+            ("Resumed", "resume", "boxlite resume template")
+        };
+        match &self.cfg.backend {
+            MicroVmBackendConfig::Boxlite(b) if b.binary.is_some() => {
+                let tmpl = if paused { &b.pause } else { &b.resume };
+                if !tmpl.is_configured() {
+                    return Err(not_configured(missing_msg));
+                }
+                self.run_host(tmpl.render(&self.vars(&handle.id, handle.native_id.as_deref(), None, "")))
+                    .await
+                    .map(|_| ())
+            }
+            MicroVmBackendConfig::Firecracker(f) => {
+                let fc = f.firecracker_bin.as_deref().ok_or_else(|| not_configured("firecracker binary"))?;
+                let call = ApiCall { method: "PATCH".into(), path: "/vm".into(), body: json!({ "state": fc_state }) };
+                uds_call(&Self::fc_paths(f, fc, &handle.id).1, &call, self.cfg.timeout_ms).await
+            }
+            MicroVmBackendConfig::E2b(_) => {
+                let plan = self.e2b_lifecycle_plan(handle.native_id.as_deref().unwrap_or(&handle.id), action)?;
+                expect_2xx(self.execute_http(&plan).await?.0, action)
+            }
+            MicroVmBackendConfig::Boxlite(_) => Err(not_configured(missing_msg)),
+        }
+    }
 }
 
 #[async_trait]
@@ -1075,43 +1105,11 @@ impl SandboxProvider for MicroVmProvider {
     }
 
     async fn pause(&self, handle: &SandboxHandle) -> Result<()> {
-        self.check_handle(handle)?;
-        match &self.cfg.backend {
-            MicroVmBackendConfig::Boxlite(b) if b.pause.is_configured() && b.binary.is_some() => self
-                .run_host(b.pause.render(&self.vars(&handle.id, handle.native_id.as_deref(), None, "")))
-                .await
-                .map(|_| ()),
-            MicroVmBackendConfig::Firecracker(f) => {
-                let fc = f.firecracker_bin.as_deref().ok_or_else(|| not_configured("firecracker binary"))?;
-                let call = ApiCall { method: "PATCH".into(), path: "/vm".into(), body: json!({ "state": "Paused" }) };
-                uds_call(&Self::fc_paths(f, fc, &handle.id).1, &call, self.cfg.timeout_ms).await
-            }
-            MicroVmBackendConfig::E2b(_) => {
-                let plan = self.e2b_lifecycle_plan(handle.native_id.as_deref().unwrap_or(&handle.id), "pause")?;
-                expect_2xx(self.execute_http(&plan).await?.0, "pause")
-            }
-            MicroVmBackendConfig::Boxlite(_) => Err(not_configured("boxlite pause template")),
-        }
+        self.set_vm_state(handle, true).await
     }
 
     async fn resume(&self, handle: &SandboxHandle) -> Result<()> {
-        self.check_handle(handle)?;
-        match &self.cfg.backend {
-            MicroVmBackendConfig::Boxlite(b) if b.resume.is_configured() && b.binary.is_some() => self
-                .run_host(b.resume.render(&self.vars(&handle.id, handle.native_id.as_deref(), None, "")))
-                .await
-                .map(|_| ()),
-            MicroVmBackendConfig::Firecracker(f) => {
-                let fc = f.firecracker_bin.as_deref().ok_or_else(|| not_configured("firecracker binary"))?;
-                let call = ApiCall { method: "PATCH".into(), path: "/vm".into(), body: json!({ "state": "Resumed" }) };
-                uds_call(&Self::fc_paths(f, fc, &handle.id).1, &call, self.cfg.timeout_ms).await
-            }
-            MicroVmBackendConfig::E2b(_) => {
-                let plan = self.e2b_lifecycle_plan(handle.native_id.as_deref().unwrap_or(&handle.id), "resume")?;
-                expect_2xx(self.execute_http(&plan).await?.0, "resume")
-            }
-            MicroVmBackendConfig::Boxlite(_) => Err(not_configured("boxlite resume template")),
-        }
+        self.set_vm_state(handle, false).await
     }
 
     async fn destroy(&self, handle: &SandboxHandle) -> Result<()> {
