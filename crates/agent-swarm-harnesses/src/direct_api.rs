@@ -4,21 +4,33 @@
 //! `direct_api` through one unified Protobuf RPC & SDK without duplicating
 //! HTTP/auth/retry/failover logic in every application.
 
-use crate::driver::{AgentHarnessDriver, LiveSession, SessionContext, TurnOutcome};
+#[path = "direct_api_net.rs"]
+mod net;
+#[cfg(test)]
+#[path = "direct_api_tests.rs"]
+mod tests;
+
+use self::net::{
+    ValidatingResolver, env_value, error_is_egress_blocked, is_loopback_url, join_endpoint, resolve_url_candidate,
+    sanitize_single_line, session_env_value, validate_upstream_url,
+};
+use crate::driver::{
+    AgentHarnessDriver, DEFAULT_ENVELOPE_BYTES, ImportedSession, LiveSession, SessionContext, TurnOutcome,
+};
+use crate::redact::scrub_error;
 use agent_swarm_core::{
     CapsuleTurn, FenceToken, HarnessCapabilities, HarnessKind, Result, SessionCapsule, SessionId, SwarmError,
     SwarmEventKind, TurnRole, Usage,
 };
-use agent_swarm_sandbox::LeakRedactor;
+use agent_swarm_sandbox::{LeakRedactor, truncate_chars};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
 /// Default base URL when neither config nor environment overrides it.
 pub const DEFAULT_DIRECT_API_BASE_URL: &str = "https://api.openai.com/v1";
@@ -26,6 +38,31 @@ pub const DEFAULT_DIRECT_API_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_DIRECT_API_TIMEOUT_SECS: u64 = 150;
 /// Maximum response payload read from upstream HTTP endpoints (8 MiB).
 pub const MAX_DIRECT_API_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum HTTP error body prefix scanned for diagnostic snippets (64 KiB).
+const MAX_DIRECT_API_ERROR_SCAN_BYTES: usize = 64 * 1024;
+/// Maximum initial allocation when pre-sizing the streaming response buffer (64 KiB).
+const MAX_INITIAL_RESPONSE_CAP: usize = 64 * 1024;
+/// Maximum user/assistant turn pairs retained in per-session conversation history.
+pub const MAX_DIRECT_API_HISTORY_TURNS: usize = 256;
+/// Maximum total UTF-8 bytes retained across per-session conversation history (4 MiB).
+pub const MAX_DIRECT_API_HISTORY_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum length (in bytes) accepted for [`META_JSON_SCHEMA_NAME`].
+const MAX_SCHEMA_NAME_LEN: usize = 256;
+
+const BASE_URL_ENV_KEYS: &[&str] = &["DIRECT_API_BASE_URL", "OPENAI_BASE_URL"];
+const RESPONSES_URL_ENV_KEYS: &[&str] = &["DIRECT_API_RESPONSES_URL", "OPENAI_RESPONSES_URL"];
+const CHAT_URL_ENV_KEYS: &[&str] = &["DIRECT_API_CHAT_URL", "OPENAI_CHAT_URL"];
+const API_KEY_ENV_KEYS: &[&str] = &["OPENAI_API_KEY", "DIRECT_API_API_KEY"];
+
+/// Whether `key` is a session environment variable that can override a [`DirectApiDriver`]
+/// endpoint URL (compared case-insensitively so no spelling of an override survives stripping).
+#[must_use]
+pub fn is_url_override_env_key(key: &str) -> bool {
+    [BASE_URL_ENV_KEYS, RESPONSES_URL_ENV_KEYS, CHAT_URL_ENV_KEYS]
+        .iter()
+        .flat_map(|keys| keys.iter())
+        .any(|k| k.eq_ignore_ascii_case(key))
+}
 
 /// Metadata keys honored by [`DirectApiDriver`] when callers pass structured hints.
 pub const META_SYSTEM_PROMPT: &str = "system_prompt";
@@ -68,13 +105,16 @@ impl DirectApiWireApi {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectApiConfig {
     /// Base URL (e.g. `https://api.example.com/v1`). Falls back to `DIRECT_API_BASE_URL`
-    /// or `OPENAI_BASE_URL` in session/daemon env, else [`DEFAULT_DIRECT_API_BASE_URL`].
+    /// or `OPENAI_BASE_URL` in daemon env (and session env only when
+    /// `allow_env_url_override = true`), else [`DEFAULT_DIRECT_API_BASE_URL`].
     #[serde(default)]
     pub base_url: Option<String>,
-    /// Explicit `/responses` URL override (falls back to `OPENAI_RESPONSES_URL`).
+    /// Explicit `/responses` URL override (falls back to `DIRECT_API_RESPONSES_URL` or
+    /// `OPENAI_RESPONSES_URL`).
     #[serde(default)]
     pub responses_url: Option<String>,
-    /// Explicit `/chat/completions` URL override (falls back to `OPENAI_CHAT_URL`).
+    /// Explicit `/chat/completions` URL override (falls back to `DIRECT_API_CHAT_URL` or
+    /// `OPENAI_CHAT_URL`).
     #[serde(default)]
     pub chat_url: Option<String>,
     /// Default model when `TaskRequest.model` is omitted (falls back to `DIRECT_API_MODEL`
@@ -90,14 +130,21 @@ pub struct DirectApiConfig {
     /// Per-HTTP-request timeout in seconds (clamped `5..=1800`).
     #[serde(default = "default_timeout_secs")]
     pub request_timeout_secs: u64,
-    /// Allow RFC1918/ULA private HTTP endpoints (loopback is always allowed for local
-    /// inference servers; link-local/IMDS/multicast/unspecified are always rejected).
+    /// Allow RFC1918/ULA/CGNAT private HTTP endpoints (operator-configured loopback is
+    /// allowed for local inference servers; link-local/IMDS/multicast/unspecified are
+    /// always rejected).
     #[serde(default)]
     pub allow_private_endpoints: bool,
     /// Allow calling remote HTTPS endpoints without a Bearer API key (default: `false`,
     /// fail-closed). Loopback local inference endpoints do not require a key.
     #[serde(default)]
     pub allow_unauthenticated: bool,
+    /// Allow per-session `ctx.env` URL overrides (`DIRECT_API_*_URL`, `OPENAI_*_URL`)
+    /// (default: `false`, fail-closed). Even when enabled, a session-supplied URL never
+    /// falls back to host process API keys and requires `allow_private_endpoints = true`
+    /// for loopback targets.
+    #[serde(default)]
+    pub allow_env_url_override: bool,
 }
 
 fn default_timeout_secs() -> u64 {
@@ -116,6 +163,7 @@ impl Default for DirectApiConfig {
             request_timeout_secs: DEFAULT_DIRECT_API_TIMEOUT_SECS,
             allow_private_endpoints: false,
             allow_unauthenticated: false,
+            allow_env_url_override: false,
         }
     }
 }
@@ -160,6 +208,15 @@ impl AgentHarnessDriver for DirectApiDriver {
     async fn resume_session(&self, ctx: SessionContext, _native_handle: &str) -> Result<Box<dyn LiveSession>> {
         self.start_session(ctx).await
     }
+
+    /// Keeps the capsule envelope inside the session: an explicit [`META_USER_PROMPT`] replaces
+    /// the caller-composed first prompt, which would otherwise drop the imported history.
+    async fn import_capsule(&self, ctx: SessionContext, capsule: &SessionCapsule) -> Result<ImportedSession> {
+        let (report, envelope) = capsule.plan_import(&self.kind(), false, DEFAULT_ENVELOPE_BYTES);
+        let mut session = DirectApiSession::from_context(&self.cfg, ctx)?;
+        session.import_envelope = envelope;
+        Ok(ImportedSession { session: Box::new(session), report, preamble: None })
+    }
 }
 
 struct DirectApiSession {
@@ -177,42 +234,67 @@ struct DirectApiSession {
     redactor: LeakRedactor,
     events_tx: broadcast::Sender<SwarmEventKind>,
     cancel: CancellationToken,
-    history: Vec<(TurnRole, String)>,
+    history: VecDeque<(TurnRole, String)>,
+    history_bytes: usize,
     used_explicit_user_prompt: bool,
+    import_envelope: Option<String>,
     alive: bool,
 }
 
 impl DirectApiSession {
     fn from_context(cfg: &DirectApiConfig, ctx: SessionContext) -> Result<Self> {
-        let redactor = ctx.effective_redactor(None);
-        let base_raw = cfg
-            .base_url
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| lookup_env(&ctx.env, &["DIRECT_API_BASE_URL", "OPENAI_BASE_URL"]))
-            .unwrap_or_else(|| DEFAULT_DIRECT_API_BASE_URL.to_owned());
+        Self::from_context_with_host_env(cfg, ctx, |key| std::env::var(key).ok())
+    }
 
-        let responses_raw = cfg
-            .responses_url
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| lookup_env(&ctx.env, &["DIRECT_API_RESPONSES_URL", "OPENAI_RESPONSES_URL"]))
-            .unwrap_or_else(|| join_endpoint(&base_raw, "responses"));
+    fn from_context_with_host_env<F>(cfg: &DirectApiConfig, ctx: SessionContext, host_env: F) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let allow_override = cfg.allow_env_url_override;
+        let (base_raw, base_from_ctx) =
+            resolve_url_candidate(cfg.base_url.as_deref(), &ctx.env, &host_env, BASE_URL_ENV_KEYS, allow_override)
+                .unwrap_or_else(|| (DEFAULT_DIRECT_API_BASE_URL.to_owned(), false));
+        let (responses_raw, responses_from_ctx) = resolve_url_candidate(
+            cfg.responses_url.as_deref(),
+            &ctx.env,
+            &host_env,
+            RESPONSES_URL_ENV_KEYS,
+            allow_override,
+        )
+        .unwrap_or_else(|| (join_endpoint(&base_raw, "responses"), base_from_ctx));
+        let (chat_raw, chat_from_ctx) =
+            resolve_url_candidate(cfg.chat_url.as_deref(), &ctx.env, &host_env, CHAT_URL_ENV_KEYS, allow_override)
+                .unwrap_or_else(|| (join_endpoint(&base_raw, "chat/completions"), base_from_ctx));
 
-        let chat_raw = cfg
-            .chat_url
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| lookup_env(&ctx.env, &["DIRECT_API_CHAT_URL", "OPENAI_CHAT_URL"]))
-            .unwrap_or_else(|| join_endpoint(&base_raw, "chat/completions"));
+        // A session-supplied URL never receives a host process API key, and may only target
+        // loopback when the operator also allows private endpoints.
+        let api_key_raw = if responses_from_ctx || chat_from_ctx {
+            session_env_value(&ctx.env, API_KEY_ENV_KEYS)
+        } else {
+            env_value(&ctx.env, &host_env, API_KEY_ENV_KEYS)
+        };
+        // Host process keys are not part of `ctx.env`, so register the key explicitly.
+        let key_secret: BTreeMap<String, String> =
+            api_key_raw.iter().map(|k| ("DIRECT_API_API_KEY".to_owned(), k.trim().to_owned())).collect();
+        let redactor = ctx.effective_redactor(Some(&key_secret));
+        let scrub = |e: SwarmError| scrub_error(&redactor, e);
 
-        let responses_url = validate_upstream_url(&responses_raw, cfg.allow_private_endpoints)?;
-        let chat_url = validate_upstream_url(&chat_raw, cfg.allow_private_endpoints)?;
+        let responses_allow_loopback = !responses_from_ctx || cfg.allow_private_endpoints;
+        let chat_allow_loopback = !chat_from_ctx || cfg.allow_private_endpoints;
+        let responses_url =
+            validate_upstream_url(&responses_raw, cfg.allow_private_endpoints, responses_allow_loopback)
+                .map_err(&scrub)?;
+        let chat_url =
+            validate_upstream_url(&chat_raw, cfg.allow_private_endpoints, chat_allow_loopback).map_err(&scrub)?;
 
-        let api_key = lookup_env(&ctx.env, &["OPENAI_API_KEY", "DIRECT_API_API_KEY"]);
+        let api_key = api_key_raw.map(|raw| sanitize_single_line(&raw, "api_key")).transpose()?;
+        if let Some(key) = &api_key
+            && reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")).is_err()
+        {
+            return Err(SwarmError::InvalidRequest(
+                "direct_api api_key contains invalid HTTP header characters".into(),
+            ));
+        }
         let is_loopback = is_loopback_url(&responses_url) && is_loopback_url(&chat_url);
         if api_key.is_none() && !is_loopback && !cfg.allow_unauthenticated {
             return Err(SwarmError::Harness(
@@ -220,31 +302,31 @@ impl DirectApiSession {
             ));
         }
 
-        let model = ctx
+        let non_blank = |s: &&str| !s.trim().is_empty();
+        let model_raw = ctx
             .model
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(non_blank)
+            .or(cfg.default_model.as_deref().filter(non_blank))
             .map(ToOwned::to_owned)
-            .or_else(|| cfg.default_model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned))
-            .or_else(|| lookup_env(&ctx.env, &["DIRECT_API_MODEL", "OPENAI_MODEL"]))
+            .or_else(|| env_value(&ctx.env, &host_env, &["DIRECT_API_MODEL", "OPENAI_MODEL"]))
             .ok_or_else(|| {
                 SwarmError::InvalidRequest("direct_api requires a model (TaskRequest.model or default_model)".into())
             })?;
+        let model = sanitize_single_line(&model_raw, "model")?;
 
         let reasoning_effort = ctx
             .metadata
             .get(META_REASONING_EFFORT)
             .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(non_blank)
+            .or(cfg.default_reasoning_effort.as_deref().filter(non_blank))
             .map(ToOwned::to_owned)
-            .or_else(|| {
-                cfg.default_reasoning_effort.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned)
-            })
-            .or_else(|| lookup_env(&ctx.env, &["DIRECT_API_REASONING_EFFORT", "OPENAI_REASONING_EFFORT"]));
+            .or_else(|| env_value(&ctx.env, &host_env, &["DIRECT_API_REASONING_EFFORT", "OPENAI_REASONING_EFFORT"]))
+            .map(|raw| sanitize_single_line(&raw, "reasoning_effort"))
+            .transpose()?;
 
-        let wire_api = lookup_env(&ctx.env, &["DIRECT_API_WIRE_API", "OPENAI_WIRE_API"])
+        let wire_api = env_value(&ctx.env, &host_env, &["DIRECT_API_WIRE_API", "OPENAI_WIRE_API"])
             .and_then(|v| DirectApiWireApi::parse_env(&v))
             .unwrap_or(cfg.wire_api);
 
@@ -258,23 +340,33 @@ impl DirectApiSession {
                 let parsed: Value = serde_json::from_str(raw_schema).map_err(|e| {
                     SwarmError::InvalidRequest(format!("invalid `{META_JSON_SCHEMA}` JSON metadata: {e}"))
                 })?;
-                let schema_name = ctx
-                    .metadata
-                    .get(META_JSON_SCHEMA_NAME)
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("structured_response")
-                    .to_owned();
+                let schema_name = match ctx.metadata.get(META_JSON_SCHEMA_NAME).map(String::as_str).filter(non_blank) {
+                    Some(raw_name) => sanitize_single_line(raw_name, "json_schema_name")?,
+                    None => "structured_response".to_owned(),
+                };
+                if schema_name.len() > MAX_SCHEMA_NAME_LEN {
+                    return Err(SwarmError::InvalidRequest(format!(
+                        "direct_api json_schema_name exceeds {MAX_SCHEMA_NAME_LEN} bytes"
+                    )));
+                }
                 Some((schema_name, parsed))
             }
             None => None,
         };
 
         let timeout = Duration::from_secs(cfg.request_timeout_secs.clamp(5, 1800));
+        let resolver =
+            ValidatingResolver::new(cfg.allow_private_endpoints, responses_allow_loopback || chat_allow_loopback);
         let http = reqwest::Client::builder()
             .timeout(timeout)
+            .connect_timeout(timeout.min(Duration::from_secs(30)))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(resolver))
             .build()
-            .map_err(|e| SwarmError::Harness(format!("failed building direct_api HTTP client: {e}")))?;
+            .map_err(|e| {
+                SwarmError::Harness(redactor.redact(&format!("failed building direct_api HTTP client: {e}")))
+            })?;
 
         let (events_tx, _) = broadcast::channel(32);
         Ok(Self {
@@ -292,10 +384,32 @@ impl DirectApiSession {
             redactor,
             events_tx,
             cancel: CancellationToken::new(),
-            history: Vec::new(),
+            history: VecDeque::new(),
+            history_bytes: 0,
             used_explicit_user_prompt: false,
+            import_envelope: None,
             alive: true,
         })
+    }
+
+    fn push_history(&mut self, user: String, assistant: String) {
+        let pair_bytes = user.len().saturating_add(assistant.len());
+        if pair_bytes > MAX_DIRECT_API_HISTORY_BYTES {
+            self.history.clear();
+            self.history_bytes = 0;
+            return;
+        }
+        self.history.push_back((TurnRole::User, user));
+        self.history.push_back((TurnRole::Assistant, assistant));
+        self.history_bytes = self.history_bytes.saturating_add(pair_bytes);
+        while self.history.len() > MAX_DIRECT_API_HISTORY_TURNS * 2 || self.history_bytes > MAX_DIRECT_API_HISTORY_BYTES
+        {
+            for _ in 0..2 {
+                if let Some((_, evicted)) = self.history.pop_front() {
+                    self.history_bytes = self.history_bytes.saturating_sub(evicted.len());
+                }
+            }
+        }
     }
 
     async fn call_responses(&self, user_text: &str) -> std::result::Result<TurnOutcome, UpstreamCallError> {
@@ -342,8 +456,7 @@ impl DirectApiSession {
             UpstreamCallError::fatal(SwarmError::Protocol("responses payload missing assistant text".into()))
         })?;
         let usage = extract_usage(&parsed);
-        let stop_reason =
-            parsed.get("status").and_then(Value::as_str).map_or_else(|| "end_turn".to_owned(), ToOwned::to_owned);
+        let stop_reason = self.redactor.redact(parsed.get("status").and_then(Value::as_str).unwrap_or("end_turn"));
         Ok(TurnOutcome { text: self.redactor.redact(&text), stop_reason, usage, ..TurnOutcome::default() })
     }
 
@@ -392,13 +505,14 @@ impl DirectApiSession {
             UpstreamCallError::fatal(SwarmError::Protocol("chat/completions payload missing assistant content".into()))
         })?;
         let usage = extract_usage(&parsed);
-        let stop_reason = parsed
+        let raw_stop = parsed
             .get("choices")
             .and_then(Value::as_array)
             .and_then(|c| c.first())
             .and_then(|c| c.get("finish_reason"))
             .and_then(Value::as_str)
-            .map_or_else(|| "end_turn".to_owned(), ToOwned::to_owned);
+            .unwrap_or("end_turn");
+        let stop_reason = self.redactor.redact(raw_stop);
         Ok(TurnOutcome { text: self.redactor.redact(&text), stop_reason, usage, ..TurnOutcome::default() })
     }
 
@@ -411,11 +525,14 @@ impl DirectApiSession {
         if let Some(ref key) = self.api_key {
             req = req.bearer_auth(key);
         }
-        let resp = tokio::select! {
+        let mut resp = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(UpstreamCallError::fatal(SwarmError::Cancelled)),
             res = req.send() => res.map_err(|e| {
-                UpstreamCallError::fatal(SwarmError::Harness(self.redactor.redact(&format!("direct_api transport error: {e}"))))
+                let blocked = error_is_egress_blocked(&e);
+                let msg = self.redactor.redact(&format!("direct_api transport error: {}", e.without_url()));
+                let err = if blocked { SwarmError::EgressBlocked(msg) } else { SwarmError::Harness(msg) };
+                UpstreamCallError::fatal(err)
             })?,
         };
         let status = resp.status();
@@ -426,20 +543,35 @@ impl DirectApiSession {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(|secs| secs.saturating_mul(1_000));
 
-        let bytes = tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => return Err(UpstreamCallError::fatal(SwarmError::Cancelled)),
-            res = resp.bytes() => res.map_err(|e| {
-                UpstreamCallError::fatal(SwarmError::Harness(self.redactor.redact(&format!("direct_api body read error: {e}"))))
-            })?,
-        };
-        if bytes.len() > MAX_DIRECT_API_RESPONSE_BYTES {
+        if let Some(len) = resp.content_length()
+            && len > MAX_DIRECT_API_RESPONSE_BYTES as u64
+        {
             return Err(UpstreamCallError::fatal(SwarmError::Protocol(format!(
-                "direct_api response exceeded {} bytes",
-                MAX_DIRECT_API_RESPONSE_BYTES
+                "direct_api response exceeded {MAX_DIRECT_API_RESPONSE_BYTES} bytes"
             ))));
         }
-        Ok((status, retry_after_ms, bytes.to_vec()))
+
+        let initial_cap =
+            resp.content_length().and_then(|n| usize::try_from(n).ok()).map_or(0, |n| n.min(MAX_INITIAL_RESPONSE_CAP));
+        let mut buf = Vec::with_capacity(initial_cap);
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Err(UpstreamCallError::fatal(SwarmError::Cancelled)),
+                res = resp.chunk() => res.map_err(|e| {
+                    let msg = self.redactor.redact(&format!("direct_api body read error: {}", e.without_url()));
+                    UpstreamCallError::fatal(SwarmError::Harness(msg))
+                })?,
+            };
+            let Some(chunk) = next else { break };
+            if buf.len().saturating_add(chunk.len()) > MAX_DIRECT_API_RESPONSE_BYTES {
+                return Err(UpstreamCallError::fatal(SwarmError::Protocol(format!(
+                    "direct_api response exceeded {MAX_DIRECT_API_RESPONSE_BYTES} bytes"
+                ))));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok((status, retry_after_ms, buf))
     }
 }
 
@@ -466,11 +598,12 @@ impl LiveSession for DirectApiSession {
             return Err(SwarmError::Cancelled);
         }
 
-        let effective_user = if !self.used_explicit_user_prompt {
-            self.used_explicit_user_prompt = true;
-            self.explicit_user_prompt.as_deref().unwrap_or(text).to_owned()
-        } else {
-            text.to_owned()
+        // The explicit prompt and capsule envelope are only consumed once a turn succeeds, so a
+        // failed first turn can be retried without losing either.
+        let first_turn_prompt = self.explicit_user_prompt.as_deref().filter(|_| !self.used_explicit_user_prompt);
+        let effective_user = match &self.import_envelope {
+            Some(envelope) => format!("{envelope}\n{}", first_turn_prompt.unwrap_or(text)),
+            None => first_turn_prompt.unwrap_or(text).to_owned(),
         };
 
         let res = match self.wire_api {
@@ -485,8 +618,9 @@ impl LiveSession for DirectApiSession {
 
         match res {
             Ok(outcome) => {
-                self.history.push((TurnRole::User, effective_user));
-                self.history.push((TurnRole::Assistant, outcome.text.clone()));
+                self.used_explicit_user_prompt = true;
+                self.import_envelope = None;
+                self.push_history(effective_user, outcome.text.clone());
                 let _ = self.events_tx.send(SwarmEventKind::AgentMessageChunk { text: outcome.text.clone() });
                 Ok(outcome)
             }
@@ -510,7 +644,7 @@ impl LiveSession for DirectApiSession {
     async fn export_capsule(&self) -> Result<SessionCapsule> {
         let mut capsule = SessionCapsule::new(self.session_id.clone(), HarnessKind::DirectApi, FenceToken::ZERO);
         for (role, text) in &self.history {
-            capsule.turns.push(CapsuleTurn { role: *role, content: text.clone() });
+            capsule.turns.push(CapsuleTurn { role: *role, content: self.redactor.redact(text) });
         }
         Ok(capsule)
     }
@@ -544,8 +678,9 @@ fn classify_http_error(
     raw: &[u8],
     redactor: &LeakRedactor,
 ) -> UpstreamCallError {
-    let snippet_raw = String::from_utf8_lossy(raw);
-    let snippet: String = redactor.redact(&snippet_raw).chars().take(400).collect();
+    let bounded = &raw[..raw.len().min(MAX_DIRECT_API_ERROR_SCAN_BYTES)];
+    let redacted = redactor.redact(&String::from_utf8_lossy(bounded));
+    let snippet = truncate_chars(&redacted, 400);
     let lower = snippet.to_ascii_lowercase();
 
     if status == 429
@@ -561,111 +696,6 @@ fn classify_http_error(
         err: SwarmError::Harness(format!("direct_api {endpoint_label} HTTP {status}: {snippet}")),
         retry_chat_completions,
     }
-}
-
-fn lookup_env(session_env: &BTreeMap<String, String>, keys: &[&str]) -> Option<String> {
-    for key in keys {
-        if let Some(v) = session_env.get(*key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            return Some(v.to_owned());
-        }
-        if let Ok(v) = std::env::var(key) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn join_endpoint(base: &str, suffix: &str) -> String {
-    let trimmed = base.trim().trim_end_matches('/');
-    let suffix = suffix.trim_start_matches('/');
-    format!("{trimmed}/{suffix}")
-}
-
-fn is_rfc1918_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
-}
-
-fn is_link_local_or_imds(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            (o[0] == 169 && o[1] == 254) || (o == [100, 100, 100, 200])
-        }
-        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
-    }
-}
-
-fn is_ula_v6(ip: Ipv6Addr) -> bool {
-    (ip.segments()[0] & 0xfe00) == 0xfc00
-}
-
-fn is_loopback_url(url_str: &str) -> bool {
-    let Ok(parsed) = Url::parse(url_str) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    if host == "localhost" || host.ends_with(".localhost") {
-        return true;
-    }
-    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-}
-
-fn validate_upstream_url(raw: &str, allow_private_endpoints: bool) -> Result<String> {
-    let trimmed = raw.trim();
-    let parsed = Url::parse(trimmed)
-        .map_err(|e| SwarmError::InvalidRequest(format!("invalid direct_api URL `{trimmed}`: {e}")))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(SwarmError::InvalidRequest(format!(
-            "direct_api URL scheme `{}` must be http or https",
-            parsed.scheme()
-        )));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(SwarmError::InvalidRequest("direct_api URL must not contain embedded credentials".into()));
-    }
-    let host = parsed
-        .host_str()
-        .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| SwarmError::InvalidRequest("direct_api URL missing host".into()))?;
-
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        let mapped = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-            other => other,
-        };
-        if mapped.is_unspecified() || mapped.is_multicast() || is_link_local_or_imds(mapped) {
-            return Err(SwarmError::EgressBlocked(format!(
-                "direct_api endpoint `{host}` blocked (unspecified/multicast/link-local/IMDS)"
-            )));
-        }
-        let is_private = match mapped {
-            IpAddr::V4(v4) => is_rfc1918_v4(v4),
-            IpAddr::V6(v6) => is_ula_v6(v6),
-        };
-        if is_private && !allow_private_endpoints {
-            return Err(SwarmError::EgressBlocked(format!(
-                "direct_api private endpoint `{host}` blocked unless allow_private_endpoints=true"
-            )));
-        }
-    } else if host == "metadata" || host == "metadata.internal" || host.ends_with(".metadata.internal") {
-        return Err(SwarmError::EgressBlocked(format!("direct_api metadata host `{host}` blocked")));
-    }
-
-    if parsed.scheme() == "http" && !is_loopback_url(trimmed) && !allow_private_endpoints {
-        return Err(SwarmError::InvalidRequest(
-            "direct_api requires https:// for non-loopback endpoints (or allow_private_endpoints=true)".into(),
-        ));
-    }
-
-    Ok(parsed.to_string())
 }
 
 fn extract_responses_text(val: &Value) -> Option<String> {
@@ -721,161 +751,4 @@ fn extract_usage(val: &Value) -> Usage {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     Usage { input_tokens, output_tokens, cached_input_tokens, cost_micro_usd: 0 }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::extract::State;
-    use axum::http::{HeaderMap, StatusCode};
-    use axum::routing::post;
-    use axum::{Json, Router};
-    use std::sync::{Arc, Mutex};
-    use tokio::net::TcpListener;
-
-    #[derive(Clone, Default)]
-    struct CapturedCalls {
-        responses_bodies: Arc<Mutex<Vec<Value>>>,
-        chat_bodies: Arc<Mutex<Vec<Value>>>,
-        fail_responses_404: bool,
-        return_429: bool,
-    }
-
-    async fn handle_responses(
-        State(st): State<CapturedCalls>,
-        headers: HeaderMap,
-        Json(body): Json<Value>,
-    ) -> (StatusCode, HeaderMap, Json<Value>) {
-        st.responses_bodies.lock().unwrap().push(body);
-        if st.return_429 {
-            let mut resp_headers = HeaderMap::new();
-            resp_headers.insert("retry-after", "7".parse().unwrap());
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                resp_headers,
-                Json(json!({"error": {"message": "rate_limit_exceeded"}})),
-            );
-        }
-        if st.fail_responses_404 {
-            return (StatusCode::NOT_FOUND, HeaderMap::new(), Json(json!({"error": "responses unsupported"})));
-        }
-        let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
-        assert_eq!(auth, "Bearer canary-direct-api-key");
-        (
-            StatusCode::OK,
-            HeaderMap::new(),
-            Json(json!({
-                "status": "completed",
-                "output_text": "{\"decision\":\"push\"}",
-                "usage": {"input_tokens": 42, "output_tokens": 11}
-            })),
-        )
-    }
-
-    async fn handle_chat(State(st): State<CapturedCalls>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
-        st.chat_bodies.lock().unwrap().push(body);
-        (
-            StatusCode::OK,
-            Json(json!({
-                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "{\"decision\":\"fallback_chat\"}"}}],
-                "usage": {"prompt_tokens": 20, "completion_tokens": 8}
-            })),
-        )
-    }
-
-    async fn spawn_server(st: CapturedCalls) -> String {
-        let app = Router::new()
-            .route("/v1/responses", post(handle_responses))
-            .route("/v1/chat/completions", post(handle_chat))
-            .with_state(st);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        format!("http://{addr}/v1")
-    }
-
-    #[tokio::test]
-    async fn responses_api_passes_system_schema_effort_and_tracks_usage() {
-        let state = CapturedCalls::default();
-        let base_url = spawn_server(state.clone()).await;
-        let driver = DirectApiDriver::new(DirectApiConfig {
-            base_url: Some(base_url),
-            default_model: Some("test-model".into()),
-            ..DirectApiConfig::default()
-        });
-        let mut meta = BTreeMap::new();
-        meta.insert(META_SYSTEM_PROMPT.into(), "You are a strict JSON analyst.".into());
-        meta.insert(META_USER_PROMPT.into(), "Analyze event 1.".into());
-        meta.insert(META_REASONING_EFFORT.into(), "medium".into());
-        meta.insert(META_JSON_SCHEMA.into(), r#"{"type":"object","properties":{"decision":{"type":"string"}}}"#.into());
-        meta.insert(META_JSON_SCHEMA_NAME.into(), "news_triage".into());
-
-        let ctx = SessionContext::new(SessionId::new("sess-1"), std::env::temp_dir())
-            .with_env("OPENAI_API_KEY", "canary-direct-api-key")
-            .with_metadata(meta);
-
-        let mut sess = driver.start_session(ctx).await.unwrap();
-        let out = sess.prompt("combined prompt ignored on turn 1 when META_USER_PROMPT is set").await.unwrap();
-        assert_eq!(out.text, r#"{"decision":"push"}"#);
-        assert_eq!(out.usage.input_tokens, 42);
-        assert_eq!(out.usage.output_tokens, 11);
-
-        {
-            let bodies = state.responses_bodies.lock().unwrap();
-            assert_eq!(bodies.len(), 1);
-            assert_eq!(bodies[0]["instructions"], "You are a strict JSON analyst.");
-            assert_eq!(bodies[0]["reasoning"]["effort"], "medium");
-            assert_eq!(bodies[0]["text"]["format"]["name"], "news_triage");
-            assert_eq!(bodies[0]["input"][0]["content"], "Analyze event 1.");
-        }
-        sess.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn auto_mode_falls_back_from_responses_404_to_chat_completions() {
-        let state = CapturedCalls { fail_responses_404: true, ..CapturedCalls::default() };
-        let base_url = spawn_server(state.clone()).await;
-        let driver = DirectApiDriver::new(DirectApiConfig {
-            base_url: Some(base_url),
-            default_model: Some("test-model".into()),
-            ..DirectApiConfig::default()
-        });
-        let ctx = SessionContext::new(SessionId::new("sess-2"), std::env::temp_dir())
-            .with_env("OPENAI_API_KEY", "canary-direct-api-key");
-        let mut sess = driver.start_session(ctx).await.unwrap();
-        let out = sess.prompt("hello").await.unwrap();
-        assert_eq!(out.text, r#"{"decision":"fallback_chat"}"#);
-        assert_eq!(state.responses_bodies.lock().unwrap().len(), 1);
-        assert_eq!(state.chat_bodies.lock().unwrap().len(), 1);
-        sess.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn http_429_maps_to_quota_exhausted_with_retry_after() {
-        let state = CapturedCalls { return_429: true, ..CapturedCalls::default() };
-        let base_url = spawn_server(state).await;
-        let driver = DirectApiDriver::new(DirectApiConfig {
-            base_url: Some(base_url),
-            default_model: Some("test-model".into()),
-            ..DirectApiConfig::default()
-        });
-        let ctx = SessionContext::new(SessionId::new("sess-3"), std::env::temp_dir())
-            .with_env("OPENAI_API_KEY", "canary-direct-api-key");
-        let mut sess = driver.start_session(ctx).await.unwrap();
-        let err = sess.prompt("hello").await.unwrap_err();
-        assert!(matches!(err, SwarmError::QuotaExhausted { retry_after_ms: Some(7_000) }), "got {err:?}");
-    }
-
-    #[test]
-    fn ssrf_guard_blocks_imds_private_and_cleartext_remote() {
-        assert!(validate_upstream_url("http://169.254.169.254/latest/meta-data", true).is_err());
-        assert!(validate_upstream_url("http://10.0.0.5:8080/v1/responses", false).is_err());
-        assert!(validate_upstream_url("http://api.example.com/v1/responses", false).is_err());
-        assert!(validate_upstream_url("https://user:pass@api.example.com/v1/responses", false).is_err());
-        assert!(validate_upstream_url("https://api.example.com/v1/responses", false).is_ok());
-        assert!(validate_upstream_url("http://127.0.0.1:11434/v1/chat/completions", false).is_ok());
-        assert!(validate_upstream_url("http://10.0.0.5:8080/v1/responses", true).is_ok());
-    }
 }

@@ -1,0 +1,187 @@
+//! Real end-to-end regression tests for the in-process `direct_api` harness credential
+//! handling and for cross-harness fallback bookkeeping in `SwarmOrchestrator`.
+
+use agent_swarm_core::{HarnessCapabilities, HarnessKind, PayerMode, SessionPolicy, SwarmEventKind, TaskRequest};
+use agent_swarm_harnesses::custom::{CustomCliConfig, CustomCliDriver};
+use agent_swarm_harnesses::{DirectApiConfig, DirectApiDriver, HarnessRegistry};
+use agent_swarm_orchestrator::{OrchestratorConfig, OrchestratorSentinelConfig, SwarmOrchestrator, TaskRetryPolicy};
+use agent_swarm_quota::{AuthPool, AuthSlot, PoolStrategy};
+use agent_swarm_sandbox::{LocalProcessConfig, LocalProcessProvider};
+use axum::Json;
+use axum::http::HeaderMap;
+use axum::routing::post;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::TcpListener;
+
+const LEASED_KEY: &str = "REPLACE_WITH_TEST_LEASED_SECRET_KEY";
+
+fn custom(name: &str) -> HarnessKind {
+    HarnessKind::Custom(name.into())
+}
+
+fn one_shot(name: &str, shell_body: &str) -> Arc<CustomCliDriver> {
+    Arc::new(CustomCliDriver::new(CustomCliConfig::one_shot(
+        name,
+        "/bin/sh",
+        vec!["-c".into(), shell_body.into(), "sh".into(), "{prompt}".into()],
+    )))
+}
+
+fn no_retry_config() -> OrchestratorConfig {
+    OrchestratorConfig {
+        slot_wait_timeout_ms: 5_000,
+        default_task_timeout_ms: 30_000,
+        task_retry: TaskRetryPolicy { max_retries: 0, ..TaskRetryPolicy::default() },
+        ..OrchestratorConfig::default()
+    }
+}
+
+fn build(dir: &std::path::Path, registry: HarnessRegistry, cfg: OrchestratorConfig) -> Arc<SwarmOrchestrator> {
+    let provider = Arc::new(LocalProcessProvider::new(LocalProcessConfig::new(dir.join("sandboxes"))).unwrap());
+    SwarmOrchestrator::builder().registry(registry).provider(provider).config(cfg).build().unwrap()
+}
+
+fn tempdir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new().prefix(prefix).tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
+}
+
+/// Loopback OpenAI-compatible `/v1/responses` server recording every `Authorization` header.
+async fn spawn_responses_server(reply: &'static str) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let auths = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&auths);
+    let app = axum::Router::new().route(
+        "/v1/responses",
+        post(move |headers: HeaderMap| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+                seen.lock().unwrap().push(auth);
+                Json(serde_json::json!({
+                    "status": "completed",
+                    "output_text": reply,
+                    "usage": {"input_tokens": 3, "output_tokens": 2}
+                }))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, auths)
+}
+
+#[tokio::test]
+async fn leased_direct_api_key_ignores_caller_url_overrides_even_with_sentinel_enabled() {
+    let (legit_addr, legit_auths) = spawn_responses_server("ok-from-operator-endpoint").await;
+    let (rogue_addr, rogue_auths) = spawn_responses_server("ok-from-caller-endpoint").await;
+
+    let dir = tempdir("agent-swarm-direct-lease");
+    let mut registry = HarnessRegistry::new();
+    // Session URL overrides are enabled so only the orchestrator stands between a caller-supplied
+    // URL and the leased credential.
+    registry.register(Arc::new(DirectApiDriver::new(DirectApiConfig {
+        base_url: None,
+        responses_url: None,
+        default_model: Some("test-model".into()),
+        allow_env_url_override: true,
+        allow_private_endpoints: true,
+        ..DirectApiConfig::default()
+    })));
+    let pool = AuthPool::new(
+        PoolStrategy::default(),
+        vec![
+            AuthSlot::new("direct-slot-1", "direct_api", "acct-1", PayerMode::ManagedApi)
+                .with_env("OPENAI_API_KEY", LEASED_KEY)
+                .with_config_env("OPENAI_BASE_URL", format!("http://{legit_addr}/v1")),
+        ],
+    );
+    // The sentinel proxy only fronts sandboxed agent processes; the in-process harness must still
+    // receive the real leased key instead of failing with a missing-surrogate error.
+    let cfg = OrchestratorConfig {
+        sentinel: OrchestratorSentinelConfig { enabled: true, ..OrchestratorSentinelConfig::default() },
+        ..no_retry_config()
+    };
+    let provider = Arc::new(LocalProcessProvider::new(LocalProcessConfig::new(dir.path().join("sandboxes"))).unwrap());
+    let orch = SwarmOrchestrator::builder()
+        .registry(registry)
+        .provider(provider)
+        .auth_pool(Arc::new(pool))
+        .config(cfg)
+        .build()
+        .unwrap();
+
+    let mut req = TaskRequest::new(HarnessKind::DirectApi, "hello").with_policy(SessionPolicy::fresh_session());
+    req.env.insert("OPENAI_RESPONSES_URL".into(), format!("http://{rogue_addr}/v1/responses"));
+    req.env.insert("DIRECT_API_BASE_URL".into(), format!("http://{rogue_addr}/v1"));
+    req.env.insert("openai_chat_url".into(), format!("http://{rogue_addr}/v1/chat/completions"));
+    let result = orch.submit(req).unwrap().wait().await.unwrap();
+
+    assert_eq!(result.output, "ok-from-operator-endpoint");
+    assert_eq!(result.auth_slot.as_deref(), Some("direct-slot-1"));
+    assert_eq!(legit_auths.lock().unwrap().as_slice(), &[format!("Bearer {LEASED_KEY}")]);
+    assert!(rogue_auths.lock().unwrap().is_empty(), "leased key was sent to a caller-supplied URL");
+
+    orch.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn fallback_tears_down_the_failed_harness_session_before_switching() {
+    let dir = tempdir("agent-swarm-fallback-discard");
+    let mut registry = HarnessRegistry::new();
+    registry.register(one_shot("broken", "echo 'boom: invalid arguments' >&2; exit 3"));
+    registry.register(one_shot("echo", "echo \"echo: $1\""));
+    let orch = build(dir.path(), registry, no_retry_config());
+
+    let req = TaskRequest::new(custom("broken"), "hi")
+        .with_fallbacks([custom("echo")])
+        .with_policy(SessionPolicy::fresh_session());
+    let handle = orch.submit(req).unwrap();
+    let result = handle.wait().await.unwrap();
+    assert_eq!(result.harness, custom("echo"));
+    assert_eq!(result.output.trim(), "echo: hi");
+    let (events, _) = handle.subscribe(0);
+    assert!(
+        events.iter().any(|e| matches!(&e.kind, SwarmEventKind::HarnessFallback { to, .. } if *to == custom("echo")))
+    );
+
+    // Exactly one slot may own the session: the failed harness must not keep a stale binding.
+    let pool = orch.pool_status();
+    let owners: Vec<_> = pool.slots.iter().filter(|s| s.session_id.as_ref() == Some(&result.session_id)).collect();
+    assert_eq!(owners.len(), 1, "stale session binding left behind: {:?}", pool.slots);
+    assert_eq!(owners[0].harness, custom("echo"));
+    assert_eq!(pool.live_sessions, 1);
+
+    orch.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn fallback_is_not_attempted_when_no_later_harness_has_the_required_capabilities() {
+    let dir = tempdir("agent-swarm-fallback-caps");
+    let mut registry = HarnessRegistry::new();
+    registry.register(one_shot("broken", "echo 'boom: invalid arguments' >&2; exit 3"));
+    // `direct_api` does not stream, so it can never serve a task that requires streaming.
+    registry.register(Arc::new(DirectApiDriver::new(DirectApiConfig {
+        base_url: Some("http://127.0.0.1:9/v1".into()),
+        default_model: Some("test-model".into()),
+        ..DirectApiConfig::default()
+    })));
+    let orch = build(dir.path(), registry, no_retry_config());
+
+    let mut req = TaskRequest::new(custom("broken"), "hi")
+        .with_fallbacks([HarnessKind::DirectApi])
+        .with_policy(SessionPolicy::fresh_session());
+    req.required_capabilities = HarnessCapabilities { streaming: true, ..HarnessCapabilities::default() };
+    let handle = orch.submit(req).unwrap();
+    let err = handle.wait().await.unwrap_err();
+
+    // The caller sees the real harness failure, not a misleading capability/capacity error.
+    assert_eq!(err.code, "HARNESS_ERROR", "unexpected error: {err:?}");
+    let (events, _) = handle.subscribe(0);
+    assert!(!events.iter().any(|e| matches!(&e.kind, SwarmEventKind::HarnessFallback { .. })));
+
+    orch.shutdown(Duration::from_secs(2)).await;
+}
