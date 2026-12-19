@@ -2063,7 +2063,9 @@ impl SwarmOrchestrator {
         let harness_chain = req.harness_chain();
         for (chain_idx, harness) in harness_chain.iter().cloned().enumerate() {
             let Some(driver) = self.registry.get(&harness) else { continue };
-            let has_more_harnesses = harness_chain[chain_idx + 1..].iter().any(|h| self.registry.get(h).is_some());
+            let has_more_harnesses = harness_chain[chain_idx + 1..]
+                .iter()
+                .any(|h| self.registry.get(h).is_some_and(|d| d.capabilities().satisfies(&req.required_capabilities)));
             if !driver.capabilities().satisfies(&req.required_capabilities) {
                 last_err = Some(SwarmError::NoCapacity(format!("harness `{harness}` lacks required capabilities")));
                 continue;
@@ -2364,12 +2366,13 @@ impl SwarmOrchestrator {
                             last_err = Some(SwarmError::QuotaExhausted { retry_after_ms: Some(frame.retry_after_ms) });
                             continue;
                         }
-                        if (dedicated && teardown) || !sup.is_alive() {
+                        let will_fallback = has_more_harnesses && is_fallback_eligible_error(&err);
+                        if will_fallback || (dedicated && teardown) || !sup.is_alive() {
                             slot_guard.discard_active().await;
                         } else {
                             slot_guard.release_active();
                         }
-                        if has_more_harnesses && is_fallback_eligible_error(&err) {
+                        if will_fallback {
                             last_err = Some(err);
                             break;
                         }
@@ -3368,8 +3371,14 @@ impl SwarmOrchestrator {
         }
         ctx.env = req.env.clone();
         ctx.metadata = req.metadata.clone();
-        let use_surrogates = driver.kind() != HarnessKind::DirectApi;
+        let is_direct_api = driver.kind() == HarnessKind::DirectApi;
+        let use_surrogates = !is_direct_api;
         if let Some(lease) = lease {
+            if is_direct_api {
+                // A leased credential only ever goes to an operator-chosen endpoint: drop caller
+                // URL overrides before the slot's own environment is merged in.
+                ctx.env.retain(|k, _| !agent_swarm_harnesses::direct_api::is_url_override_env_key(k));
+            }
             for (k, v) in &lease.config_env {
                 ctx.env.insert(k.clone(), v.clone());
                 if !req.env.contains_key(k) {
@@ -3380,12 +3389,14 @@ impl SwarmOrchestrator {
                 ctx.non_secret_env_keys.remove(k);
                 if use_surrogates && let Some(surrogate) = self.surrogates.get(&(lease.slot_id.clone(), k.clone())) {
                     ctx.env.insert(k.clone(), surrogate.clone());
-                } else if self.sentinel_proxy_url.is_some() {
+                } else if use_surrogates && self.sentinel_proxy_url.is_some() {
                     return Err(SwarmError::InvalidRequest(format!(
                         "sentinel egress proxy is enabled, but credential `{k}` on slot `{}` has no registered surrogate (configure sentinel.surrogate_hosts or sentinel.allowed_hosts before startup)",
                         lease.slot_id
                     )));
                 } else {
+                    // Nothing will swap a surrogate here: either no sentinel proxy is running, or
+                    // this is `direct_api`, which calls the upstream in-process and bypasses it.
                     ctx.env.insert(k.clone(), v.clone());
                 }
             }

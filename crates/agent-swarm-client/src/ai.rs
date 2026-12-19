@@ -7,6 +7,7 @@
 
 use crate::{AgentSwarmClient, SwarmClientError};
 use agent_swarm_core::{HarnessKind, PayerMode, SessionId, SessionPolicy, TaskId, TaskRequest, Usage};
+use agent_swarm_proto::{pb, rpc_paths, task_request_to_pb};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -174,10 +175,19 @@ impl AiCallRequest {
             .ok_or_else(|| SwarmClientError::InvalidEndpoint("harness order must not be empty".into()))?;
         let fallbacks = order.into_iter().skip(1).collect::<Vec<_>>();
 
+        let serialized_schema = match &self.json_schema {
+            Some((name, schema)) => {
+                let raw = serde_json::to_string(schema)
+                    .map_err(|e| SwarmClientError::Decode(format!("failed serializing json_schema: {e}")))?;
+                Some((name.clone(), raw))
+            }
+            None => None,
+        };
+
         let combined_prompt = build_combined_prompt(
             self.system_prompt.as_deref(),
             &self.prompt,
-            self.json_schema.as_ref().map(|(_, s)| s),
+            serialized_schema.as_ref().map(|(_, raw)| raw.as_str()),
         );
 
         let mut req = TaskRequest::new(primary, combined_prompt).with_policy(self.policy.clone());
@@ -194,11 +204,9 @@ impl AiCallRequest {
         if let Some(ref effort) = self.reasoning_effort {
             req.metadata.insert(META_REASONING_EFFORT.into(), effort.clone());
         }
-        if let Some((ref name, ref schema)) = self.json_schema {
-            if let Ok(serialized) = serde_json::to_string(schema) {
-                req.metadata.insert(META_JSON_SCHEMA_NAME.into(), name.clone());
-                req.metadata.insert(META_JSON_SCHEMA.into(), serialized);
-            }
+        if let Some((name, serialized)) = serialized_schema {
+            req.metadata.insert(META_JSON_SCHEMA_NAME.into(), name);
+            req.metadata.insert(META_JSON_SCHEMA.into(), serialized);
         }
         Ok(req)
     }
@@ -231,10 +239,24 @@ impl AgentSwarmClient {
     /// handles harness priority, auth-pool rotation, and failover (`acp_v1 -> codex -> direct_api`).
     pub async fn call_ai(&self, request: &AiCallRequest) -> Result<AiCallResponse, SwarmClientError> {
         let started = Instant::now();
+        // `timeout` bounds the whole call: the submit RPC and the completion wait share it.
+        let overall = request.timeout.max(Duration::from_secs(1));
+        let as_overall_timeout = |e| match e {
+            SwarmClientError::Timeout(_) => SwarmClientError::Timeout(overall),
+            other => other,
+        };
         let task_req = request.to_task_request()?;
-        let submitted = self.submit_task(&task_req, false).await?;
+        let submitted: pb::SubmitTaskResponse = self
+            .call_rpc_with_timeout(
+                rpc_paths::SUBMIT_TASK,
+                &pb::SubmitTaskRequest { task: Some(task_request_to_pb(&task_req)), wait: false },
+                overall.min(self.request_timeout),
+            )
+            .await
+            .map_err(as_overall_timeout)?;
         let task_id = TaskId::new(submitted.task_id);
-        let result = self.await_task_completion(&task_id, request.timeout).await?;
+        let remaining = overall.saturating_sub(started.elapsed());
+        let result = self.await_task_completion(&task_id, remaining).await.map_err(as_overall_timeout)?;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(AiCallResponse {
             output: result.output,
@@ -248,16 +270,52 @@ impl AgentSwarmClient {
     }
 }
 
-fn build_combined_prompt(system_prompt: Option<&str>, user_prompt: &str, json_schema: Option<&Value>) -> String {
+fn build_combined_prompt(system_prompt: Option<&str>, user_prompt: &str, json_schema_raw: Option<&str>) -> String {
     let mut parts = Vec::new();
     if let Some(sys) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(format!("[System Instructions]\n{sys}"));
     }
-    if let Some(schema) = json_schema {
-        if let Ok(raw) = serde_json::to_string(schema) {
-            parts.push(format!("[Required JSON Output Schema]\nReturn ONLY valid JSON matching this schema:\n{raw}"));
-        }
+    if let Some(raw) = json_schema_raw {
+        parts.push(format!("[Required JSON Output Schema]\nReturn ONLY valid JSON matching this schema:\n{raw}"));
     }
     parts.push(user_prompt.to_owned());
     parts.join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SwarmClientConfig;
+    use agent_swarm_proto::PROTOBUF_CONTENT_TYPE;
+    use prost::Message as _;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn call_ai_timeout_bounds_the_submit_rpc_as_well_as_the_completion_wait() {
+        let app = axum::Router::new().route(
+            rpc_paths::SUBMIT_TASK,
+            axum::routing::post(|| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                (
+                    [(axum::http::header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)],
+                    pb::SubmitTaskResponse::default().encode_to_vec(),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = AgentSwarmClient::new(
+            SwarmClientConfig::new(format!("http://{addr}")).with_request_timeout(Duration::from_secs(30)),
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let err = client.call_ai(&AiCallRequest::new("hello").with_timeout(Duration::from_secs(1))).await.unwrap_err();
+        assert!(matches!(err, SwarmClientError::Timeout(t) if t == Duration::from_secs(1)), "got {err:?}");
+        assert!(started.elapsed() < Duration::from_secs(4), "submit ignored the call_ai timeout");
+        server.abort();
+    }
 }
